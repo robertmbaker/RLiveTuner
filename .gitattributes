@@ -1,0 +1,25 @@
+# Normalize line endings: LF in the index always, LF in the working tree
+# too (overrides core.autocrlf=true on this Windows box so every tool —
+# git, cargo rustfmt, VSCode, python probes — sees the same bytes).
+* text=auto eol=lf
+
+# Never touch these, even if they sniff as text.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.zip binary
+*.gz binary
+*.xz binary
+*.pdf binary
+# firmware/ROM images (gitignored, but keep the attribute if force-added)
+*.hex -text
+*.bin -text
+*.srec -text
+*.mot -text

@@ -1,0 +1,73 @@
+use rt_core::{
+    dtype::{DType, decode},
+    dynamic_push_v2 as v2,
+};
+
+#[test]
+fn exact_binding_and_quantized_conversion_for_all_additions() {
+    let Some(path) = std::env::var_os("PUSH_V2_A2TB000N_LOGGER_XML") else {
+        return;
+    };
+    let defs = rt_core::loggerdef::LoggerDef::load(std::path::Path::new(&path)).unwrap();
+    let set = defs.param_set_for_ecu("52125A5007", &rt_core::defs::builtin_param_set());
+    let matched: Vec<_> = set
+        .params
+        .iter()
+        .filter_map(|p| {
+            v2::binding(&p.def)
+                .filter(|b| b.id > 8)
+                .map(|b| (&p.def, b))
+        })
+        .collect();
+    assert_eq!(matched.len(), 52);
+    let catalog = std::fs::read_to_string(
+        std::env::var_os("RLIVETUNER_PUSH_CATALOG")
+            .expect("set RLIVETUNER_PUSH_CATALOG for expanded tests"),
+    )
+    .unwrap();
+    for (d, b) in matched {
+        let row: Vec<_> = catalog
+            .lines()
+            .nth(b.id.into())
+            .unwrap()
+            .split('\t')
+            .collect();
+        let scale: f64 = row[2].parse().unwrap();
+        let samples: Vec<Vec<u8>> = match d.dtype {
+            DType::F32 => vec![
+                1.23456f32.to_be_bytes().into(),
+                (-1.23456f32).to_be_bytes().into(),
+            ],
+            DType::U16 => vec![1024u16.to_be_bytes().into(), 1025u16.to_be_bytes().into()],
+            DType::U8 => vec![0u8.to_be_bytes().into(), 34u8.to_be_bytes().into()],
+            _ => panic!("unexpected source type"),
+        };
+        for raw_be in samples {
+            let raw = decode(d.dtype, &raw_be).unwrap();
+            let scaled = (scale * raw).round();
+            assert!((-32767.0..=32767.0).contains(&scaled));
+            let word = i16::from_be_bytes((scaled as i16).to_be_bytes());
+            let err = (b.decode(word) - d.formula.apply(raw)).abs();
+            assert!(err <= b.scale.abs() * 0.500001 + 1e-8, "{}: {err}", d.name);
+        }
+        assert!(b.decode(i16::MIN).is_nan());
+        let mut bad = d.clone();
+        bad.name.push('!');
+        assert!(v2::binding(&bad).is_none());
+        let mut bad = d.clone();
+        bad.address ^= 1;
+        assert!(v2::binding(&bad).is_none());
+        let mut bad = d.clone();
+        bad.dtype = DType::U32;
+        assert!(v2::binding(&bad).is_none());
+        let mut bad = d.clone();
+        bad.unit.push('!');
+        assert!(v2::binding(&bad).is_none());
+        let mut bad = d.clone();
+        bad.formula = rt_core::dtype::Formula::linear(1.0, 1000.0);
+        assert!(v2::binding(&bad).is_none());
+        let mut bad = d.clone();
+        bad.virtual_src = true;
+        assert!(v2::binding(&bad).is_none());
+    }
+}

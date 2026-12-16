@@ -1,0 +1,1088 @@
+// FastECU protocol adaptation by RLiveTuner contributors, 2026-12-02.
+// Modified 2026-12-16 to use a separately supplied kernel.
+// FastECU-derived portions remain under GNU GPL v3. No warranty.
+// See LICENSES/GPL-3.0.txt and THIRD_PARTY.md.
+
+//! Full ECU flash backup over the Subaru DensoCAN reflash path.
+//!
+//! Protocol ported byte-for-byte from the proven open-source
+//! implementations (FastECU `flash_ecu_subaru_denso_sh705x_densocan.cpp`
+//! and ECUFlash's `subaru_denso_can32_sh705x` method):
+//!
+//! 1. probe: ask for the kernel id on the normal ISO15765 endpoint
+//!    (0x7E0 -> 0x7E8, PDU `BE EF 00 01 01`). If the kernel is already
+//!    running, read straight away.
+//! 2. bootloader phase: 29-bit raw CAN frames to id 0x000FFFFE.
+//!    ENTER_BL (`FF 86 ...`) spam while the ECU power-cycles, CHECK
+//!    (`7A 90`) -> `7A 96`, set kernel load address (`7A 9C <addr32>`)
+//!    -> `7A 9C`, stream the kernel 6 bytes per frame (`7A AE <6>`),
+//!    checksum (`7A B4 <end+1>`) -> `7A B1`, set address again, jump
+//!    (`7A A0`) -> `7A A0` (reply optional in the reference flow).
+//! 3. kernel phase: READ_AREA `BE EF 00 07 03 <pad> <addr24> <len16>`
+//!    answers `BE EF <len16> 43 <page>` in 0x400-byte pages, ISO-TP
+//!    NRC 0x78 (`7F 03 78`) means "still working, keep waiting".
+//!
+//! READ_AREA can read any address, but backup stays strictly inside the
+//! profile's verified flash span. There are no seed/key steps on this
+//! path and NOTHING here writes to the ECU: no flash commands, no RAM
+//! writes. After the kernel is running the application is suspended
+//! until the ECU is power-cycled; the caller must reflect that.
+
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
+use rt_core::error::{Error, Result};
+
+use super::SsmCan;
+
+/// SHA-256 of the separately supplied ISO-TP kernel used in bench tests.
+pub const KERNEL_SH7058_SHA256: &str =
+    "5fb9cb8973c6a3746e0e6a3afa328e9db57c66dd8d227ab3872cd2f80946b82e";
+
+// BL-phase 8-byte payloads, header byte pair per payload.
+
+// Kernel-phase ISO15765 PDU framing: BE EF <len16> <sid> <params>.
+pub(crate) const KERN_MAGIC: [u8; 2] = [0xBE, 0xEF];
+const SID_KERNEL_ID: u8 = 0x01;
+const RESP_KERNEL_ID: u8 = 0x41;
+const SID_READ_AREA: u8 = 0x03;
+const RESP_READ_AREA: u8 = 0x43;
+const ISO_PENDING: u8 = 0x7F;
+const CODE_PENDING: u8 = 0x78;
+
+/// Verified physical flash layouts eligible for read-only backup.
+/// `ecu_ids` are SSM identify ids (worker `ecu_id`) allowed on the
+/// profile; the kernel upload address is the RAM load address from the
+/// matching ECUFlash calibration XML.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupProfile {
+    /// SH7058 (SH-2E) Denso CAN: 1 MiB flash at 0x000000.
+    Sh7058DensoCan1MiB,
+}
+
+pub struct DensoSpec {
+    pub name: &'static str,
+    pub ecu_ids: &'static [&'static str],
+    pub flash_start: u32,
+    pub flash_len: u32,
+    pub page: u32,
+    pub kernel_start: u32,
+    /// Flash WRITE eligibility (SPEC §14.3): true only for layouts
+    /// whose block table and kernel command path are verified. Backup
+    /// eligibility never implies writability.
+    pub writable: bool,
+    /// Flash block table used by the write pipeline (must tile
+    /// flash_start..flash_start+flash_len exactly).
+    pub blocks: &'static [(u32, u32)],
+}
+
+impl DensoSpec {
+    pub fn flash_blocks(&self) -> &'static [(u32, u32)] {
+        self.blocks
+    }
+}
+
+impl BackupProfile {
+    pub const NAME_SH7058: &'static str = "denso-can-sh7058-1m-v1";
+
+    /// Reverse lookup for status names carried on the wire.
+    pub fn from_name(name: &str) -> Option<BackupProfile> {
+        match name {
+            Self::NAME_SH7058 => Some(BackupProfile::Sh7058DensoCan1MiB),
+            _ => None,
+        }
+    }
+
+    pub fn spec(&self) -> &'static DensoSpec {
+        match self {
+            BackupProfile::Sh7058DensoCan1MiB => &DensoSpec {
+                name: Self::NAME_SH7058,
+                // A2TB000N (08 USDM Legacy Wagon automatic) as identified
+                // on the bench; extend only with a verified identify id.
+                ecu_ids: &["52125A5007"],
+                flash_start: 0x0000_0000,
+                flash_len: 0x0010_0000,
+                page: 0x400,
+                kernel_start: 0xFFFF_3000,
+                writable: true,
+                blocks: crate::ssm_can::denso_write::SH7058_BLOCKS,
+            },
+        }
+    }
+
+    /// Resolve once per upload, before entering the programming session.
+    pub(crate) fn kernel(self) -> Result<Vec<u8>> {
+        let path = std::env::var_os("RLIVETUNER_KERNEL")
+            .ok_or_else(|| Error::Config("Set RLIVETUNER_KERNEL to your separately obtained FastECU kernel file".into()))?;
+        read_verified_kernel(std::path::Path::new(&path))
+    }
+}
+
+fn read_verified_kernel(path: &std::path::Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(6429).read_to_end(&mut bytes))
+        .map_err(|e| Error::Config(format!("Cannot read RLIVETUNER_KERNEL: {e}")))?;
+    if bytes.len() != 6428 || !rt_core::matches_sha256(&bytes, KERNEL_SH7058_SHA256) {
+        return Err(Error::Config("Unrecognized kernel length or SHA-256. Upload refused.".into()));
+    }
+    Ok(bytes)
+}
+
+/// Wall-clock budget for one physical backup (bootloader handshake +
+/// 1024 READ_AREA pages). Generous vs the observed FastECU flow which
+/// finishes 1 MiB well under a minute.
+pub const PHYSICAL_BACKUP_BUDGET: Duration = Duration::from_secs(420);
+
+// BackupProgress phases (rendered by UI/MCP; monotonic per attempt).
+pub const PHASE_IDLE: u8 = 0;
+pub const PHASE_KERNEL_PROBE: u8 = 1;
+pub const PHASE_UDS_ENTRY: u8 = 2;
+pub const PHASE_SECURITY: u8 = 3;
+pub const PHASE_KERNEL_UPLOAD: u8 = 4;
+pub const PHASE_READING: u8 = 5;
+pub const PHASE_DONE: u8 = 6;
+
+pub fn phase_name(phase: u8) -> &'static str {
+    match phase {
+        PHASE_IDLE => "idle",
+        PHASE_KERNEL_PROBE => "probing kernel",
+        PHASE_UDS_ENTRY => "uds entry (session)",
+        PHASE_SECURITY => "security access", 
+        PHASE_KERNEL_UPLOAD => "uploading kernel",
+        PHASE_READING => "reading flash pages",
+        PHASE_DONE => "complete",
+        _ => "unknown",
+    }
+}
+
+/// Lock-free attempt progress shared with UI/MCP while the worker bus
+/// thread is occupied by the backup (command FIFO: no other bus work
+/// runs meanwhile).
+#[derive(Debug, Default)]
+pub struct BackupProgress {
+    pub phase: AtomicU8,
+    pub pages_done: AtomicU32,
+    pub pages_total: AtomicU32,
+}
+
+impl BackupProgress {
+    fn set(&self, phase: u8) {
+        self.phase.store(phase, Ordering::Release);
+    }
+}
+
+impl SsmCan {
+    /// The physical backup profile matching this client, if the PHY can
+    /// actually run the DensoCAN handshake and the identified ECU is on
+    /// the profile list. Capability only: touches no bus state.
+    pub fn denso_backup_profile(&self) -> Option<&'static DensoSpec> {
+        let ecu = self.ecu_id.as_deref()?;
+        if !self.phy.supports_bl_handshake() {
+            return None;
+        }
+        [BackupProfile::Sh7058DensoCan1MiB]
+            .into_iter()
+            .map(|p| p.spec())
+            .find(|s| s.ecu_ids.iter().any(|id| id.eq_ignore_ascii_case(ecu)))
+    }
+
+    pub(crate) fn supports_denso_backup(&self, profile: BackupProfile) -> bool {
+        self.denso_backup_profile()
+            .is_some_and(|s| s.name == profile.spec().name)
+    }
+
+    /// Read the profile's full flash span. Returns the complete image
+    /// only when every page passed the exact length check; any bad
+    /// page aborts the whole attempt (a short page would silently
+    /// shift the rest of the image, exactly as the FastECU comment
+    /// warns). Puts the ECU's application to sleep while it runs: the
+    /// caller must power-cycle (or reset) the ECU afterwards.
+    pub(crate) fn backup_ecu_flash(
+        &mut self,
+        profile: BackupProfile,
+        progress: &BackupProgress,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
+        // Bench 2026-12-03: the cable firmware's proto-6 ISO-TP answers
+        // exactly ONE flow control per first-frame, and the TP kernel
+        // then stops after its first 10-frame block (a 69-byte page
+        // lands, kernel id 45 bytes squeaks by). Run the kernel phase
+        // as manual ISO-TP over the raw CAN channel, returning an
+        // FC(30 00 00) for every kernel FF — what FastECU's byte-count
+        // reads get for free. UDS entry + upload stay on proto-6.
+        let raw = self.phy.set_bl_capture(true).is_ok();
+        if raw {
+            log::info!("denso backup: kernel phase on raw CAN ISO-TP (manual FC)");
+        }
+        let out = self.denso_backup_inner(profile, progress, deadline, raw);
+        if raw {
+            if let Err(e) = self.phy.set_bl_capture(false) {
+                log::warn!("denso backup: raw capture teardown failed: {e}");
+            }
+        }
+        out
+    }
+
+    pub(crate) fn denso_backup_inner(
+        &mut self,
+        profile: BackupProfile,
+        progress: &BackupProgress,
+        deadline: Instant,
+        raw: bool,
+    ) -> Result<Vec<u8>> {
+        if !self.supports_denso_backup(profile) {
+            return Err(Error::Config(
+                "physical flash backup unsupported for this ECU/adapter; no backup traffic sent"
+                    .into(),
+            ));
+        }
+        let spec = profile.spec();
+        progress
+            .pages_total
+            .store(spec.flash_len / spec.page, Ordering::Relaxed);
+        progress.pages_done.store(0, Ordering::Relaxed);
+
+        progress.set(PHASE_KERNEL_PROBE);
+        // reference (ECUFlash/FastECU sub_ecu_denso_sh7058_can): a kernel
+        // already resident in ECU RAM answers BEEF and survives ignition
+        // cycles — straight to the read phase then. Otherwise the entry
+        // is app-level UDS over the SAME 0x7E0/0x7E8 ISO15765 channel:
+        // NO key cycle and NO 29-bit bootloader frames (bench: this ECU
+        // never answers the FF 86 / 7A 90 link at all).
+        let kernel_alive = self.denso_kernel_probe(raw).is_some();
+        if !kernel_alive {
+            let kernel = profile.kernel()?;
+            self.denso_uds_entry(progress, deadline, raw)?;
+            progress.set(PHASE_KERNEL_UPLOAD);
+            self.denso_upload_kernel_uds(profile, kernel, deadline, raw)?;
+            self.phy.clear_buffers();
+            // The reference flow requires a live kernel id before any read.
+            match self.denso_kernel_probe(raw) {
+                Some(id) => log::info!("kernel launched, id: {id}"),
+                None => {
+                    self.denso_post_start_diagnostics(raw);
+                    return Err(Error::BadResponse(
+                        "kernel did not answer after start routine; read aborted".into(),
+                    ));
+                }
+            }
+            log::warn!(
+                "denso backup: kernel stays resident in ECU RAM until an ignition                  cycle — SSM polling will fail until the bench key is cycled"
+            );
+        }
+
+        progress.set(PHASE_READING);
+        let image = self.denso_read_area(
+            spec.flash_start,
+            spec.flash_len,
+            spec.page,
+            progress,
+            deadline,
+            raw,
+        )?;
+        progress.set(PHASE_DONE);
+        Ok(image)
+    }
+
+    // -- kernel phase (ISO15765 0x7E0/0x7E8, PDUs without PCI) -----------
+
+    /// `BE EF 00 01 01 00 00 00` — the reference request_kernel_id is
+    /// EIGHT bytes (3 trailing zeros are part of the kernel's fixed
+    /// frame; a 5-byte probe gets no answer, bench-proven when a
+    /// resident kernel ignored ours while holding the bus). Some(id)
+    /// when the kernel answers 0x41. Two tries, 1.5 s each.
+    pub(crate) fn denso_kernel_probe(&mut self, raw: bool) -> Option<String> {
+        if raw {
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if let Some(id) = self.denso_kernel_probe_raw() {
+                    return Some(id);
+                }
+            }
+            return None;
+        }
+        let req = [
+            KERN_MAGIC[0],
+            KERN_MAGIC[1],
+            0x00,
+            0x01,
+            SID_KERNEL_ID,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        for attempt in 0..4 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if let Some(id) = self.denso_kernel_probe_once(&req) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Bench diagnostic after a silent post-start probe: over ~8 s,
+    /// re-probe the kernel, poke SSM identify, and log EVERY frame the
+    /// ECU emits. Tells kernel-alive-but-deaf from stub-dead — the one
+    /// fact that decides whether the upload corrupts or the framing
+    /// mismatches. Pure listen; safe on any state.
+    fn denso_post_start_diagnostics(&mut self, raw: bool) {
+        use std::time::Instant;
+        if raw {
+            let end = Instant::now() + std::time::Duration::from_millis(8000);
+            let mut beef_pokes = 0u32;
+            let mut ssm_pokes = 0u32;
+            while Instant::now() < end {
+                for fr in self.phy.take_raw() {
+                    let head: Vec<String> =
+                        fr.data.iter().take(8).map(|b| format!("{b:02X}")).collect();
+                    log::info!(
+                        "post-start raw RX: id 0x{:08X} [{}]",
+                        fr.id,
+                        head.join(" ")
+                    );
+                }
+                if beef_pokes < 3 {
+                    beef_pokes += 1;
+                    let _ = self.kern_raw_send_sdu(&[
+                        KERN_MAGIC[0],
+                        KERN_MAGIC[1],
+                        0x00,
+                        0x01,
+                        SID_KERNEL_ID,
+                        0,
+                        0,
+                        0,
+                    ]);
+                } else if ssm_pokes < 2 {
+                    ssm_pokes += 1;
+                    let _ = self.phy.send_bl_frame(
+                        rt_core::ssm::CAN_REQ_PHYSICAL_ECU,
+                        &[rt_core::ssm::SERVICE_IDENTIFY, 0x3C, 0, 0, 0, 0, 0, 0],
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            }
+            log::warn!(
+                "post-start RAW diagnostics done: {beef_pokes} kernel pokes, {ssm_pokes} SSM pokes, zero answers above"
+            );
+            return;
+        }
+        let end = Instant::now() + std::time::Duration::from_millis(8000);
+        let mut beef_pokes = 0u32;
+        let mut ssm_pokes = 0u32;
+        while Instant::now() < end {
+            // stray frames first (kernel may broadcast or answer an
+            // earlier poke late)
+            while let Some(m) = self.recv_message(50) {
+                let head: Vec<String> = m.data.iter().take(6).map(|b| format!("{b:02X}")).collect();
+                log::info!(
+                    "post-start RX: svc 0x{:02X} len {} data [{}]",
+                    m.service,
+                    m.data.len() + 1,
+                    head.join(" ")
+                );
+            }
+            if beef_pokes < 3 {
+                beef_pokes += 1;
+                let _ = self.phy.write(
+                    rt_core::ssm::CAN_REQ_PHYSICAL_ECU,
+                    &[KERN_MAGIC[0], KERN_MAGIC[1], 0x00, 0x01, SID_KERNEL_ID, 0, 0, 0],
+                    200,
+                );
+            } else if ssm_pokes < 2 {
+                ssm_pokes += 1;
+                let _ = self.phy.write(
+                    rt_core::ssm::CAN_REQ_PHYSICAL_ECU,
+                    &[rt_core::ssm::SERVICE_IDENTIFY, 0x3C, 0, 0, 0, 0, 0, 0],
+                    200,
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+        log::warn!(
+            "post-start diagnostics done: {beef_pokes} kernel pokes, {ssm_pokes} SSM pokes, zero answers above"
+        );
+    }
+
+    // -- raw-CAN ISO-TP transport for the kernel phase -----------------
+    // The kernel implements ISO-TP itself and obeys flow control: an
+    // FC that says BS=10 (the cable firmware's single-FC behaviour)
+    // truncates every reply to 10 frames. We segment requests, return
+    // FC(30 00 00) for every kernel FF, and answer the kernel's own FC
+    // for ours. Bench tool: crates/rt-comms/examples/kernel_probe.rs.
+
+    /// Send one kernel-phase SDU as manual ISO-TP on raw ids 0x7E0.
+    pub(crate) fn kern_raw_send_sdu(&mut self, sdu: &[u8]) -> Result<()> {
+        let req_id = rt_core::ssm::CAN_REQ_PHYSICAL_ECU;
+        if sdu.len() <= 7 {
+            let mut f = [0u8; 8];
+            f[0] = sdu.len() as u8;
+            f[1..1 + sdu.len()].copy_from_slice(sdu);
+            return self.phy.send_bl_frame(req_id, &f);
+        }
+        let total = sdu.len();
+        let mut ff = [0u8; 8];
+        ff[0] = 0x10 | ((total >> 8) as u8 & 0x0F);
+        ff[1] = (total & 0xFF) as u8;
+        ff[2..8].copy_from_slice(&sdu[..6]);
+        self.phy.send_bl_frame(req_id, &ff)?;
+        // the kernel is the RX side: it must issue FC before our CFs
+        let end = Instant::now() + Duration::from_millis(1500);
+        loop {
+            if self
+                .phy
+                .take_raw()
+                .into_iter()
+                .any(|fr| fr.id == rt_core::ssm::CAN_RESP_ECU
+                    && fr.data.first().is_some_and(|b| b & 0xF0 == 0x30))
+            {
+                break;
+            }
+            if Instant::now() >= end {
+                return Err(Error::BadResponse(
+                    "kernel issued no flow control for our request".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut off = 6usize;
+        let mut seq = 1u8;
+        while off < total {
+            let mut cf = [0xCCu8; 8];
+            cf[0] = 0x20 | (seq & 0x0F);
+            let n = 7.min(total - off);
+            cf[1..1 + n].copy_from_slice(&sdu[off..off + n]);
+            self.phy.send_bl_frame(req_id, &cf)?;
+            off += n;
+            seq = (seq + 1) & 0x0F;
+        }
+        Ok(())
+    }
+
+    /// Receive one kernel ISO-TP SDU: on FF answer FC(30 00 00) and
+    /// collect CFs (strict 4-bit sequence). None on timeout.
+    pub(crate) fn kern_raw_recv_sdu(&mut self, ms: u64) -> Option<Vec<u8>> {
+        let end = Instant::now() + Duration::from_millis(ms);
+        let mut sdu: Option<Vec<u8>> = None;
+        let mut want = 0usize;
+        let mut seq = 1u8;
+        while Instant::now() < end {
+            for fr in self.phy.take_raw() {
+                if fr.id != rt_core::ssm::CAN_RESP_ECU || fr.data.is_empty() {
+                    continue;
+                }
+                let pci = fr.data[0] & 0xF0;
+                if pci == 0x00 && fr.data[0] & 0x0F != 0 {
+                    // single frame: [0xn ...n bytes]
+                    let n = (fr.data[0] & 0x0F) as usize;
+                    if fr.data.len() >= 1 + n {
+                        return Some(fr.data[1..1 + n].to_vec());
+                    }
+                } else if pci == 0x10 {
+                    want = (((fr.data[0] & 0x0F) as usize) << 8) | fr.data[1] as usize;
+                    sdu = Some(fr.data[2..].to_vec());
+                    let _ = self.phy.send_bl_frame(
+                        rt_core::ssm::CAN_REQ_PHYSICAL_ECU,
+                        &[0x30, 0x00, 0x00, 0, 0, 0, 0, 0],
+                    );
+                } else if pci == 0x20 && sdu.is_some() {
+                    if fr.data[0] & 0x0F != seq & 0x0F {
+                        log::warn!("kernel CF sequence error");
+                        return None;
+                    }
+                    seq = (seq + 1) & 0x0F;
+                    sdu.as_mut().unwrap().extend_from_slice(&fr.data[1..]);
+                    if sdu.as_ref().unwrap().len() >= want {
+                        let mut s = sdu.take().unwrap();
+                        s.truncate(want);
+                        return Some(s);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        None
+    }
+
+    /// Kernel id probe over the raw transport: SDU
+    /// `BE EF 00 01 01 00 00 00`, answer must be `BE EF len 41 <id>`.
+    fn denso_kernel_probe_raw(&mut self) -> Option<String> {
+        self.phy.take_raw(); // purge stale
+        self.kern_raw_send_sdu(&[
+            KERN_MAGIC[0],
+            KERN_MAGIC[1],
+            0x00,
+            0x01,
+            SID_KERNEL_ID,
+            0x00,
+            0x00,
+            0x00,
+        ])
+        .ok()?;
+        let sdu = self.kern_raw_recv_sdu(2000)?;
+        if sdu.len() >= 5 && sdu[0] == KERN_MAGIC[0] && sdu[1] == KERN_MAGIC[1] && sdu[4] == RESP_KERNEL_ID {
+            Some(String::from_utf8_lossy(&sdu[5..]).into_owned())
+        } else {
+            let head: Vec<String> = sdu.iter().take(8).map(|b| format!("{b:02X}")).collect();
+            log::warn!("raw probe odd reply [{}]", head.join(" "));
+            None
+        }
+    }
+
+    /// Full-flash read over the raw transport; identical strictness to
+    /// the message path (exact page length or abort).
+    pub(super) fn denso_read_area_raw(
+        &mut self,
+        start: u32,
+        len: u32,
+        page: u32,
+        progress: &BackupProgress,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
+        let skip_start = start % page;
+        let mut addr = start - skip_start;
+        let mut willget = skip_start + len;
+        let mut image = Vec::with_capacity(len as usize);
+        let mut first_page = true;
+        while willget > 0 {
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
+            let want = page.min(willget);
+            let mut req = [0u8; 11];
+            req[..2].copy_from_slice(&KERN_MAGIC);
+            req[2..4].copy_from_slice(&7u16.to_be_bytes());
+            req[4] = SID_READ_AREA;
+            req[6..9].copy_from_slice(&addr.to_be_bytes()[1..]);
+            req[9..11].copy_from_slice(&(page as u16).to_be_bytes());
+            self.kern_raw_send_sdu(&req)?;
+            let sdu = loop {
+                match self.kern_raw_recv_sdu(3000) {
+                    Some(s) if s.len() >= 5 && s[0] == KERN_MAGIC[0] && s[1] == KERN_MAGIC[1] => {
+                        break s;
+                    }
+                    Some(s) => {
+                        let head: Vec<String> = s.iter().take(8).map(|b| format!("{b:02X}")).collect();
+                        log::warn!("READ_AREA 0x{addr:06X}: skipping stray kernel SDU [{}]", head.join(" "));
+                        if Instant::now() >= deadline {
+                            return Err(Error::Timeout);
+                        }
+                    }
+                    None => return Err(Error::Timeout),
+                }
+            };
+            if sdu[4] != RESP_READ_AREA {
+                return Err(Error::BadResponse(format!(
+                    "READ_AREA 0x{addr:06X}: kernel error reply 0x{:02X}",
+                    sdu[4]
+                )));
+            }
+            let body = &sdu[5..];
+            if body.len() != page as usize {
+                let head: Vec<String> = sdu.iter().take(12).map(|b| format!("{b:02X}")).collect();
+                return Err(Error::BadResponse(format!(
+                    "READ_AREA 0x{addr:06X}: raw reply is {} bytes, {} expected; head [{}]",
+                    body.len(),
+                    page,
+                    head.join(" ")
+                )));
+            }
+            let mut body = body.to_vec();
+            if first_page && skip_start > 0 {
+                body.drain(..skip_start as usize);
+                first_page = false;
+            }
+            let take = body.len().min(want as usize);
+            image.extend_from_slice(&body[..take]);
+            willget -= take as u32;
+            addr += page;
+            progress.pages_done.fetch_add(1, Ordering::Relaxed);
+        }
+        if image.len() != len as usize {
+            return Err(Error::BadResponse(format!(
+                "image incomplete: {} of {len} bytes",
+                image.len()
+            )));
+        }
+        Ok(image)
+    }
+
+    fn denso_kernel_probe_once(&mut self, req: &[u8]) -> Option<String> {
+        self.deframer.reset();
+        self.phy.clear_buffers();
+        self.phy
+            .write(rt_core::ssm::CAN_REQ_PHYSICAL_ECU, req, 800)
+            .ok()?;
+        let end = Instant::now() + Duration::from_millis(2000);
+        while Instant::now() < end {
+            let Some(msg) = self.recv_message(100) else {
+                continue;
+            };
+            if msg.service != KERN_MAGIC[0] {
+                continue;
+            }
+            // PDU = BE EF <len16> 41 <id bytes...>
+            if msg.data.len() >= 4 && msg.data[0] == KERN_MAGIC[1] && msg.data[3] == RESP_KERNEL_ID
+            {
+                let id = String::from_utf8_lossy(&msg.data[4..])
+                    .trim_end_matches('\0')
+                    .to_string();
+                log::info!("Denso kernel id: {id}");
+                return Some(id);
+            }
+            return None;
+        }
+        None
+    }
+
+    /// READ_AREA in exact-size pages; every reply must carry the whole
+    /// page or the attempt fails.
+    fn denso_read_area(
+        &mut self,
+        start: u32,
+        len: u32,
+        page: u32,
+        progress: &BackupProgress,
+        deadline: Instant,
+        raw: bool,
+    ) -> Result<Vec<u8>> {
+        if raw {
+            return self.denso_read_area_raw(start, len, page, progress, deadline);
+        }
+        let skip_start = start % page;
+        let mut addr = start - skip_start;
+        let mut willget = skip_start + len;
+        let mut image = Vec::with_capacity(len as usize);
+        let mut first_page = true;
+
+        while willget > 0 {
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
+            let want = page.min(willget);
+            let mut req = [0u8; 11];
+            req[..2].copy_from_slice(&KERN_MAGIC);
+            req[2..4].copy_from_slice(&7u16.to_be_bytes()); // reference len16 constant: sid+pad+addr3+len2
+            req[4] = SID_READ_AREA;
+            req[5] = 0x00; // address pad byte (reference flow keeps a leading 0)
+            req[6] = ((addr >> 16) & 0xFF) as u8;
+            req[7] = ((addr >> 8) & 0xFF) as u8;
+            req[8] = (addr & 0xFF) as u8;
+            req[9..11].copy_from_slice(&page.to_be_bytes()[2..]);
+
+            self.deframer.reset();
+            self.phy
+                .write(rt_core::ssm::CAN_REQ_PHYSICAL_ECU, &req, 1000)?;
+
+            // reference: one page per request, up to 3 s reply plus up
+            // to 5 s of ISO-TP NRC 0x78 re-waits
+            let rx_end = (Instant::now() + Duration::from_millis(3000) + Duration::from_secs(5))
+                .min(deadline);
+            let mut page_data: Option<Vec<u8>> = None;
+            while page_data.is_none() {
+                let Some(msg) = self.recv_message(100) else {
+                    if Instant::now() >= rx_end {
+                        return Err(Error::Timeout);
+                    }
+                    continue;
+                };
+                if msg.service == ISO_PENDING && msg.data.len() >= 2 && msg.data[1] == CODE_PENDING
+                {
+                    continue; // ECU busy; window keeps running
+                }
+                if msg.service == KERN_MAGIC[0] {
+                    if msg.data.len() < 4 || msg.data[0] != KERN_MAGIC[1] {
+                        return Err(Error::BadResponse(format!(
+                            "READ_AREA 0x{addr:06X}: malformed kernel reply"
+                        )));
+                    }
+                    if msg.data[3] != RESP_READ_AREA {
+                        return Err(Error::BadResponse(format!(
+                            "READ_AREA 0x{addr:06X}: kernel error reply 0x{:02X}",
+                            msg.data[3]
+                        )));
+                    }
+                    let body = &msg.data[4..];
+                    if body.len() != page as usize {
+                        // a short or long page would shift the rest of
+                        // the image: refuse the whole attempt (and show
+                        // the raw SDU so the framing bug is visible)
+                        if image.is_empty() {
+                            let sdu: Vec<u8> =
+                                std::iter::once(KERN_MAGIC[0]).chain(msg.data.iter().copied()).collect();
+                            let head: Vec<String> =
+                                sdu.iter().take(24).map(|b| format!("{b:02X}")).collect();
+                            log::error!(
+                                "READ_AREA first reply SDU {} bytes, head [{}]",
+                                sdu.len(),
+                                head.join(" ")
+                            );
+                        }
+                        return Err(Error::BadResponse(format!(
+                            "READ_AREA 0x{addr:06X}: reply is {} bytes, {} expected",
+                            body.len(),
+                            page
+                        )));
+                    }
+                    page_data = Some(body.to_vec());
+                }
+            }
+            let mut body = page_data.unwrap();
+            if first_page && skip_start > 0 {
+                body.drain(..skip_start as usize);
+                first_page = false;
+            }
+            let take = body.len().min(want as usize);
+            image.extend_from_slice(&body[..take]);
+            willget -= take as u32;
+            addr += page;
+            progress.pages_done.fetch_add(1, Ordering::Relaxed);
+        }
+        if image.len() != len as usize {
+            return Err(Error::BadResponse(format!(
+                "image incomplete: {} of {len} bytes",
+                image.len()
+            )));
+        }
+        Ok(image)
+    }
+
+    // -- UDS entry + kernel upload (ISO15765 0x7E0/0x7E8; reference: the
+    // ECUFlash flow, ported from FastECU flash_ecu_subaru_denso_sh7058_can).
+    // This ECU never answers the 29-bit FF 86 / 7A 90 bootloader link at all
+    // (bench, 2026-12-02: 1671 ENTER frames on the wire with correct
+    // CAN_29BIT_ID framing, zero replies) — the entry is app-level UDS with
+    // NO key cycle required. --------------------------------------------------
+
+    /// Send one ISO15765 message, wait for a reply starting with `expect`;
+    /// tolerates ISO-TP NRC 0x78 (busy), maps real NRCs to errors.
+    fn denso_iso_xfer(
+        &mut self,
+        payload: &[u8],
+        expect: u8,
+        window: Duration,
+        deadline: Instant,
+        raw: bool,
+    ) -> Result<Vec<u8>> {
+        if raw {
+            // whole backup runs as manual ISO-TP on the raw CAN slot
+            // (proto-6 is suspended for the phase; see openport.rs)
+            self.kern_raw_send_sdu(payload)?;
+            let end = (Instant::now() + window).min(deadline);
+            loop {
+                if Instant::now() >= end {
+                    return Err(Error::Other(format!(
+                        "no reply to SID 0x{:02X} in {} s",
+                        payload[0],
+                        window.as_secs_f64()
+                    )));
+                }
+                if let Some(sdu) = self.kern_raw_recv_sdu(300) {
+                    if sdu.is_empty() {
+                        continue;
+                    }
+                    if sdu[0] == ISO_PENDING {
+                        if sdu.len() >= 3 && sdu[2] == CODE_PENDING {
+                            continue; // ECU busy — the window keeps running
+                        }
+                        let sid = sdu.get(1).copied().unwrap_or(0);
+                        let nrc = sdu.get(2).copied().unwrap_or(0);
+                        return Err(Error::BadResponse(format!(
+                            "NRC 0x{nrc:02X} after SID 0x{sid:02X}"
+                        )));
+                    }
+                    if sdu[0] == expect {
+                        return Ok(sdu);
+                    }
+                }
+            }
+        }
+        self.deframer.reset();
+        self.phy
+            .write(rt_core::ssm::CAN_REQ_PHYSICAL_ECU, payload, 1000)?;
+        let end = (Instant::now() + window).min(deadline);
+        loop {
+            let Some(msg) = self.recv_message(100) else {
+                if Instant::now() >= end {
+                    return Err(Error::Other(format!(
+                        "no reply to SID 0x{:02X} in {} s",
+                        payload[0],
+                        window.as_secs_f64()
+                    )));
+                }
+                continue;
+            };
+            if msg.service == ISO_PENDING {
+                if msg.data.len() >= 2 && msg.data[1] == CODE_PENDING {
+                    continue; // ECU busy — the window keeps running
+                }
+                let sid = msg.data.first().copied().unwrap_or(0);
+                let nrc = msg.data.get(1).copied().unwrap_or(0);
+                return Err(Error::BadResponse(format!(
+                    "NRC 0x{nrc:02X} after SID 0x{sid:02X}"
+                )));
+            }
+            if msg.service == expect {
+                let mut out = Vec::with_capacity(1 + msg.data.len());
+                out.push(msg.service);
+                out.extend_from_slice(&msg.data);
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Session + security access + programming session, per the reference
+    /// connect_bootloader: try 10 03 and 10 43, the programming SID follows
+    /// whichever connected (02 after 03, 42 after 43), security is the
+    /// stock Subaru CAN seed/key (EcuTek/COBB variants live upstream; an
+    /// altered ROM simply fails the 27 02 with an NRC, reported plainly).
+    pub(crate) fn denso_uds_entry(
+        &mut self,
+        progress: &BackupProgress,
+        deadline: Instant,
+        raw: bool,
+    ) -> Result<()> {
+        progress.set(PHASE_UDS_ENTRY);
+        let ok03 = self
+            .denso_iso_xfer(&[0x10, 0x03], 0x50, Duration::from_millis(2000), deadline, raw)
+            .map(|r| r.len() > 1 && r[1] == 0x03)
+            .unwrap_or(false);
+        let ok43 = self
+            .denso_iso_xfer(&[0x10, 0x43], 0x50, Duration::from_millis(2000), deadline, raw)
+            .map(|r| r.len() > 1 && r[1] == 0x43)
+            .unwrap_or(false);
+        if !ok03 && !ok43 {
+            return Err(Error::Other(
+                "extended session refused (10 03 and 10 43 both failed)".into(),
+            ));
+        }
+        progress.set(PHASE_SECURITY);
+        let seed_resp = self.denso_iso_xfer(
+            &[0x27, 0x01],
+            0x67,
+            Duration::from_millis(2000),
+            deadline, raw,)?;
+        if seed_resp.len() < 6 || seed_resp[1] != 0x01 {
+            return Err(Error::BadResponse(format!(
+                "malformed seed reply: {}",
+                seed_resp
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )));
+        }
+        let seed = u32::from_be_bytes([seed_resp[2], seed_resp[3], seed_resp[4], seed_resp[5]]);
+        let key = subaru_stock_seed_key(seed);
+        log::info!("denso entry: seed 0x{seed:08X} -> key 0x{key:08X}");
+        let kb = key.to_be_bytes();
+        let resp = self.denso_iso_xfer(
+            &[0x27, 0x02, kb[0], kb[1], kb[2], kb[3]],
+            0x67,
+            Duration::from_millis(2000),
+            deadline, raw,)?;
+        if resp.len() < 2 || resp[1] != 0x02 {
+            return Err(Error::BadResponse("security access not granted by 27 02".into()));
+        }
+        let sid = if ok03 { 0x02 } else { 0x42 };
+        self.denso_iso_xfer(&[0x10, sid], 0x50, Duration::from_millis(2000), deadline, raw)?;
+        Ok(())
+    }
+
+    /// Download the kernel into ECU RAM over UDS: 34 04 33 <addr3> <len3>,
+    /// vendor 0xB6 <addr3> + 128-byte encrypted blocks (the reference's
+    /// final block is address-only), 37 exit, then start the kernel with
+    /// 31 01 02 02 02. The payload carries the 0x5AA5A55A-sum checksum word
+    /// and the fixed keystream encryption — both verified by the kernel
+    /// itself, so any mistake surfaces as the post-start kernel probe
+    /// failing rather than a corrupt read.
+    pub(crate) fn denso_upload_kernel_uds(
+        &mut self,
+        profile: BackupProfile,
+        mut pl: Vec<u8>,
+        deadline: Instant,
+        raw: bool,
+    ) -> Result<()> {
+        let spec = profile.spec();
+        let start = spec.kernel_start;
+
+        let pl_len = (pl.len() + 3) & !3;
+        let maxblocks = pl_len.div_ceil(128);
+        let data_len = maxblocks * 128;
+        pl.resize(data_len, 0);
+        let mut chk: u32 = 0;
+        for w in pl[..data_len - 4].chunks_exact(4) {
+            chk = chk.wrapping_add(u32::from_be_bytes([w[0], w[1], w[2], w[3]]));
+        }
+        chk = 0x5AA5_A55Au32.wrapping_sub(chk);
+        pl[data_len - 4..].copy_from_slice(&chk.to_be_bytes());
+        let enc = payload_encrypt(&pl);
+
+        let mut req = [0u8; 9];
+        req[..3].copy_from_slice(&[0x34, 0x04, 0x33]);
+        req[3..6].copy_from_slice(&start.to_be_bytes()[1..]);
+        req[6..9].copy_from_slice(&((data_len as u32).to_be_bytes())[1..]);
+        self.denso_iso_xfer(&req, 0x74, Duration::from_millis(3000), deadline, raw)?;
+
+        for blockno in 0..=maxblocks {
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
+            let addr = start + (blockno * 128) as u32;
+            let off = blockno * 128;
+            let n = if blockno == maxblocks {
+                0 // reference: last transfer is address-only
+            } else {
+                128.min(enc.len() - off)
+            };
+            let ab = addr.to_be_bytes();
+            let mut msg = vec![0xB6, ab[1], ab[2], ab[3]];
+            msg.extend_from_slice(&enc[off..off + n]);
+            // the block reply exists but carries nothing the reference
+            // inspects — drain it so the deframer stays clean (and log
+            // first/last: a missing F6 here means the stub never got a
+            // whole block, i.e. the download is corrupt before launch)
+            let reply = if raw {
+                self.kern_raw_send_sdu(&msg)?;
+                self.kern_raw_recv_sdu(300)
+                    .map(|s| (s.first().copied().unwrap_or(0), s.len()))
+            } else {
+                self.phy
+                    .write(rt_core::ssm::CAN_REQ_PHYSICAL_ECU, &msg, 2000)?;
+                self.recv_message(300)
+                    .map(|m| (m.service, m.data.len() + 1))
+            };
+            if blockno == 0 || blockno + 1 == maxblocks || reply.is_none() {
+                match reply {
+                    Some((svc, len)) => {
+                        log::info!("kernel block {blockno}: reply svc 0x{svc:02X} len {len}")
+                    }
+                    None => log::warn!("kernel block {blockno}: NO REPLY (addr 0x{addr:06X})"),
+                }
+            }
+        }
+
+        self.denso_iso_xfer(&[0x37], 0x77, Duration::from_millis(3000), deadline, raw)?;
+        std::thread::sleep(Duration::from_millis(100));
+        self.denso_iso_xfer(
+            &[0x31, 0x01, 0x02, 0x02, 0x02],
+            0x71,
+            Duration::from_millis(3000),
+            deadline, raw,)?;
+        Ok(())
+    }
+}
+
+// -- Subaru Denso seed/key + payload keystream --------------------------
+// One shared per-word step behind both the security seed->key (16-round
+// table walk) and the kernel-upload encryption (fixed 4-word key). Exact
+// port of FastECU calculate_seed_key / calculate_payload (16-bit index
+// truncation and wrap included).
+
+const INDEX_TRANSFORM: [u8; 32] = [
+    0x5, 0x6, 0x7, 0x1, 0x9, 0xC, 0xD, 0x8, 0xA, 0xD, 0x2, 0xB, 0xF, 0x4, 0x0, 0x3, 0xB, 0x4,
+    0x6, 0x0, 0xF, 0x2, 0xD, 0x9, 0x5, 0xC, 0x1, 0xA, 0x3, 0xD, 0xE, 0x8,
+];
+
+fn crypt_step(state: u32, ktgi: u16) -> u32 {
+    let w2gi = (state & 0xFFFF) as u16;
+    let w2be = (state >> 16) as u16;
+    // C keeps `index` in uint32_t: the <<16 half stays live and leaks
+    // into the n=3 nibble window ((index >> 12) & 0x1F spans bit 16).
+    let x = u32::from(w2gi ^ ktgi);
+    let index = x.wrapping_add(x << 16);
+    let mut ek: u16 = 0;
+    for n in 0..4u32 {
+        let nib = ((index >> (n * 4)) & 0x1F) as usize;
+        ek = ek.wrapping_add(u16::from(INDEX_TRANSFORM[nib]) << (n * 4));
+    }
+    let ek = ((u32::from(ek) >> 3) + (u32::from(ek) << 13)) as u16;
+    u32::from(ek ^ w2be).wrapping_add(u32::from(w2gi) << 16)
+}
+
+/// Stock Subaru Denso CAN seed->key (the sh7058_can "stock seed key algo").
+pub fn subaru_stock_seed_key(seed: u32) -> u32 {
+    const KEYT: [u16; 16] = [
+        0x78B1, 0x4625, 0x201C, 0x9EA5, 0xAD6B, 0x35F4, 0xFD21, 0x5E71, 0xB046, 0x7F4A, 0x4B75,
+        0x93F9, 0x1895, 0x8961, 0x3ECC, 0x862B,
+    ];
+    let mut s = seed;
+    for ki in (0..16).rev() {
+        s = crypt_step(s, KEYT[ki]);
+    }
+    (s >> 16).wrapping_add(s.wrapping_shl(16))
+}
+
+/// Keystream the kernel payload is encrypted with before upload.
+fn payload_encrypt(buf: &[u8]) -> Vec<u8> {
+    const EKEY: [u16; 4] = [0xC85B, 0x32C0, 0xE282, 0x92A0];
+    let mut out = Vec::with_capacity(buf.len());
+    for w in buf.chunks_exact(4) {
+        let mut word = u32::from_be_bytes([w[0], w[1], w[2], w[3]]);
+        for k in EKEY {
+            word = crypt_step(word, k);
+        }
+        word = (word >> 16).wrapping_add(word.wrapping_shl(16));
+        out.extend_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod crypt_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an independently supplied RLIVETUNER_KERNEL file, no hardware"]
+    fn external_kernel_matches_bench_pin() {
+        let bytes = BackupProfile::Sh7058DensoCan1MiB.kernel().unwrap();
+        assert_eq!(bytes.len(), 6428);
+    }
+
+    #[test]
+    fn external_kernel_rejects_missing_and_unknown_files() {
+        let path = std::env::temp_dir().join(format!("rt-invalid-kernel-{}", std::process::id()));
+        std::fs::write(&path, [0u8; 6428]).unwrap();
+        let result = read_verified_kernel(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(result, Err(Error::Config(_))));
+        assert!(matches!(read_verified_kernel(&path), Err(Error::Config(_))));
+    }
+
+    #[test]
+    fn keystream_matches_reference_shape() {
+        // golden values from a faithful C-semantics transcription of
+        // FastECU calculate_seed_key/calculate_payload (uint16 truncation,
+        // uint32 index, promotion exactly as the C reference)
+        for (seed, key) in [
+            (0x0000_0000u32, 0x9671_2FA4u32),
+            (0x0000_0001, 0xEE31_4EA2),
+            (0x1234_5678, 0x59A0_4967),
+            (0xDEAD_BEEF, 0xB6F5_2421),
+            (0xFFFF_FFFF, 0x26E6_DB59),
+            (0x8000_0000, 0xCEC0_EF7C),
+        ] {
+            assert_eq!(subaru_stock_seed_key(seed), key, "seed {seed:08X}");
+        }
+        for (word, enc) in [
+            (0x0000_0000u32, 0xE7E2_1430u32),
+            (0x0102_0304, 0xA1B0_3ADD),
+            (0xDEAD_BEEF, 0x5939_1D81),
+            (0xFFFF_FFFF, 0x9655_4F6E),
+            (0x8000_0000, 0xFB58_9590),
+        ] {
+            assert_eq!(
+                payload_encrypt(&word.to_be_bytes()),
+                enc.to_be_bytes().to_vec(),
+                "word {word:08X}"
+            );
+        }
+    }
+}

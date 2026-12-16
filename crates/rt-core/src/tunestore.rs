@@ -1,0 +1,709 @@
+//! ROM/tune manager store: per-vehicle metadata plus the ROM revisions
+//! and log files produced for each vehicle (SPEC.md §8.1). The store is
+//! a plain directory tree under a configurable root (default
+//! %USERPROFILE%\Documents\RLiveTuner\Manager):
+//!
+//! ```text
+//! <root>/vehicles/<vehicle-id>/
+//!     vehicle.json      metadata (make/model/year/VIN/mileage/mods/notes)
+//!     tunes.json        ROM revision records
+//!     logs.json         log records
+//!     dtc-reports/     completed active-code scans (one JSON per scan)
+//!     roms/             one copy per revision (name = <rev-id><ext>)
+//!     logs/             one copy per log file
+//! ```
+//!
+//! Metadata stays human-editable JSON; ROM/log bytes are content-hashed
+//! (sha256) so a revision can always be proven identical to what was
+//! flashed. No database, no locks: one process owns the store at a time.
+//!
+//! Identity gates (SPEC.md §8.1): a vehicle gains `ecu_id` when an ECU
+//! is identified on the bus and `rom_id` from the calibration token a
+//! ROM image declares (defs `id_string`). ROM revisions are filed only
+//! when the file's id matches the vehicle's `rom_id`; log files only
+//! when the connected ECU's id matches the vehicle's `ecu_id`. Nothing
+//! unidentified lands in a vehicle directory.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{Error, Result};
+
+/// Everything we track about one car.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Vehicle {
+    /// store-wide unique id: <slug(year-make-model)>-<8 hex>; doubles as
+    /// the vehicle dir name (uniqueness re-rolled in create_vehicle on
+    /// dir collision). Never shown in the manager list view.
+    pub id: String,
+    pub make: String,
+    pub model: String,
+    pub year: String,
+    #[serde(default)]
+    pub owner: String,
+    /// calibration id the vehicle's ROM declares (e.g. A2TB000N);
+    /// gate for filing ROM revisions under this vehicle
+    #[serde(default)]
+    pub rom_id: String,
+    /// ECU hardware id identified on the bus ($AA identify, e.g.
+    /// 52125A5007); gate for filing logs under this vehicle
+    #[serde(default)]
+    pub ecu_id: String,
+    pub vin: String,
+    pub mileage: String,
+    pub mods: Vec<String>,
+    pub notes: String,
+    pub created: i64,
+    pub updated: i64,
+}
+
+/// One ROM revision kept for a vehicle. `file` is relative to the
+/// vehicle dir (roms/<rev-id><ext>).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TuneRev {
+    pub id: String,
+    pub label: String,
+    pub notes: String,
+    pub file: String,
+    pub sha256: String,
+    pub size: u64,
+    pub created: i64,
+    /// where it came from: "import", "save" (edited in-app), "flash"…
+    pub origin: String,
+    /// calibration id the file declared when it was filed (gate proof)
+    #[serde(default)]
+    pub rom_id: String,
+    /// original path the copy was taken from (provenance only)
+    pub source_path: String,
+}
+
+/// A named logging-parameter selection for repeatable sessions
+/// (Logger tab profiles; the AI copilot authors these too). Global
+/// to the manager store — a profile names params, not a vehicle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LogProfile {
+    pub name: String,
+    /// exact set of param names to enable (everything else off)
+    pub params: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub created: i64,
+}
+
+/// One log file kept for a vehicle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub id: String,
+    pub note: String,
+    pub file: String,
+    pub sha256: String,
+    pub size: u64,
+    pub created: i64,
+    pub source_path: String,
+    /// ECU id identified on the bus when this log was filed (gate proof)
+    #[serde(default)]
+    pub ecu_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DtcFrame {
+    pub code: String,
+    pub rpm: f32,
+    pub coolant_c: i16,
+    pub vehicle_speed_kph: u8,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum StoredScan {
+    #[default]
+    NotScanned,
+    Unavailable {
+        reason: String,
+    },
+    Read {
+        codes: Vec<String>,
+        frames: Vec<DtcFrame>,
+        frame_error: Option<String>,
+    },
+}
+
+impl StoredScan {
+    pub fn codes(&self) -> &[String] {
+        match self {
+            Self::Read { codes, .. } => codes,
+            _ => &[],
+        }
+    }
+}
+
+/// `codes` remains the active set for legacy readers; `captured_at` is UTC Unix seconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DtcReport {
+    #[serde(default)]
+    pub stored: StoredScan,
+    pub id: String,
+    pub captured_at: i64,
+    pub ecu_id: String,
+    pub mileage_mi: Option<u64>,
+    pub source: DtcSource,
+    pub codes: Vec<String>,
+    #[serde(default)]
+    pub descriptions: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DtcSource {
+    SsmActive,
+    Mock,
+}
+
+static ID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// short unique-ish id: time-seeded counter (no external rand dep).
+fn new_id() -> String {
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0x5d3b);
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{:08x}{:03x}",
+        (seed ^ (seq.wrapping_mul(0x9e37_79b9))) & 0xffff_ffff,
+        seq & 0xfff
+    )
+}
+
+/// filesystem-safe slug from make/model (max 24 chars).
+fn slug(text: &str) -> String {
+    let mut out = String::new();
+    let mut dash = true;
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            dash = false;
+        } else if !dash {
+            out.push('-');
+            dash = true;
+        }
+    }
+    let s = out.trim_matches('-').to_string();
+    if s.len() > 24 {
+        s[..24].trim_end_matches('-').to_string()
+    } else {
+        s
+    }
+}
+
+fn sha256_of(path: &Path) -> Result<(String, u64)> {
+    let mut f = fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut size = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+        size,
+    ))
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let text = fs::read_to_string(path)?;
+    serde_json::from_str(&text).map_err(|e| Error::Parse(format!("{}: {e}", path.display())))
+}
+
+fn write_json<T: Serialize>(path: &Path, v: &T) -> Result<()> {
+    let text = serde_json::to_string_pretty(v).map_err(|e| Error::Other(e.to_string()))?;
+    fs::write(path, text)?;
+    Ok(())
+}
+
+/// copy src into the store and hash it; returns (stored name relative to
+/// `dir`, sha256, size). The stored name is `<id><ext-of-src>`.
+fn stage_copy(dir: &Path, id: &str, src: &Path) -> Result<(String, String, u64)> {
+    fs::create_dir_all(dir)?;
+    let ext = src
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let name = format!("{id}{ext}");
+    let dst = dir.join(&name);
+    fs::copy(src, &dst)?;
+    let (sha, size) = sha256_of(&dst)?;
+    Ok((name, sha, size))
+}
+
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    /// RLIVETUNER_MANAGER_ROOT override, else the configured root, else
+    /// %USERPROFILE%\Documents\RLiveTuner\Manager (HOME on posix).
+    pub fn default_root() -> PathBuf {
+        if let Ok(r) = std::env::var("RLIVETUNER_MANAGER_ROOT") {
+            if !r.is_empty() {
+                return PathBuf::from(r);
+            }
+        }
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        home.join("Documents").join("RLiveTuner").join("Manager")
+    }
+
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        fs::create_dir_all(root.join("vehicles"))?;
+        Ok(Self { root })
+    }
+
+    /// Open an existing archive without creating a store on disk.
+    pub fn open_existing(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        if !root.join("vehicles").is_dir() {
+            return Err(Error::Config("no vehicle archive at the store path".into()));
+        }
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// sha256 + size of any file (used to spot revisions already filed)
+    pub fn hash_file(path: &Path) -> (String, u64) {
+        sha256_of(path).unwrap_or_else(|_| ("0".repeat(64), 0))
+    }
+
+    fn vdir(&self, vid: &str) -> PathBuf {
+        self.root.join("vehicles").join(vid)
+    }
+
+    // ---------------- vehicles ----------------
+
+    pub fn list_vehicles(&self) -> Vec<Vehicle> {
+        let dir = self.vdir("");
+        let mut out = Vec::new();
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path().join("vehicle.json");
+                if let Ok(v) = read_json::<Vehicle>(&p) {
+                    out.push(v);
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            (a.year.as_str(), a.make.as_str(), a.model.as_str()).cmp(&(
+                b.year.as_str(),
+                b.make.as_str(),
+                b.model.as_str(),
+            ))
+        });
+        out
+    }
+
+    pub fn get_vehicle(&self, vid: &str) -> Option<Vehicle> {
+        read_json::<Vehicle>(&self.vdir(vid).join("vehicle.json")).ok()
+    }
+
+    pub fn saved_vehicle(&self, vid: &str) -> Result<Vehicle> {
+        let mut parts = Path::new(vid).components();
+        if !matches!(parts.next(), Some(std::path::Component::Normal(name)) if name == vid)
+            || parts.next().is_some()
+        {
+            return Err(Error::Config("unknown vehicle".into()));
+        }
+        self.get_vehicle(vid)
+            .filter(|v| v.id == vid)
+            .ok_or_else(|| Error::Config("unknown vehicle".into()))
+    }
+
+    fn marker_trigger_file(&self, vid: &str) -> Result<PathBuf> {
+        self.saved_vehicle(vid)?;
+        Ok(self.vdir(vid).join("marker-trigger.json"))
+    }
+
+    pub fn dtc_reports(&self, vid: &str) -> Result<Vec<DtcReport>> {
+        self.saved_vehicle(vid)?;
+        let dir = self.vdir(vid).join("dtc-reports");
+        let mut reports: Vec<DtcReport> = Vec::new();
+        if dir.try_exists()? {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "json") {
+                    reports.push(read_json(&path)?);
+                }
+            }
+        }
+        reports.sort_by(|a, b| (b.captured_at, &b.id).cmp(&(a.captured_at, &a.id)));
+        Ok(reports)
+    }
+
+    pub fn file_dtc_report(
+        &self,
+        vid: &str,
+        ecu_id: &str,
+        mileage_mi: Option<u64>,
+        source: DtcSource,
+        codes: Vec<String>,
+        stored: StoredScan,
+        descriptions: BTreeMap<String, String>,
+    ) -> Result<DtcReport> {
+        let vehicle = self.saved_vehicle(vid)?;
+        if ecu_id.is_empty() || !vehicle.ecu_id.eq_ignore_ascii_case(ecu_id) {
+            return Err(Error::Config(
+                "identified ECU does not match the saved vehicle".into(),
+            ));
+        }
+        let dir = self.vdir(vid).join("dtc-reports");
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        // Write once per scan, then publish; a failed write never replaces history.
+        let report = loop {
+            let id = new_id();
+            if !dir.join(format!("{id}.json")).try_exists()?
+                && !dir.join(format!("{id}.tmp")).try_exists()?
+            {
+                break DtcReport {
+                    id,
+                    captured_at: now_epoch(),
+                    ecu_id: ecu_id.into(),
+                    mileage_mi,
+                    source,
+                    codes,
+                    stored,
+                    descriptions,
+                };
+            }
+        };
+        let tmp = dir.join(format!("{}.tmp", report.id));
+        let file = dir.join(format!("{}.json", report.id));
+        if let Err(e) = write_json(&tmp, &report).and_then(|()| Ok(fs::rename(&tmp, file)?)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(report)
+    }
+
+    pub fn marker_trigger(&self, vid: &str) -> Result<crate::marker::MarkerTrigger> {
+        let path = self.marker_trigger_file(vid)?;
+        if path.try_exists()? {
+            read_json(&path)
+        } else {
+            Ok(Default::default())
+        }
+    }
+
+    pub fn save_marker_trigger(
+        &self,
+        vid: &str,
+        trigger: &crate::marker::MarkerTrigger,
+    ) -> Result<()> {
+        write_json(&self.marker_trigger_file(vid)?, trigger)
+    }
+
+    pub fn create_vehicle(&self, make: &str, model: &str, year: &str) -> Vehicle {
+        let mut base = slug(&format!("{year}-{make}-{model}"));
+        if base.is_empty() {
+            base = "vehicle".into();
+        }
+        // id collision (same slug + same nanosecond seed) gets a fresh
+        // roll rather than merging into an existing vehicle's dir
+        let id = loop {
+            let cand = format!("{base}-{}", &new_id()[..8]);
+            if !self.vdir(&cand).exists() {
+                break cand;
+            }
+        };
+        let v = Vehicle {
+            id,
+            make: make.trim().to_string(),
+            model: model.trim().to_string(),
+            year: year.trim().to_string(),
+            owner: String::new(),
+            rom_id: String::new(),
+            ecu_id: String::new(),
+            vin: String::new(),
+            mileage: String::new(),
+            mods: Vec::new(),
+            notes: String::new(),
+            created: now_epoch(),
+            updated: now_epoch(),
+        };
+        let dir = self.vdir(&v.id);
+        fs::create_dir_all(dir.join("roms")).ok();
+        fs::create_dir_all(dir.join("logs")).ok();
+        write_json(&dir.join("vehicle.json"), &v).ok();
+        v
+    }
+
+    /// persists caller's edits (bumps `updated`)
+    pub fn update_vehicle(&self, mut v: Vehicle) -> Result<Vehicle> {
+        v.updated = now_epoch();
+        write_json(&self.vdir(&v.id).join("vehicle.json"), &v)?;
+        Ok(v)
+    }
+
+    pub fn delete_vehicle(&self, vid: &str) -> Result<()> {
+        let dir = self.vdir(vid);
+        if dir.exists() {
+            fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    // ---------------- tunes (ROM revisions) ----------------
+
+    fn tune_file(&self, vid: &str) -> PathBuf {
+        self.vdir(vid).join("tunes.json")
+    }
+
+    pub fn list_tunes(&self, vid: &str) -> Vec<TuneRev> {
+        read_json(&self.tune_file(vid)).unwrap_or_default()
+    }
+
+    /// copies src under <vehicle>/roms/ and records it. `rom_id` is the
+    /// calibration id the file identifies as (caller resolves it via
+    /// defs); filing is refused unless it matches the vehicle's known
+    /// ROM ID — an unvalidated ROM never enters the vehicle dir.
+    pub fn add_tune(
+        &self,
+        vid: &str,
+        src: &Path,
+        label: &str,
+        notes: &str,
+        origin: &str,
+        rom_id: &str,
+    ) -> Result<TuneRev> {
+        let v = self
+            .get_vehicle(vid)
+            .ok_or_else(|| Error::Config(format!("unknown vehicle {vid}")))?;
+        let rom_id = rom_id.trim();
+        if v.rom_id.trim().is_empty() {
+            return Err(Error::Config(
+                "vehicle ROM ID not identified yet — connect to the vehicle or set the ROM ID on the vehicle page before filing ROMs".into(),
+            ));
+        }
+        if rom_id.is_empty() {
+            return Err(Error::Config(
+                "ROM image identifies as no known calibration (no defs block matches its internal id)".into(),
+            ));
+        }
+        if rom_id != v.rom_id {
+            return Err(Error::Config(format!(
+                "ROM ID mismatch: file identifies as {rom_id}, this vehicle is {}",
+                v.rom_id
+            )));
+        }
+        let id = new_id();
+        let (name, sha, size) = stage_copy(&self.vdir(vid).join("roms"), &id, src)?;
+        let rev = TuneRev {
+            id,
+            label: label.trim().to_string(),
+            notes: notes.trim().to_string(),
+            file: format!("roms/{name}"),
+            sha256: sha,
+            size,
+            created: now_epoch(),
+            origin: origin.to_string(),
+            rom_id: rom_id.to_string(),
+            source_path: src.display().to_string(),
+        };
+        let mut all = self.list_tunes(vid);
+        all.push(rev.clone());
+        write_json(&self.tune_file(vid), &all)?;
+        Ok(rev)
+    }
+
+    /// persists caller's label/notes edits
+    pub fn update_tune(&self, vid: &str, rev: TuneRev) -> Result<()> {
+        let mut all = self.list_tunes(vid);
+        if let Some(slot) = all.iter_mut().find(|t| t.id == rev.id) {
+            *slot = rev;
+            write_json(&self.tune_file(vid), &all)
+        } else {
+            Err(Error::Config(format!("unknown tune rev in {vid}")))
+        }
+    }
+
+    pub fn delete_tune(&self, vid: &str, rev_id: &str) -> Result<()> {
+        let all = self.list_tunes(vid);
+        if let Some(rev) = all.iter().find(|t| t.id == rev_id) {
+            let _ = fs::remove_file(self.vdir(vid).join(&rev.file));
+        }
+        let kept: Vec<TuneRev> = all.into_iter().filter(|t| t.id != rev_id).collect();
+        write_json(&self.tune_file(vid), &kept)
+    }
+
+    pub fn tune_path(&self, vid: &str, rev: &TuneRev) -> PathBuf {
+        self.vdir(vid).join(&rev.file)
+    }
+
+    /// rev whose copy is byte-identical to the file at `path`, if any
+    pub fn find_tune_by_sha(&self, vid: &str, sha: &str) -> Option<TuneRev> {
+        self.list_tunes(vid).into_iter().find(|t| t.sha256 == sha)
+    }
+
+    // ---------------- logs ----------------
+
+    fn log_file(&self, vid: &str) -> PathBuf {
+        self.vdir(vid).join("logs.json")
+    }
+
+    pub fn list_logs(&self, vid: &str) -> Vec<LogEntry> {
+        read_json(&self.log_file(vid)).unwrap_or_default()
+    }
+
+    /// files a log under the vehicle. `ecu_id` is the ECU identified on
+    /// the bus at filing time; logs enter the vehicle dir only when it
+    /// matches the vehicle's identified ECU (SPEC.md §8.1).
+    pub fn add_log(&self, vid: &str, src: &Path, note: &str, ecu_id: &str) -> Result<LogEntry> {
+        let v = self
+            .get_vehicle(vid)
+            .ok_or_else(|| Error::Config(format!("unknown vehicle {vid}")))?;
+        let ecu_id = ecu_id.trim();
+        if v.ecu_id.trim().is_empty() {
+            return Err(Error::Config(
+                "vehicle ECU ID not identified yet — connect to the vehicle before filing logs"
+                    .into(),
+            ));
+        }
+        if ecu_id.is_empty() {
+            return Err(Error::Config(
+                "no ECU identified on the bus — connect before filing logs".into(),
+            ));
+        }
+        if ecu_id != v.ecu_id {
+            return Err(Error::Config(format!(
+                "connected ECU {ecu_id} does not match this vehicle ({})",
+                v.ecu_id
+            )));
+        }
+        let id = new_id();
+        let (name, sha, size) = stage_copy(&self.vdir(vid).join("logs"), &id, src)?;
+        let e = LogEntry {
+            id,
+            note: note.trim().to_string(),
+            file: format!("logs/{name}"),
+            sha256: sha,
+            size,
+            created: now_epoch(),
+            source_path: src.display().to_string(),
+            ecu_id: ecu_id.to_string(),
+        };
+        let mut all = self.list_logs(vid);
+        all.push(e.clone());
+        write_json(&self.log_file(vid), &all)?;
+        Ok(e)
+    }
+
+    pub fn delete_log(&self, vid: &str, log_id: &str) -> Result<()> {
+        let all = self.list_logs(vid);
+        if let Some(l) = all.iter().find(|x| x.id == log_id) {
+            let _ = fs::remove_file(self.vdir(vid).join(&l.file));
+        }
+        let kept: Vec<LogEntry> = all.into_iter().filter(|x| x.id != log_id).collect();
+        write_json(&self.log_file(vid), &kept)
+    }
+
+    pub fn log_path(&self, vid: &str, entry: &LogEntry) -> PathBuf {
+        self.vdir(vid).join(&entry.file)
+    }
+
+    // ---- logging profiles: named param selections (Logger tab / AI) ----
+
+    fn profile_path(&self, name: &str) -> PathBuf {
+        let slug: String = name
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('_').to_string();
+        self.root.join("profiles").join(format!(
+            "{}.json",
+            if slug.is_empty() { "profile" } else { &slug }
+        ))
+    }
+
+    pub fn list_profiles(&self) -> Vec<LogProfile> {
+        let mut out = Vec::new();
+        if let Ok(rd) = fs::read_dir(self.root.join("profiles")) {
+            for e in rd.flatten() {
+                if e.path().extension().and_then(|x| x.to_str()) == Some("json") {
+                    if let Ok(txt) = fs::read_to_string(e.path()) {
+                        if let Ok(pr) = serde_json::from_str::<LogProfile>(&txt) {
+                            out.push(pr);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out
+    }
+
+    pub fn get_profile(&self, name: &str) -> Option<LogProfile> {
+        fs::read_to_string(self.profile_path(name))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+    }
+
+    /// create or overwrite — the name is the profile's identity
+    pub fn save_profile(&self, mut pr: LogProfile) -> Result<LogProfile> {
+        pr.name = pr.name.trim().to_string();
+        if pr.name.is_empty() {
+            return Err(Error::Config("profile name is empty".into()));
+        }
+        pr.params.retain(|n| !n.trim().is_empty());
+        pr.params.sort();
+        pr.params.dedup();
+        if pr.created == 0 {
+            pr.created = now_epoch();
+        }
+        let path = self.profile_path(&pr.name);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        write_json(&path, &pr)?;
+        Ok(pr)
+    }
+
+    pub fn delete_profile(&self, name: &str) -> Result<()> {
+        fs::remove_file(self.profile_path(name))
+            .map_err(|_| Error::Config(format!("no profile named {name}")))
+    }
+}

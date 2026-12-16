@@ -1,0 +1,48 @@
+# ---- Rust / Cargo build artifacts ----
+target/
+**/*.rs.bk
+# coverage / tooling output
+coverage/
+
+# ---- ROM / firmware images (multi-MB blobs; live in SubaruRoms, not the repo) ----
+*.hex
+*.bin
+**/fixtures/
+*.srec
+*.mot
+# ...unless a defs fixture is deliberately force-added (git add -f)
+
+# ---- runtime state / secrets ----
+.env
+.env.*
+*.pem
+*.key
+config.local.json
+logs/
+*.log
+# scratch dumps from live-tune sessions
+*.dump
+snapshot_*.json
+
+# ---- Windows / shell junk ----
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+*.lnk
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# ---- editors / IDEs ----
+.vscode/
+.idea/
+.vs/
+*.swp
+*~
+
+# ---- other OS ----
+.DS_Store
+
+# Cargo.lock IS tracked: this workspace ships binaries (rt-app), so
+# the lockfile is part of the build, not an artifact.

@@ -1,0 +1,18 @@
+[package]
+name = "rt-comms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+arc-swap.workspace = true
+crossbeam-channel.workspace = true
+log.workspace = true
+rt-core.workspace = true
+rtrb.workspace = true
+sha2 = "0.11.1"
+serialport = "4.10.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Devices_Communication", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }
