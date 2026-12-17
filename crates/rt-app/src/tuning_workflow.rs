@@ -1,0 +1,474 @@
+//! Editor handoff for physical reads, live tables and reviewed flash images.
+use super::{EcuRamSync, RtApp, Session, Tab, theme};
+use rt_agent::registry;
+use rt_core::snapshot::WorkerStatus;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Default, PartialEq, Eq)]
+enum Step {
+    #[default]
+    Edit,
+    Read,
+    Review,
+}
+
+#[derive(Default)]
+pub(super) struct Workflow {
+    step: Step,
+    offered: Option<u64>,
+    reconnect: Option<(String, u64)>,
+    matched: Option<(u64, PathBuf, bool)>,
+}
+
+impl Workflow {
+    pub(super) fn awaiting_key_cycle(&self) -> bool {
+        self.reconnect.is_some()
+    }
+
+    pub(super) fn live_matched(&self, session: &Session) -> bool {
+        self.mode(session, &session.worker.status.load()) == Some(true)
+    }
+
+    pub(super) fn reset_match(&mut self) {
+        self.matched = None;
+    }
+
+    fn record(&mut self, live: Option<bool>, session: &Session) {
+        let st = session.worker.status.load();
+        self.matched = live.and_then(|live| {
+            let path = session.rom.lock().ok()?.as_ref()?.doc.path.clone()?;
+            st.connected.then_some((st.connection_epoch, path, live))
+        });
+    }
+
+    pub(super) fn observe_open(&mut self, result: &Value, session: &Session) {
+        self.record(
+            match result["ramtune_status"].as_str() {
+                Some("ready") => Some(true),
+                Some("unsupported") => Some(false),
+                _ => None,
+            },
+            session,
+        );
+    }
+
+    pub(super) fn observe_sync(&mut self, sync: &EcuRamSync, session: &Session) {
+        self.record(
+            match sync {
+                EcuRamSync::Ready { .. } => Some(true),
+                EcuRamSync::Unsupported => Some(false),
+                _ => None,
+            },
+            session,
+        );
+    }
+
+    fn mode(&self, session: &Session, st: &WorkerStatus) -> Option<bool> {
+        let (epoch, path, live) = self.matched.as_ref()?;
+        if !st.connected || *epoch != st.connection_epoch || self.reconnect.is_some() {
+            return None;
+        }
+        let rom = session.rom.lock().ok()?;
+        (rom.as_ref()?.doc.path.as_ref()? == path).then_some(*live)
+    }
+}
+
+const RAM_WARNING: &str = "Power loss or a key cycle can erase RAM changes. Finish live tuning, capture the tables and write the resulting ROM before ending the session.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rt_comms::worker::WorkerCommand;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn read_handoff_protects_backup_and_prepares_separate_revisions() {
+        let dir = std::env::temp_dir().join(format!("rlt-workflow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("original.ecu-flash.bin");
+        let defs = dir.join("test.xml");
+        let mut bytes = vec![0; 1024 * 1024];
+        bytes[0x2000..0x2008].copy_from_slice(b"A2TBAM16");
+        std::fs::write(&source, &bytes).unwrap();
+        std::fs::write(
+            &defs,
+            r#"<roms><rom><romid><xmlid>A2TBAM16</xmlid>
+            <internalidaddress>2000</internalidaddress><internalidstring>A2TBAM16</internalidstring>
+            </romid><scaling name="raw" toexpr="x" frexpr="x" storagetype="uint8" endian="big"/>
+            <table name="Fuel" category="Fuel" type="3D" address="3000" scaling="raw">
+            <table name="X" type="X Axis" elements="2" address="2ffc" scaling="raw"/>
+            <table name="Y" type="Y Axis" elements="2" address="2ffe" scaling="raw"/>
+            </table></rom></roms>"#,
+        )
+        .unwrap();
+        let s = Session::start(30, None);
+        let mut app = RtApp::new(s.clone(), "mock", "", "");
+        let report = json!({"path":source, "ecu_id":"52125A5007", "connection_epoch":15});
+        app.accept_read(&report);
+        assert!(app.tab == Tab::Editor && app.workflow.awaiting_key_cycle());
+        assert!(!app.rom_loading && app.editor_note.contains("definitions"));
+        app.defs_path_text = defs.display().to_string();
+        app.accept_read(&report);
+        let open = app
+            .rom_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(open["xmlid"], "A2TBAM16");
+        assert!(open.get("ramtune_status").is_none());
+        app.rom_loading = false;
+        s.rom
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .doc
+            .set_bytes(0x4000, &[77])
+            .unwrap();
+        app.accept_read(&report);
+        assert!(!app.rom_loading && app.editor_note.contains("Preserve"));
+        assert!(registry::call(&s, "save_rom", &json!({}), "ui").is_err());
+        s.connect("mock").unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !s.worker.status.load().connected {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.workflow.observe_sync(&EcuRamSync::Unsupported, &s);
+        assert!(app.prepare_revision(false, true).is_err());
+        app.workflow.reconnect = None;
+        let (standard, sha, _) = app.prepare_revision(false, true).unwrap();
+        let edited = std::fs::read(&standard).unwrap();
+        assert_eq!(edited[0x4000], 77);
+        assert!(rt_core::matches_sha256(&edited, &sha));
+        s.command(WorkerCommand::RamTuneRegister {
+            name: "Fuel".into(),
+            rom_addr: 0x3000,
+            rom_bytes: vec![9, 8, 7, 6],
+        });
+        s.command(WorkerCommand::RamTuneAllocate { rom_addr: 0x3000 });
+        let (reply, recv) = std::sync::mpsc::channel();
+        s.command(WorkerCommand::RamTuneBarrier { reply });
+        recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let sync = super::super::enumerate_ecu_ramtune(&s).unwrap();
+        app.workflow.observe_sync(&sync, &s);
+        assert!(live_tables(&s));
+        let (live, _, _) = app.prepare_revision(true, true).unwrap();
+        assert_ne!(standard, live);
+        let tuned = std::fs::read(&live).unwrap();
+        assert_eq!(&tuned[0x3000..0x3004], &[9, 8, 7, 6]);
+        assert_eq!(tuned[0x4000], 77);
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        s.command(WorkerCommand::RamTuneRegister {
+            name: "Unknown".into(),
+            rom_addr: 0x3100,
+            rom_bytes: vec![1, 2, 3, 4],
+        });
+        s.command(WorkerCommand::RamTuneAllocate { rom_addr: 0x3100 });
+        let (reply, recv) = std::sync::mpsc::channel();
+        s.command(WorkerCommand::RamTuneBarrier { reply });
+        recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            app.prepare_revision(true, true)
+                .unwrap_err()
+                .contains("could not be matched")
+        );
+        app.workflow.observe_sync(&EcuRamSync::RomMismatch, &s);
+        assert!(app.prepare_revision(false, true).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+fn live_tables(session: &Session) -> bool {
+    let rt = session.worker.ramtune.load();
+    rt.for_connection(&session.worker.status.load())
+        && rt.supported
+        && rt.tables.iter().any(|t| t.allocated || t.pending())
+}
+
+// Exclusive creation protects the baseline and prior tuning revisions.
+fn save_revision(source: &Path, image: &[u8]) -> Result<PathBuf, String> {
+    let source = std::path::absolute(source).map_err(|e| e.to_string())?;
+    for i in 1..=9999 {
+        let path = source.with_extension(format!("tuned-{i}.bin"));
+        let mut file = match std::fs::File::create_new(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot create {} ({e})", path.display())),
+        };
+        file.write_all(image)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("Incomplete file {} ({e})", path.display()))?;
+        return Ok(path);
+    }
+    Err("No free revision filename beside this ROM.".into())
+}
+
+impl RtApp {
+    pub(super) fn confirm_end_session(&self) -> bool {
+        if self.flash_backup.busy() {
+            return false;
+        }
+        !live_tables(&self.session)
+            || rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("End the live tuning session?")
+                .set_description(RAM_WARNING)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                == rfd::MessageDialogResult::Yes
+    }
+
+    fn accept_read(&mut self, report: &Value) {
+        let Some(path) = report["path"].as_str() else {
+            return;
+        };
+        self.workflow.step = Step::Edit;
+        self.workflow.reset_match();
+        let status = self.session.worker.status.load_full();
+        let id = report["ecu_id"].as_str().unwrap_or_default();
+        let epoch = report["connection_epoch"].as_u64().unwrap_or_default();
+        let reconnected =
+            status.connected && status.ecu_id == id && status.connection_epoch != epoch;
+        self.workflow.reconnect = (!reconnected).then(|| (id.into(), epoch));
+        self.tab = Tab::Editor;
+        self.rom_path_text = path.into();
+        if self.rom_loading
+            || self
+                .session
+                .rom
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|rs| !rs.doc.edited.is_empty())
+        {
+            self.editor_note =
+                "Read saved. Preserve your open edits, then choose Open ROM to load the backup."
+                    .into();
+        } else if self.defs_path_text.trim().is_empty() {
+            self.editor_note =
+                "Read saved. Select matching definitions below and choose Open ROM.".into();
+        } else {
+            // The ECU application is asleep until the key cycle.
+            self.open_editor_rom(reconnected);
+        }
+    }
+
+    pub(super) fn tuning_status(&mut self, ui: &mut egui::Ui) {
+        self.flash_backup.poll_write();
+        if let Some(report) = self.flash_backup.poll_read() {
+            self.accept_read(&report);
+        }
+        let st = self.session.worker.status.load_full();
+        let connected = st.connected && !st.mock_flash_backup && st.denso_backup.is_some();
+        if let Some((id, epoch)) = &self.workflow.reconnect {
+            if connected && st.connection_epoch != *epoch && st.ecu_id == *id {
+                self.workflow.reconnect = None;
+                self.workflow.offered = Some(st.connection_epoch);
+                if !self.rom_loading && self.session.rom.lock().unwrap().is_some() {
+                    self.start_ram_sync();
+                }
+            }
+        }
+        if ui.ctx().input(|i| i.viewport().close_requested()) && !self.confirm_end_session() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        let live = live_tables(&self.session);
+        let offer = connected
+            && self.workflow.offered != Some(st.connection_epoch)
+            && self.workflow.step == Step::Edit
+            && !self.flash_backup.busy();
+        if self.workflow.reconnect.is_some() || offer || live || self.flash_backup.busy() {
+            egui::Panel::top("tuning_next_step").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if self.flash_backup.busy() {
+                        ui.colored_label(theme::WARN, "ECU operation in progress. Keep power and adapter connected.");
+                    } else if let Some((id, _)) = &self.workflow.reconnect {
+                        ui.strong(format!("Read complete · {id}"));
+                        ui.label("Turn ignition OFF, then ON. Disconnect and reconnect to this ECU before tuning.");
+                        if ui.button("Dismiss").clicked() {
+                            self.workflow.reconnect = None;
+                        }
+                    } else if live {
+                        ui.colored_label(theme::WARN, RAM_WARNING);
+                    } else if offer {
+                        ui.strong(format!("ECU {} connected", st.ecu_id));
+                        ui.label("Start with a fresh ROM backup.");
+                        if ui.add_enabled(!self.rom_loading && self.ram_sync_rx.is_none(),
+                            egui::Button::new("Read ECU into Editor")).clicked() {
+                            self.flash_backup.begin_editor_read(&self.session, &st.ecu_id);
+                            self.workflow.offered = Some(st.connection_epoch);
+                            self.workflow.step = Step::Read;
+                            self.tab = Tab::Editor;
+                        }
+                        if ui.add_enabled(!self.rom_loading, egui::Button::new("Open file instead…")).clicked() {
+                            self.workflow.offered = Some(st.connection_epoch);
+                            self.tab = Tab::Editor;
+                            if let Some(path) = rfd::FileDialog::new().add_filter("ROM image", &["bin","hex","smw","sgen"]).pick_file() {
+                                self.rom_path_text = path.display().to_string();
+                                let edited = self.session.rom.lock().unwrap().as_ref().is_some_and(|rs| !rs.doc.edited.is_empty());
+                                if !edited && !self.defs_path_text.trim().is_empty() {
+                                    self.open_rom_now();
+                                } else {
+                                    self.editor_note = "Save any open edits, confirm the definitions and choose Open ROM.".into();
+                                }
+                            }
+                        }
+                        if ui.button("Later").clicked() {
+                            self.workflow.offered = Some(st.connection_epoch);
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    pub(super) fn editor_workflow(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.workflow.step != Step::Edit {
+            let reading = self.workflow.step == Step::Read;
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.flash_backup.busy(),
+                        egui::Button::new("← Back to editor"),
+                    )
+                    .clicked()
+                {
+                    self.workflow.step = Step::Edit;
+                }
+                ui.heading(if reading {
+                    "Read ECU into Editor"
+                } else {
+                    "Review and write ROM"
+                });
+            });
+            egui::ScrollArea::vertical().id_salt("editor_flash").show(ui, |ui| {
+                if reading {
+                    ui.label("Choose a new backup file. After a successful read, the editor will use that file and your selected definitions.");
+                    if live_tables(&self.session) {
+                        ui.colored_label(theme::WARN, "Capture your live tune before reading. A read interrupts the ECU application.");
+                    } else {
+                        self.flash_backup.editor_read(ui, &self.session);
+                    }
+                } else {
+                    ui.label(&self.editor_note);
+                    self.flash_backup.editor_write(ui, &self.session);
+                }
+            });
+            return true;
+        }
+        let st = self.session.worker.status.load_full();
+        if st.connected && st.denso_backup.is_some() && self.workflow.reconnect.is_none() {
+            ui.horizontal_wrapped(|ui| {
+                let idle =
+                    !self.rom_loading && self.ram_sync_rx.is_none() && !self.flash_backup.busy();
+                if ui
+                    .add_enabled(
+                        idle && !live_tables(&self.session),
+                        egui::Button::new("Read ECU…"),
+                    )
+                    .clicked()
+                {
+                    self.flash_backup.begin_editor_read(&self.session, &st.ecu_id);
+                    self.workflow.step = Step::Read;
+                    self.workflow.offered = Some(st.connection_epoch);
+                }
+                if let Some(live) = self.workflow.mode(&self.session, &st) {
+                    if live {
+                        ui.strong("Live tuning");
+                        ui.label("Power loss erases RAM edits. Finish tuning, capture the tables and write before shutdown.");
+                    } else {
+                        ui.strong("Standard reflash");
+                        ui.label("Edit the ROM, save a revision and review it before writing.");
+                    }
+                    if ui
+                        .add_enabled(
+                            idle && !st.running,
+                            egui::Button::new(if live {
+                                "Capture RAM & review write…"
+                            } else {
+                                "Prepare ROM for write…"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.prepare_edited_rom(live, true);
+                    }
+                    if st.running {
+                        ui.label("Stop logging before preparing a write.");
+                    }
+                } else if self.session.rom.lock().unwrap().is_some() {
+                    ui.label("Verify the ROM against the connected ECU before preparing a write.");
+                }
+            });
+        }
+        false
+    }
+
+    pub(super) fn prepare_edited_rom(&mut self, live: bool, review: bool) {
+        let result = self.prepare_revision(live, review);
+        match result {
+            Ok((path, sha, epoch)) => {
+                self.editor_note = format!(
+                    "Saved a separate tuning revision at {path}. Review it before writing."
+                );
+                if review {
+                    self.flash_backup.stage_editor_image(path, sha, epoch, live);
+                    self.workflow.step = Step::Review;
+                }
+            }
+            Err(err) => self.editor_note = format!("ROM preparation stopped. {err}"),
+        }
+    }
+
+    fn prepare_revision(&self, live: bool, review: bool) -> Result<(String, String, u64), String> {
+        let st = self.session.worker.status.load_full();
+        if self.workflow.mode(&self.session, &st) != Some(live) {
+            return Err("Open a matching ROM and refresh the ECU connection first.".into());
+        }
+        if live {
+            let rt = self.session.worker.ramtune.load_full();
+            if !rt.for_connection(&st)
+                || !rt.directory_verified()
+                || rt.tables.iter().any(|t| t.pending())
+                || !self.ram_loading.is_empty()
+            {
+                return Err("Finish pending RAM operations and refresh the tables.".into());
+            }
+            registry::call(
+                &self.session,
+                "commit_live_tune_to_rom",
+                &json!({"require_complete":true}),
+                "ui",
+            )?;
+        }
+        let now = self.session.worker.status.load_full();
+        if now.ecu_id != st.ecu_id || self.workflow.mode(&self.session, &now) != Some(live) {
+            return Err("ECU or ROM changed during preparation.".into());
+        }
+        let (source, image) = {
+            let guard = self.session.rom.lock().unwrap();
+            let doc = &guard.as_ref().ok_or("Open a ROM first.")?.doc;
+            if review && (doc.origin != 0 || doc.image.len() != 1024 * 1024) {
+                return Err("A complete 1 MiB image starting at address zero is required.".into());
+            }
+            (
+                doc.path.clone().ok_or("ROM needs a source path.")?,
+                doc.image.clone(),
+            )
+        };
+        let path = save_revision(&source, &image)?;
+        Ok((
+            path.display().to_string(),
+            Sha256::digest(&image)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            st.connection_epoch,
+        ))
+    }
+}

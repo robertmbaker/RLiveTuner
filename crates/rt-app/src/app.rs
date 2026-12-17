@@ -43,6 +43,8 @@ mod diagnostics_ui;
 mod diagnostics_ui_e2e;
 #[path = "flash_backup_ui.rs"]
 mod flash_backup_ui;
+#[path = "tuning_workflow.rs"]
+mod tuning_workflow;
 #[cfg(test)]
 #[path = "map_edit_e2e.rs"]
 mod map_edit_e2e;
@@ -249,6 +251,7 @@ pub struct RtApp {
     rom_compare: rom_compare_ui::ComparePanel,
     diagnostics: diagnostics_ui::DiagnosticsPanel,
     flash_backup: flash_backup_ui::FlashBackupPanel,
+    workflow: tuning_workflow::Workflow,
     active_dtcs: active_dtc_ui::ActiveDtcPanel,
     table_filter: String,
     pub table_sel: Option<usize>,
@@ -391,8 +394,7 @@ pub fn file_take(
 impl RtApp {
     /// `adapter_pref` preselects the combo but connects nothing: the
     /// session always starts with no adapter attached.
-    /// `start_tab` is "", "manager", "logger" or "editor"; empty means
-    /// the workflow gate: vehicles tab until a vehicle is remembered.
+    /// The Vehicles tab is the default even when a vehicle is remembered.
     pub fn new(
         session: Arc<Session>,
         adapter_pref: &str,
@@ -409,8 +411,7 @@ impl RtApp {
                 .unwrap_or_else(|| "offline (set RLIVETUNER_AI_KEY)".into())
         );
         // manager store: config.json manager.root > default_root(); the
-        // last opened vehicle is restored so routine launches land in
-        // the main UI (SPEC.md §8.1)
+        // last opened vehicle remains selected on the Vehicles tab.
         let cfg = rt_agent::hub::config();
         let mgr_root = cfg
             .as_ref()
@@ -446,14 +447,13 @@ impl RtApp {
             })
             .unwrap_or_default();
         let tab = match start_tab {
-            "manager" => Tab::Manager,
+            "manager" | "vehicles" | "vehicle" => Tab::Manager,
             "editor" => Tab::Editor,
             "logger" => Tab::Logger,
             "telemetry" => Tab::Telemetry,
             "diagnostics" => Tab::Diagnostics,
             "logcfg" | "sd" => Tab::LogCfg,
-            _ if mgr_vehicle.is_none() => Tab::Manager,
-            _ => Tab::Logger,
+            _ => Tab::Manager,
         };
         // ONE pair: `unbounded().0` + `unbounded().1` would be two
         // separate channels (orphaned sender + orphaned receiver) and
@@ -506,6 +506,7 @@ impl RtApp {
             rom_compare: Default::default(),
             diagnostics: Default::default(),
             flash_backup: Default::default(),
+            workflow: Default::default(),
             active_dtcs: Default::default(),
             table_filter: String::new(),
             table_sel: None,
@@ -562,6 +563,17 @@ impl RtApp {
     /// write the edited ROM model to disk (original path unless one is
     /// given); result lands in editor_note
     fn save_rom_now(&mut self, path: Option<String>) {
+        let backup = self.session.rom.lock().unwrap().as_ref()
+            .and_then(|rs| rs.doc.path.clone())
+            .filter(|p| p.to_string_lossy().to_ascii_lowercase().ends_with(".ecu-flash.bin"));
+        let path = if path.is_none() && let Some(source) = backup {
+            let Some(new_path) = rfd::FileDialog::new()
+                .set_directory(source.parent().unwrap_or(Path::new(".")))
+                .set_file_name("tuned.bin")
+                .set_title("Save a tuned copy and keep the ECU backup")
+                .save_file() else { return };
+            Some(new_path.display().to_string())
+        } else { path };
         let args = match path {
             Some(p) => json!({"path": p}),
             None => json!({}),
@@ -1624,6 +1636,9 @@ impl RtApp {
                 })
                 .clicked()
             {
+                if attached && !self.confirm_end_session() {
+                    return;
+                }
                 let tool = if attached { "disconnect" } else { "connect" };
                 let args = if attached {
                     json!({})
@@ -1939,9 +1954,15 @@ impl RtApp {
 
     /// kick off the background open_rom call for the current path fields
     pub fn open_rom_now(&mut self) {
+        self.open_editor_rom(!self.workflow.awaiting_key_cycle());
+    }
+
+    fn open_editor_rom(&mut self, sync: bool) {
         if self.rom_loading {
             return;
         }
+        self.workflow.reset_match();
+        self.ram_sync_rx = None;
         self.rom_loading = true;
         self.editor_note = "opening ROM + defs…".into();
         let s = Arc::clone(&self.session);
@@ -1956,7 +1977,9 @@ impl RtApp {
                 "ui",
             );
             if let Ok(Value::Object(ref mut map)) = out {
-                if s.worker.status.load().connected {
+                let status = s.worker.status.load_full();
+                if sync && status.connected {
+                    map.insert("sync_epoch".into(), json!(status.connection_epoch));
                     if let Some(sync) = enumerate_ecu_ramtune(&s) {
                         match sync {
                             EcuRamSync::RomMismatch => {
@@ -2197,6 +2220,14 @@ impl RtApp {
                             v["total_tables"].as_u64().unwrap_or(0),
                             v["editable"].as_u64().unwrap_or(0),
                         );
+                        let st = self.session.worker.status.load_full();
+                        if st.connected && !self.workflow.awaiting_key_cycle()
+                            && v["sync_epoch"].as_u64() != Some(st.connection_epoch)
+                        {
+                            self.start_ram_sync();
+                        } else {
+                            self.workflow.observe_open(&v, &self.session);
+                        }
                         match v["ramtune_status"].as_str() {
                             Some("ready") => {
                                 let in_ram = v["ramtune_in_ram"].as_u64().unwrap_or(0);
@@ -2279,6 +2310,9 @@ impl RtApp {
                     Err(e) => self.editor_note = format!("open failed: {e}"),
                 }
             }
+        }
+        if self.editor_workflow(ui) {
+            return;
         }
         // ---- open bar ----
         ui.horizontal(|ui| {
@@ -2387,50 +2421,10 @@ impl RtApp {
                         self.save_rom_now(Some(p.display().to_string()));
                     }
                 }
-                // Live-tune end step: pull the ECU's current RAM table bytes
-                // and bake them into the ROM model, then write a NEW file —
-                // the source image is never overwritten, and flashing that
-                // file stays with ECUFlash or similar (checksum there).
-                if ui.button("Commit ECU tune \u{2192} new ROM file").clicked() {
-                    match registry::call(&self.session, "commit_live_tune_to_rom", &json!({}), "ui") {
-                        Ok(v) => {
-                            let n = v["committed"].as_array().map(|a| a.len()).unwrap_or(0);
-                            let sync = v["in_sync"].as_array().map(|a| a.len()).unwrap_or(0);
-                            let unk = v["not_in_defs"].as_array().map(|a| a.len()).unwrap_or(0);
-                            if n == 0 {
-                                self.editor_note = format!(
-                                    "ECU RAM tables already match the ROM model ({sync} in sync{})",
-                                    if unk > 0 { format!(", {unk} RAM table(s) not in defs") } else { String::new() },
-                                );
-                            } else {
-                                let src = self.session.rom.lock().unwrap()
-                                    .as_ref().and_then(|rs| rs.doc.path.clone());
-                                match src {
-                                    Some(p) => {
-                                        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("hex").to_string();
-                                        let mut cand = p.with_extension(format!("tuned.{ext}"));
-                                        let mut i = 2;
-                                        while cand.exists() {
-                                            cand = p.with_extension(format!("tuned-{i}.{ext}"));
-                                            i += 1;
-                                        }
-                                        match registry::call(&self.session, "save_rom",
-                                                &json!({"path": cand.display().to_string()}), "ui") {
-                                            Ok(sv) => self.editor_note = format!(
-                                                "committed {n} ECU table(s) ({} in sync) \u{2192} {} \u{2014} flash this file with ECUFlash or similar",
-                                                sync,
-                                                sv["saved"].as_str().unwrap_or("?")),
-                                            Err(e) => self.editor_note = format!(
-                                                "committed {n} table(s) into the ROM model, but save failed: {e}"),
-                                        }
-                                    }
-                                    None => self.editor_note = format!(
-                                        "committed {n} table(s) into the ROM model; source has no path \u{2014} use Save as\u{2026}"),
-                                }
-                            }
-                        }
-                        Err(e) => self.editor_note = format!("commit live tune: {e}"),
-                    }
+                if self.workflow.live_matched(&self.session)
+                    && ui.button("Capture RAM to file…").on_hover_text("Save a new revision without writing the ECU").clicked()
+                {
+                    self.prepare_edited_rom(true, false);
                 }
                 ui.colored_label(
                     if edited_n > 0 { theme::WARN } else { theme::MUTED },
@@ -4975,7 +4969,8 @@ impl RtApp {
             self.grid_ram.clear();
             self.ram_sync_rx = None;
             self.ram_connection_epoch = epoch;
-            if epoch.is_some() && !self.rom_loading && self.session.rom.lock().unwrap().is_some() {
+            self.workflow.reset_match();
+            if epoch.is_some() && !self.workflow.awaiting_key_cycle() && !self.rom_loading && self.session.rom.lock().unwrap().is_some() {
                 self.start_ram_sync();
             }
         }
@@ -4983,6 +4978,7 @@ impl RtApp {
             match rx.try_recv() {
                 Ok(sync) => {
                     self.ram_sync_rx = None;
+                    self.workflow.observe_sync(&sync, &self.session);
                     self.editor_note = match sync {
                         EcuRamSync::Failed(error) => format!("RAM sync failed: {error}"),
                         EcuRamSync::Ready { in_ram, running } if in_ram > 0 => {
@@ -5043,6 +5039,7 @@ impl RtApp {
             }
         }
 
+        self.tuning_status(ui);
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         // AI chat lives in the always-visible left pane (agent stays

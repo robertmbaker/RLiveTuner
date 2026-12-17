@@ -9,6 +9,21 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
+fn startup_driver(args: &[String], has_openport: impl FnOnce() -> bool) -> String {
+    flag(args, "--driver")
+        .unwrap_or_else(|| if has_openport() { "openport" } else { "mock" }.into())
+}
+
+#[test]
+fn driver_override_takes_priority_over_discovery() {
+    assert_eq!(startup_driver(&[], || true), "openport");
+    assert_eq!(startup_driver(&[], || false), "mock");
+    for driver in ["mock", "openport"] {
+        let args = ["--driver".to_owned(), driver.to_owned()];
+        assert_eq!(startup_driver(&args, || panic!("unexpected scan")), driver);
+    }
+}
+
 /// Mirror log output to %APPDATA%/RLiveTuner/logs in addition to
 /// stderr. A GUI-launched rt-app has no console, and write-path
 /// diagnostics (per-block CRC pairs, kernel command heads) must be
@@ -55,7 +70,7 @@ fn main() -> Result<(), eframe::Error> {
         log::warn!("file log unavailable; logging to stderr only");
     }
     let args: Vec<String> = env::args().collect();
-    let driver = flag(&args, "--driver").unwrap_or_else(|| "mock".into());
+    let driver = startup_driver(&args, || !rt_comms::openport::find_interfaces().is_empty());
     let start_tab = flag(&args, "--tab").unwrap_or_default();
     let args_open = args.iter().any(|a| a == "--open");
     let rom_arg = flag(&args, "--rom").unwrap_or_default();

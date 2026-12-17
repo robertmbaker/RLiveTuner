@@ -22,6 +22,7 @@ use crate::livatune::MAX_READ_PAYLOAD;
 use crate::phy::{CanFrame, Framing, Phy};
 
 pub struct SsmCan {
+    resident_profile: Option<denso_backup::BackupProfile>,
     phy: Box<dyn Phy>,
     resp_id: u32,
     deframer: Deframer,
@@ -107,6 +108,7 @@ impl SsmCan {
         };
         Self {
             phy,
+            resident_profile: None,
             resp_id,
             deframer: Deframer::new(),
             ecu_id: None,
@@ -263,6 +265,7 @@ impl SsmCan {
     pub fn ecu_init(&mut self) -> Result<Vec<u8>> {
         let msg = self.request(&[SERVICE_IDENTIFY], RESP_IDENTIFY, 3000)?;
         // Never retain the previous ID after a short or blank identify reply.
+        self.resident_profile = None;
         self.ecu_id = msg
             .data
             .get(3..8)

@@ -146,7 +146,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: crate::flash_backup::TOOL_PHYSICAL,
-            desc: "Read the ENTIRE physical ECU flash over the Subaru DensoCAN kernel path (read-only; bench only). The ECU enters its bootloader (power-cycle the ECU when prompted: ignition off, then on) then runs the stock read-only kernel. The SSM application is suspended during the read: stop logging first. Use the ecu_backup_profile, ECU ID and connection_epoch reported by worker_status. Creates a new absolute *.ecu-flash.bin file; never writes the ECU. The application resumes only after an ignition power-cycle.",
+            desc: "Read the ENTIRE physical ECU flash over the Subaru DensoCAN kernel path (read-only; bench only). The ECU enters its bootloader (power-cycle the ECU when prompted: ignition off, then on) then runs the verified external bench kernel for reading. The SSM application is suspended during the read: stop logging first. Use the ecu_backup_profile, ECU ID and connection_epoch reported by worker_status. Creates a new absolute *.ecu-flash.bin file; never writes the ECU. The application resumes only after an ignition power-cycle.",
             action: true,
             schema: json!({"type":"object","additionalProperties":false,"properties":{"profile":{"type":"string","enum":[rt_comms::ssm_can::denso_backup::BackupProfile::NAME_SH7058]},"path":{"type":"string"},"expected_ecu_id":{"type":"string"},"connection_epoch":{"type":"integer","minimum":0}},"required":["profile","path","expected_ecu_id","connection_epoch"]}),
         },
@@ -561,6 +561,11 @@ const ALWAYS_CONFIRM: &[&str] = &[
 /// from agents pass the policy gate first; when queued under Confirm
 /// the result reports the confirmation id and nothing runs yet.
 pub fn call(s: &Session, name: &str, args: &Value, caller: &str) -> Result<Value, String> {
+    if caller != "ui" && name == crate::flash_backup::TOOL_PHYSICAL
+        && args["profile"].as_str() == Some(rt_comms::ssm_can::denso_backup::BackupProfile::BUNDLED_READ)
+    {
+        return Err("Experimental bundled reads require manual selection in Diagnostics".into());
+    }
     let def = tools()
         .into_iter()
         .find(|t| t.name == name)
@@ -961,14 +966,21 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         }
         // The end-state of a live tune: bake the ECU's current RAM table
         // bytes into the open ROM image, then save_rom to a NEW file and
-        // flash that with ECUFlash or similar (checksum recomputed there).
+        // review the saved image before flashing.
         "commit_live_tune_to_rom" => {
             let want_pull = args.get("pull").and_then(|v| v.as_bool()).unwrap_or(true);
             let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(3000);
             let rt = ram_snapshot_for_rom(s, want_pull, wait_ms)?;
+            let strict = args["require_complete"].as_bool().unwrap_or(false);
+            if strict && (!want_pull || !rt.for_connection(&s.worker.status.load())
+                || !rt.directory_verified() || rt.tables.iter().any(|t| t.pending()))
+            {
+                return Err("Finish pending RAM changes and refresh the live tables before preparing a ROM.".into());
+            }
 
             let mut g = s.rom.lock().unwrap();
             let rs = g.as_mut().ok_or("no ROM open (use open_rom)")?;
+            let mut updates = Vec::new();
             let mut committed = Vec::new();
             let mut in_sync = Vec::new();
             let mut not_in_defs = Vec::new();
@@ -991,6 +1003,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
                 let td = rs.store.roms[rs.rom_def_idx].tables.iter().find(|td| {
                     td.addr.is_some()
                         && td.complete()
+                        && td.fits(&rs.doc)
                         && ((rs.doc.origin + td.addr.unwrap()) & 0x00FF_FFFF) == st.rom_addr
                         && td.sizex * td.sizey * td.st.size() == live.len()
                 });
@@ -1002,16 +1015,21 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
                     }));
                     continue;
                 };
-                let name = td.name.trim().to_string();
+                updates.push((td.name.trim().to_string(), td.addr.unwrap(), st.rom_addr, live));
+            }
+            if strict && !not_in_defs.is_empty() {
+                return Err(format!("{} RAM table(s) could not be matched. Check definitions and refresh before writing.", not_in_defs.len()));
+            }
+            for (name, offset, rom_addr, live) in updates {
                 let changed = rs
                     .doc
-                    .set_bytes(td.addr.unwrap(), &live)
+                    .set_bytes(offset, &live)
                     .map_err(|e| e.to_string())?;
                 if changed == 0 {
                     in_sync.push(name);
                 } else {
                     committed.push(json!({"name": name,
-                                          "rom_addr": format!("{:#08x}", st.rom_addr),
+                                          "rom_addr": format!("{rom_addr:#08x}"),
                                           "bytes": live.len(), "changed": changed}));
                 }
             }
@@ -1021,7 +1039,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
                 "in_sync": in_sync,
                 "not_in_defs": not_in_defs,
                 "edited_bytes_total": rs.doc.edited.len(),
-                "note": "ROM image updated in memory only. save_rom to a NEW file, then                          flash with ECUFlash or similar (subarudbw checksum recomputed there)."
+                "note": "ROM updated in memory. Save a new image and review it before writing the ECU."
             }))
         }
         "get_marker_trigger" => {
@@ -1729,6 +1747,9 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
                 Some(p) => p.into(),
                 None => rs.doc.path.clone().ok_or("ROM has no path; supply one")?,
             };
+            if path.to_string_lossy().to_ascii_lowercase().ends_with(".ecu-flash.bin") && path.exists() {
+                return Err("Preserve the original ECU backup. Use Save as with a new filename.".into());
+            }
             if rs.doc.edited.is_empty() {
                 return Err("nothing edited to save".into());
             }

@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#060a12">
+  <title>RLiveTuner | Open-source Subaru ECU tuning</title>
+  <meta name="description" content="Log live Subaru ECU data, compare runs and edit calibration tables in one Windows app. RLiveTuner is in early alpha, bench tested on a 2008 Legacy GT Limited ECU.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+<div class="mast" id="top">
+  <img class="wrx" src="assets/wrx.webp" alt="Blue Subaru WRX on a tree-lined road" fetchpriority="high">
+  <header class="wrap">
+    <a class="brand" href="#top"><i></i>RLiveTuner</a>
+    <nav aria-label="Main"><a href="#features">Features</a><a href="#testing">Compatibility</a><a href="#project">Project</a><a href="https://github.com/robertmbaker/RLiveTuner" aria-label="RLiveTuner on GitHub (private repository)">GitHub</a></nav>
+    <a class="small-button" href="#questions">FAQ</a>
+  </header>
+  <div class="wrap hero">
+    <div class="label">Subaru ECU tuning <span>/</span> Early alpha</div>
+    <h1>RLive<span>Tuner</span></h1>
+    <p>Log live engine data, compare runs and edit your Subaru’s tune in one free, open-source Windows app.</p>
+    <div class="actions"><a class="button" href="#features">Explore features</a><a class="button secondary" href="#testing">Check compatibility</a></div>
+  </div>
+  <div class="wrap strip"><span>Free &amp; open source</span><a href="#testing">Bench tested <b>/</b> 2008 Subaru Legacy 2.5 GT Limited ECU</a></div>
+</div>
+
+<section class="wrap features" id="features">
+  <div class="split">
+    <div>
+      <div class="label">Live logging &amp; analysis</div>
+      <h2>What changed <br>between runs?</h2>
+      <p>Pick the signals you want to watch, like engine speed, throttle position and boost. Record a CSV log and mark the moments you want to revisit.</p>
+      <p>Open two recordings together and line them up to see where the traces diverge.</p>
+    </div>
+    <figure>
+      <figcaption>Engine speed <span>Illustrative data</span></figcaption>
+      <svg viewBox="0 0 480 200" role="img" aria-label="Example of two engine speed recordings over ten seconds. Run B shifts earlier than Run A.">
+        <defs>
+          <pattern id="grid" width="82" height="45" patternUnits="userSpaceOnUse" x="49" y="15"><path d="M0 45V0H82" stroke="#35435c" fill="none"/></pattern>
+        </defs>
+        <path fill="url(#grid)" d="M49 15H460V151H49z"/>
+        <g fill="#a5b6ce" font-family="Mono,monospace" font-size="12">
+          <text x="0" y="20">6,000</text><text x="0" y="65">4,500</text><text x="0" y="110">3,000</text><text x="0" y="155">1,500</text>
+          <text x="45" y="178">0s</text><text x="124" y="178">2s</text><text x="207" y="178">4s</text><text x="289" y="178">6s</text><text x="371" y="178">8s</text><text x="437" y="178">10s</text>
+        </g>
+        <g fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+          <path stroke="#528eff" d="M49 143Q75 142 98 125T147 83L170 59 190 39 212 19Q219 13 222 27L231 69Q233 79 242 74L268 62 315 33 351 15Q359 10 362 25L369 55Q371 64 380 61L409 51 459 29"/>
+          <path stroke="#6be0d4" stroke-dasharray="6 6" d="M49 146Q75 143 98 132L133 108 161 81 188 56Q193 52 195 63L203 95Q205 105 214 100L255 80 297 54 334 35Q340 32 343 47L350 74Q352 81 360 79L390 70 430 54 459 41"/>
+        </g>
+      </svg>
+      <div class="legend"><span>Run A</span><span>Run B</span><span>RPM</span></div>
+    </figure>
+  </div>
+  <div class="tools">
+    <div>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="18" rx="2"/><path d="M2 9h20M2 15h20M9 3v18M16 3v18"/></svg>
+      <h3>Edit calibration tables</h3>
+      <p>Compare ROM files and review table changes side by side. On an ECU with compatible MerpMod firmware, you can also test changes in RAM.</p>
+    </div>
+    <div>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 18a11 11 0 1 1 20 0H2ZM12 15l6-7M5 12h2M12 5v2"/><circle cx="12" cy="15" r="1.3"/></svg>
+      <h3>Track fault history</h3>
+      <p>Read trouble codes and save reports with the vehicle. Check earlier scans to see when a fault first appeared or whether it came back.</p>
+    </div>
+    <div>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-9l-6 3v-3a3 3 0 0 1-2-3V6a3 3 0 0 1 3-3Z M6 11h3l2-4 3 8 2-4h2"/></svg>
+      <h3>Ask about a log</h3>
+      <p>Connect an optional AI provider to explore a recording or explain a fault code. Use read-only mode to keep the assistant focused on analysis.</p>
+    </div>
+  </div>
+</section>
+
+<section id="testing">
+  <div class="wrap split">
+    <div>
+      <div class="label">Compatibility</div>
+      <h2>One ECU tested <br>on the bench.</h2>
+      <p>Testing so far covers an ECU from a 2008 Subaru Legacy 2.5 GT Limited. The WRX pictured above and other Subaru models remain unverified.</p>
+      <p>RLiveTuner is an early prototype. Bench testing alone doesn’t establish that a tune is safe to run in a car.</p>
+    </div>
+    <dl>
+      <div><dt>Bench ECU source</dt><dd>2008 Legacy 2.5 GT Limited</dd></div>
+      <div><dt>ECU family</dt><dd>Denso SH7058</dd></div>
+      <div><dt>Interface</dt><dd>Tactrix OpenPort 2.0</dd></div>
+      <div><dt>Platform</dt><dd>64-bit Windows</dd></div>
+      <div><dt>Live RAM tuning</dt><dd>Compatible MerpMod build</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="wrap split" id="project">
+  <div>
+    <div class="label">The project</div>
+    <h2>Built on years of <br>community work.</h2>
+    <p>RLiveTuner is a Rust rewrite of Shamit Som’s PyRRhic. It builds on MerpMod for live tuning and uses community definitions from RomRaider and EcuFlash to interpret ECU data.</p>
+    <p>We used AI tools to write parts of RLiveTuner’s code, create tests, and draft documentation. You can log data, review diagnostics, and edit calibration tables without enabling AI.</p>
+    <p>The project is free and open source under the <a href="https://www.gnu.org/licenses/agpl-3.0.html">GNU AGPL v3 or later</a>. Third-party components retain their own licenses.</p>
+    <p>The <a href="https://github.com/robertmbaker/RLiveTuner">RLiveTuner GitHub repository</a> is currently private. You’ll need to sign in with an account that has access.</p>
+  </div>
+  <div id="questions">
+    <h3>Frequently asked questions</h3>
+    <details><summary>What should I know before testing?</summary><p>RLiveTuner is experimental and comes without warranty to the extent permitted by law. A failed modification can leave an ECU unresponsive or cause engine damage. Start with the simulator and use a bench ECU for hardware testing.</p><p>You’re responsible for complying with local emissions, safety and road-use laws. Off-road use doesn’t automatically make a modification legal.</p></details>
+    <details><summary>What will the download include for ECU flashing?</summary><p>The desktop package includes eight FastECU kernels and their source. Only the SH7058 ISO 15765 build is available for experimental reads on the Legacy bench ECU. The other seven are for reference. Writes require a separate bench-tested kernel. Vehicle ROMs, firmware patches and definition packs are excluded. The <a href="https://github.com/Shamtam/MerpMod/tree/aijmod">MerpMod fork</a> is a reference for developers. It doesn’t include our complete bench configuration.</p></details>
+    <details open><summary>Do I need MerpMod to log data?</summary><p>No. You can log data, review trouble codes and edit ROM files without it. Live tuning in RAM requires the project’s modified MerpMod firmware.</p></details>
+    <details><summary>Can I use it without AI?</summary><p>Yes. Logging, diagnostics, log comparison and table editing work without an AI account. If you enable chat, you choose your provider. Provider fees may apply.</p></details>
+    <details><summary>Can I connect my own AI tools?</summary><p>Yes. The built-in Model Context Protocol (MCP) server lets compatible assistants use the same tools as the in-app chat. You can review tool requests and set permissions.</p></details>
+    <details><summary>Where can I download RLiveTuner?</summary><p>RLiveTuner is in early alpha. There’s no release to download yet. We’ll link to the first Windows release on GitHub here when it’s available.</p></details>
+    <details><summary>Can I use another Subaru ECU?</summary><p>So far, we’ve only bench tested an ECU from a 2008 Subaru Legacy 2.5 GT Limited. Compatibility with other ECUs is still unverified.</p><p>We’re looking for Subaru owners who can help test other ECUs on the bench. To participate, you’ll need access to a bench ECU and the tools and experience to recover it yourself if a failed modification leaves it unresponsive.</p></details>
+  </div>
+</section>
+
+</main>
+<footer class="wrap">
+  <a class="brand" href="#top"><i></i>RLiveTuner</a>
+  <span>Independent project. No affiliation with Subaru.</span>
+  <span>Photo by <a href="https://unsplash.com/photos/yFSogTdWX9I">Alexander Rivera</a> on <a href="https://unsplash.com/">Unsplash</a></span>
+</footer>
+</body>
+</html>

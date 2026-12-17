@@ -103,6 +103,7 @@ pub(crate) fn execute_physical(s: &Session, args: &Value) -> Result<Value, Strin
     }
     let profile = match args["profile"].as_str() {
         Some(BackupProfile::NAME_SH7058) => BackupProfile::Sh7058DensoCan1MiB,
+        Some(BackupProfile::BUNDLED_READ) => BackupProfile::BundledSh7058Read,
         _ => {
             return Err(format!(
                 "explicitly select the {} profile",
@@ -117,7 +118,7 @@ pub(crate) fn execute_physical(s: &Session, args: &Value) -> Result<Value, Strin
         .as_u64()
         .ok_or("connection_epoch is required")?;
     let status = s.worker.status.load_full();
-    if !status.connected || status.denso_backup != Some(profile.spec().name) {
+    if !status.connected || !profile.matches_target(status.denso_backup, &status.ecu_id) {
         return Err(
             "unsupported: physical backup requires the matching physical adapter + identified ECU; no backup traffic sent"
                 .into(),
@@ -153,12 +154,14 @@ pub(crate) fn execute_physical(s: &Session, args: &Value) -> Result<Value, Strin
         })?
         .map_err(|e| e.to_string())?;
     let (size, sha256) = publish_physical(&path, &image, profile.spec().flash_len as usize)?;
-    // Record for restore_ecu_flash (path + publish-time hash + epoch).
-    *s.last_flash_backup.lock().unwrap() = Some(crate::hub::PublishedBackup {
-        path: path.display().to_string(),
-        sha256: sha256.clone(),
-        epoch: connection_epoch,
-    });
+    // Experimental reads must never replace a verified recovery image.
+    if profile.spec().writable {
+        *s.last_flash_backup.lock().unwrap() = Some(crate::hub::PublishedBackup {
+            path: path.display().to_string(),
+            sha256: sha256.clone(),
+            epoch: connection_epoch,
+        });
+    }
     Ok(json!({
         "source": "denso-can-kernel",
         "profile": profile.spec().name,
@@ -167,7 +170,7 @@ pub(crate) fn execute_physical(s: &Session, args: &Value) -> Result<Value, Strin
         "connection_epoch": connection_epoch,
         "size": size,
         "sha256": sha256,
-        "kernel_sha256": rt_comms::ssm_can::denso_backup::KERNEL_SH7058_SHA256,
+        "kernel_sha256": profile.kernel_sha256(),
         "ecu_power_cycle": "the ECU application resumes only after an ignition power-cycle",
     }))
 }

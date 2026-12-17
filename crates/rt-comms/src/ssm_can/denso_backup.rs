@@ -1,5 +1,5 @@
 // FastECU protocol adaptation by RLiveTuner contributors, 2026-12-02.
-// Modified 2026-12-16 to use a separately supplied kernel.
+// Modified 2026-12-16 for external and bundled kernel selection.
 // FastECU-derived portions remain under GNU GPL v3. No warranty.
 // See LICENSES/GPL-3.0.txt and THIRD_PARTY.md.
 
@@ -10,22 +10,15 @@
 //! and ECUFlash's `subaru_denso_can32_sh705x` method):
 //!
 //! 1. probe: ask for the kernel id on the normal ISO15765 endpoint
-//!    (0x7E0 -> 0x7E8, PDU `BE EF 00 01 01`). If the kernel is already
-//!    running, read straight away.
-//! 2. bootloader phase: 29-bit raw CAN frames to id 0x000FFFFE.
-//!    ENTER_BL (`FF 86 ...`) spam while the ECU power-cycles, CHECK
-//!    (`7A 90`) -> `7A 96`, set kernel load address (`7A 9C <addr32>`)
-//!    -> `7A 9C`, stream the kernel 6 bytes per frame (`7A AE <6>`),
-//!    checksum (`7A B4 <end+1>`) -> `7A B1`, set address again, jump
-//!    (`7A A0`) -> `7A A0` (reply optional in the reference flow).
+//!    (0x7E0 -> 0x7E8). Only reuse the selected build uploaded by this client.
+//! 2. Otherwise verify the selected image and load it into RAM over UDS.
 //! 3. kernel phase: READ_AREA `BE EF 00 07 03 <pad> <addr24> <len16>`
 //!    answers `BE EF <len16> 43 <page>` in 0x400-byte pages, ISO-TP
 //!    NRC 0x78 (`7F 03 78`) means "still working, keep waiting".
 //!
 //! READ_AREA can read any address, but backup stays strictly inside the
-//! profile's verified flash span. There are no seed/key steps on this
-//! path and NOTHING here writes to the ECU: no flash commands, no RAM
-//! writes. After the kernel is running the application is suspended
+//! profile's verified flash span. The host issues no flash programming
+//! commands. After the kernel is running the application is suspended
 //! until the ECU is power-cycled; the caller must reflect that.
 
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
@@ -58,8 +51,11 @@ const CODE_PENDING: u8 = 0x78;
 pub enum BackupProfile {
     /// SH7058 (SH-2E) Denso CAN: 1 MiB flash at 0x000000.
     Sh7058DensoCan1MiB,
+    /// Explicit bench evaluation only. Never eligible for write or restore.
+    BundledSh7058Read,
 }
 
+#[derive(Clone, Copy)]
 pub struct DensoSpec {
     pub name: &'static str,
     pub ecu_ids: &'static [&'static str],
@@ -85,36 +81,75 @@ impl DensoSpec {
 impl BackupProfile {
     pub const NAME_SH7058: &'static str = "denso-can-sh7058-1m-v1";
 
+    pub const BUNDLED_READ: &'static str = "denso-can-sh7058-1m-bundled-read";
+
+    pub fn matches_target(self, detected: Option<&str>, ecu_id: &str) -> bool {
+        detected == Some(Self::NAME_SH7058)
+            && self.spec().ecu_ids.iter().any(|id| id.eq_ignore_ascii_case(ecu_id))
+    }
+
+    pub fn kernel_sha256(self) -> &'static str {
+        match self {
+            Self::Sh7058DensoCan1MiB => KERNEL_SH7058_SHA256,
+            Self::BundledSh7058Read => crate::kernels::for_profile(self).unwrap().sha256,
+        }
+    }
+
     /// Reverse lookup for status names carried on the wire.
     pub fn from_name(name: &str) -> Option<BackupProfile> {
         match name {
+            Self::BUNDLED_READ => Some(Self::BundledSh7058Read),
             Self::NAME_SH7058 => Some(BackupProfile::Sh7058DensoCan1MiB),
             _ => None,
         }
     }
 
     pub fn spec(&self) -> &'static DensoSpec {
+        const EXTERNAL: DensoSpec = DensoSpec {
+            name: BackupProfile::NAME_SH7058,
+            ecu_ids: &["52125A5007"],
+            flash_start: 0,
+            flash_len: 0x0010_0000,
+            page: 0x400,
+            kernel_start: 0xFFFF_3000,
+            writable: true,
+            blocks: crate::ssm_can::denso_write::SH7058_BLOCKS,
+        };
+        const BUNDLED: DensoSpec = DensoSpec {
+            name: BackupProfile::BUNDLED_READ,
+            writable: false,
+            ..EXTERNAL
+        };
         match self {
-            BackupProfile::Sh7058DensoCan1MiB => &DensoSpec {
-                name: Self::NAME_SH7058,
-                // A2TB000N (08 USDM Legacy Wagon automatic) as identified
-                // on the bench; extend only with a verified identify id.
-                ecu_ids: &["52125A5007"],
-                flash_start: 0x0000_0000,
-                flash_len: 0x0010_0000,
-                page: 0x400,
-                kernel_start: 0xFFFF_3000,
-                writable: true,
-                blocks: crate::ssm_can::denso_write::SH7058_BLOCKS,
-            },
+            Self::Sh7058DensoCan1MiB => &EXTERNAL,
+            Self::BundledSh7058Read => &BUNDLED,
         }
+    }
+
+    /// The transport repeats verification on the bytes it will upload.
+    pub fn check_kernel(self) -> Result<()> {
+        self.kernel().map(drop)
     }
 
     /// Resolve once per upload, before entering the programming session.
     pub(crate) fn kernel(self) -> Result<Vec<u8>> {
+        if self == Self::BundledSh7058Read {
+            return crate::kernels::for_profile(self)
+                .ok_or_else(|| Error::Config("Bundled kernel missing".into()))?
+                .verified();
+        }
+        // Explicit configuration is authoritative, even when invalid. Only
+        // auto-discover the known FastECU installation, never a working-directory file.
         let path = std::env::var_os("RLIVETUNER_KERNEL")
-            .ok_or_else(|| Error::Config("Set RLIVETUNER_KERNEL to your separately obtained FastECU kernel file".into()))?;
-        read_verified_kernel(std::path::Path::new(&path))
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+                local.is_absolute().then(|| {
+                    local.join("FastECU/0.1.0-beta.5/kernels/ssmk_can_tp_sh7058.bin")
+                })
+            })
+            .ok_or_else(|| Error::Config("Set RLIVETUNER_KERNEL to the verified FastECU bench kernel.".into()))?;
+        read_verified_kernel(&path)
     }
 }
 
@@ -124,7 +159,7 @@ fn read_verified_kernel(path: &std::path::Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|file| file.take(6429).read_to_end(&mut bytes))
-        .map_err(|e| Error::Config(format!("Cannot read RLIVETUNER_KERNEL: {e}")))?;
+        .map_err(|e| Error::Config(format!("Cannot read bench kernel at {} ({e}). Check RLIVETUNER_KERNEL.", path.display())))?;
     if bytes.len() != 6428 || !rt_core::matches_sha256(&bytes, KERNEL_SH7058_SHA256) {
         return Err(Error::Config("Unrecognized kernel length or SHA-256. Upload refused.".into()));
     }
@@ -174,6 +209,14 @@ impl BackupProgress {
     }
 }
 
+fn expected_kernel_id(id: &str) -> bool {
+    id.trim_end_matches('\0') == "FastECU Subaru SH7058 iso15765 Kernel v1.00"
+}
+
+fn verified_resident(uploaded: Option<BackupProfile>, selected: BackupProfile, id: &str) -> bool {
+    uploaded == Some(selected) && expected_kernel_id(id)
+}
+
 impl SsmCan {
     /// The physical backup profile matching this client, if the PHY can
     /// actually run the DensoCAN handshake and the identified ECU is on
@@ -190,8 +233,31 @@ impl SsmCan {
     }
 
     pub(crate) fn supports_denso_backup(&self, profile: BackupProfile) -> bool {
-        self.denso_backup_profile()
-            .is_some_and(|s| s.name == profile.spec().name)
+        profile.matches_target(
+            self.denso_backup_profile().map(|s| s.name),
+            self.ecu_id.as_deref().unwrap_or_default(),
+        )
+    }
+
+    // Both releases return the same identification string. Only reuse an
+    // upload whose verified origin we observed on this client.
+    pub(super) fn resident_matches(&mut self, profile: BackupProfile, raw: bool) -> Result<bool> {
+        let Some(id) = self.denso_kernel_probe(raw) else {
+            self.resident_profile = None;
+            return Ok(false);
+        };
+        if !verified_resident(self.resident_profile, profile, &id) {
+            return Err(Error::Config("Resident kernel cannot be verified as the selected build. Operation refused.".into()));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn record_upload(&mut self, profile: BackupProfile, id: &str) -> Result<()> {
+        if !expected_kernel_id(id) {
+            return Err(Error::BadResponse(format!("Unexpected SH7058 kernel identity: {id:?}")));
+        }
+        self.resident_profile = Some(profile);
+        Ok(())
     }
 
     /// Read the profile's full flash span. Returns the complete image
@@ -252,7 +318,7 @@ impl SsmCan {
         // is app-level UDS over the SAME 0x7E0/0x7E8 ISO15765 channel:
         // NO key cycle and NO 29-bit bootloader frames (bench: this ECU
         // never answers the FF 86 / 7A 90 link at all).
-        let kernel_alive = self.denso_kernel_probe(raw).is_some();
+        let kernel_alive = self.resident_matches(profile, raw)?;
         if !kernel_alive {
             let kernel = profile.kernel()?;
             self.denso_uds_entry(progress, deadline, raw)?;
@@ -261,7 +327,7 @@ impl SsmCan {
             self.phy.clear_buffers();
             // The reference flow requires a live kernel id before any read.
             match self.denso_kernel_probe(raw) {
-                Some(id) => log::info!("kernel launched, id: {id}"),
+                Some(id) => self.record_upload(profile, &id)?,
                 None => {
                     self.denso_post_start_diagnostics(raw);
                     return Err(Error::BadResponse(
@@ -1038,6 +1104,72 @@ fn payload_encrypt(buf: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod crypt_tests {
     use super::*;
+
+    #[test]
+    fn bundled_read_collects_all_pages_without_flash_commands() {
+        use crate::phy::{CanFrame, Framing, Phy};
+        use crate::ssm_can::Endpoint;
+
+        #[derive(Default)]
+        struct ResidentKernel {
+            reply: Option<CanFrame>,
+            offset: u32,
+        }
+        impl Phy for ResidentKernel {
+            fn initialize(&mut self) -> Result<()> { Ok(()) }
+            fn terminate(&mut self) {}
+            fn framing(&self) -> Framing { Framing::Reassembled }
+            fn supports_bl_handshake(&self) -> bool { true }
+            fn clear_buffers(&mut self) { self.reply = None; }
+            fn read(&mut self, _: usize, _: u32) -> Vec<CanFrame> {
+                self.reply.take().into_iter().collect()
+            }
+            fn write(&mut self, id: u32, req: &[u8], _: u32) -> Result<()> {
+                assert_eq!(id, rt_core::ssm::CAN_REQ_PHYSICAL_ECU);
+                let data = match req {
+                    [0xbe, 0xef, 0, 1, 1, 0, 0, 0] => {
+                        let id = b"FastECU Subaru SH7058 iso15765 Kernel v1.00\0";
+                        let mut reply = vec![0xbe, 0xef, 0, id.len() as u8 + 1, 0x41];
+                        reply.extend_from_slice(id);
+                        reply
+                    }
+                    [0xbe, 0xef, 0, 7, 3, 0, a, b, c, 4, 0] => {
+                        assert_eq!(u32::from_be_bytes([0, *a, *b, *c]), self.offset);
+                        let mut reply = vec![0xbe, 0xef, 4, 1, 0x43];
+                        reply.resize(1029, (self.offset / 1024) as u8);
+                        self.offset += 1024;
+                        reply
+                    }
+                    _ => panic!("unexpected command during read"),
+                };
+                self.reply = Some(CanFrame { id: rt_core::ssm::CAN_RESP_ECU, data });
+                Ok(())
+            }
+        }
+        let profile = BackupProfile::BundledSh7058Read;
+        let mut ecu = SsmCan::new(Box::<ResidentKernel>::default(), Endpoint::Ecu);
+        ecu.ecu_id = Some("52125A5007".into());
+        ecu.record_upload(profile, "FastECU Subaru SH7058 iso15765 Kernel v1.00").unwrap();
+        let progress = BackupProgress::default();
+        let image = ecu.backup_ecu_flash(profile, &progress, Instant::now() + Duration::from_secs(10)).unwrap();
+        assert_eq!(image.len(), 1024 * 1024);
+        assert_eq!(progress.pages_done.load(Ordering::Relaxed), 1024);
+        for (i, page) in image.chunks_exact(1024).enumerate() {
+            assert!(page.iter().all(|&byte| byte == i as u8));
+        }
+    }
+
+    #[test]
+    fn shared_id_does_not_prove_resident_build() {
+        let id = "FastECU Subaru SH7058 iso15765 Kernel v1.00\0";
+        let bench = BackupProfile::Sh7058DensoCan1MiB;
+        let bundled = BackupProfile::BundledSh7058Read;
+        assert!(verified_resident(Some(bench), bench, id));
+        assert!(!verified_resident(None, bench, id));
+        assert!(!verified_resident(Some(bundled), bench, id));
+        assert!(!verified_resident(Some(bench), bundled, id));
+        assert!(!verified_resident(Some(bench), bench, "other kernel"));
+    }
 
     #[test]
     #[ignore = "requires an independently supplied RLIVETUNER_KERNEL file, no hardware"]

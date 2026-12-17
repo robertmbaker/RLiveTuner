@@ -1053,7 +1053,7 @@ fn run_worker(
                     // Record the completed backup as write-gate evidence
                     // (SPEC §14.3): only a SUCCESSFUL full read on the
                     // current epoch satisfies the fresh-backup gate.
-                    if let Ok(img) = &result {
+                    if profile.spec().writable && let Ok(img) = &result {
                         use sha2::{Digest, Sha256};
                         let mut h = Sha256::new();
                         h.update(img);

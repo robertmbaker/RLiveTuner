@@ -14,11 +14,13 @@ PyRRhic is free software under the GNU Affero General Public License, version 3 
 
 ## FastECU
 
-[FastECU](https://github.com/miikasyvanen/FastECU) by Miika Syvänen and contributors, including work from the nisprog ecosystem by fenugrec and rimwall. The DensoCAN backup and write modules adapt FastECU protocols in Rust (December 2–3, 2026). FastECU-derived code retains its [GNU GPL v3 terms](LICENSES/GPL-3.0.txt). The combination with AGPLv3 code relies on §13 of both licenses. The external [kernel project](https://github.com/miikasyvanen/FastECU-kernels) is separate. No FastECU binary is included in the desktop distribution.
+[FastECU](https://github.com/miikasyvanen/FastECU) by Miika Syvänen and contributors, including work from the nisprog ecosystem by fenugrec and rimwall. The DensoCAN backup and write modules adapt FastECU protocols in Rust (December 2–3, 2026). FastECU-derived code retains its [GNU GPL v3 terms](LICENSES/GPL-3.0.txt). The combination with AGPLv3 code relies on §13 of both licenses. See also the separate kernel distribution below.
+
+Eight unmodified Subaru ECU flash images from [FastECU-kernels](https://github.com/miikasyvanen/FastECU-kernels/tree/686043e2b11ef0d9097dbdc3ad96231dc07fff5b) are included under GPL v3. See [provenance and copyright notices](crates/rt-comms/kernels/PROVENANCE.md) and [corresponding source with build instructions](crates/rt-comms/kernels/fastecu/source.zip).
 
 ## Related projects
 
-- [MerpMod](https://github.com/Merp/MerpMod) and [AijMod / Shamtam fork](https://github.com/Shamtam/MerpMod/tree/aijmod). Copyright (C) 2012–2013 Merrill A. Myers III. Contributions include Johnny Lloyd Wall, Adrian Pistritto and Shamit Som. The fork identifies GPL v3 or later in its source license. Its firmware has separate distribution notices. This desktop package contains no firmware or firmware patch.
+- [MerpMod](https://github.com/Merp/MerpMod) and [AijMod / Shamtam fork](https://github.com/Shamtam/MerpMod/tree/aijmod). Copyright (C) 2012–2013 Merrill A. Myers III. Contributions include Johnny Lloyd Wall, Adrian Pistritto and Shamit Som. The fork identifies GPL v3 or later in its source license. Its firmware has separate distribution notices. This desktop package contains no MerpMod firmware or firmware patch.
 - [SharpTune](https://github.com/Merp/SharpTune), [RomRaider](https://www.romraider.com/), [SubaruDefs](https://github.com/Merp/SubaruDefs) and [EcuFlash](https://www.tactrix.com/) are related tools or definition sources. RLiveTuner uses compatible formats and technical signal mappings. Rights to external tools, OEM images and definition sets are not granted by this project.
 
 ## Rust dependencies and assets

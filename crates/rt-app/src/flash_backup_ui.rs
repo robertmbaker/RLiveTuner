@@ -6,6 +6,44 @@ use rt_comms::mock_flash::FlashProfile;
 use rt_comms::ssm_can::denso_backup::BackupProfile;
 use serde_json::{Value, json};
 
+use rt_comms::kernels::CATALOG;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    Bundled(usize),
+    External,
+}
+
+impl Choice {
+    fn bundled_read(status: &rt_core::snapshot::WorkerStatus) -> Option<Self> {
+        if !status.connected || status.mock_flash_backup {
+            return None;
+        }
+        let mut compatible = CATALOG.iter().enumerate().filter_map(|(i, kernel)| {
+            let profile = kernel.profile?;
+            (!profile.spec().writable
+                && profile.matches_target(status.denso_backup, &status.ecu_id))
+            .then_some(Self::Bundled(i))
+        });
+        let first = compatible.next()?;
+        compatible.next().is_none().then_some(first)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Bundled(i) => CATALOG[i].label,
+            Self::External => "SH7058 · ISO 15765 · Verified local read/write",
+        }
+    }
+
+    fn profile(self) -> Option<BackupProfile> {
+        match self {
+            Self::Bundled(i) => CATALOG[i].profile,
+            Self::External => Some(BackupProfile::Sh7058DensoCan1MiB),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FlashBackupPanel {
     connection: Option<u64>,
@@ -15,8 +53,15 @@ pub(super) struct FlashBackupPanel {
     result: Option<Result<Value, String>>,
 
     // physical DensoCAN kernel read (bench ECU; read-only)
+    read_for_editor: bool,
+    open_saved_read: bool,
+    staged_epoch: Option<u64>,
+    staged_live: bool,
     physical_connection: Option<u64>,
-    physical_selected: bool,
+    choice: Option<Choice>,
+    kernel_filter: String,
+    selection_target: Option<(u64, String, Option<&'static str>)>,
+    selection_error: Option<String>,
     physical_confirmed: bool,
     physical_path: String,
     physical_pending: Option<mpsc::Receiver<Result<Value, String>>>,
@@ -34,7 +79,15 @@ pub(super) struct FlashBackupPanel {
 
 impl FlashBackupPanel {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, session: &Arc<Session>) {
-        let status = session.worker.status.load_full();
+        self.show_status(ui, session, &session.worker.status.load_full());
+    }
+
+    pub(super) fn show_status(
+        &mut self,
+        ui: &mut egui::Ui,
+        session: &Arc<Session>,
+        status: &rt_core::snapshot::WorkerStatus,
+    ) {
         let connection =
             (status.connected && status.mock_flash_backup).then_some(status.connection_epoch);
         if connection != self.connection {
@@ -56,10 +109,17 @@ impl FlashBackupPanel {
                 }
             }
         }
+        self.kernel_menu(ui, status);
+        if status.connected && !status.mock_flash_backup {
+            self.show_physical(ui, session, status, false);
+            self.show_write(ui, session, status);
+            return;
+        }
+        ui.separator();
         ui.heading("Full flash backup (mock only)");
         ui.label("Synthetic image; not vehicle data or usable for recovery.");
         if connection.is_none() {
-            ui.label("Physical ECU backup is unsupported. Connect the mock driver.");
+            ui.label("Connect the mock driver to save a simulated backup.");
         } else {
             ui.add_enabled_ui(self.pending.is_none() && !status.running, |ui| {
                 ui.checkbox(&mut self.selected, format!("Select {} (1 MiB)", FlashProfile::NAME));
@@ -111,8 +171,259 @@ impl FlashBackupPanel {
             None => {}
         }
 
-        self.show_physical(ui, session, &status);
+        self.show_physical(ui, session, status, false);
+        self.show_write(ui, session, status);
+    }
+
+    fn select_kernel(&mut self, choice: Option<Choice>) {
+        self.choice = choice;
+        self.physical_confirmed = false;
+        self.write_confirmed = false;
+        self.selection_error = choice
+            .and_then(Choice::profile)
+            .and_then(|p| p.check_kernel().err())
+            .map(|e| e.to_string());
+    }
+
+    fn selected_profile(&self, status: &rt_core::snapshot::WorkerStatus) -> Option<BackupProfile> {
+        let profile = self.choice?.profile()?;
+        (self.selection_error.is_none()
+            && status.connected
+            && !status.mock_flash_backup
+            && profile.matches_target(status.denso_backup, &status.ecu_id))
+        .then_some(profile)
+    }
+
+    fn sync_target(&mut self, status: &rt_core::snapshot::WorkerStatus) {
+        let target = status.connected.then(|| {
+            (
+                status.connection_epoch,
+                status.ecu_id.clone(),
+                status.denso_backup.filter(|_| !status.mock_flash_backup),
+            )
+        });
+        if target != self.selection_target {
+            self.selection_target = target;
+            self.kernel_filter.clear();
+            let local = BackupProfile::Sh7058DensoCan1MiB;
+            if status.connected
+                && !status.mock_flash_backup
+                && local.matches_target(status.denso_backup, &status.ecu_id)
+            {
+                self.select_kernel(Some(Choice::External));
+                if self.selection_error.is_none() {
+                    return;
+                }
+            }
+            self.select_kernel(Choice::bundled_read(status));
+        }
+    }
+
+    fn kernel_menu(&mut self, ui: &mut egui::Ui, status: &rt_core::snapshot::WorkerStatus) {
+        self.sync_target(status);
+        ui.heading("Subaru ECU flash kernel");
+        if status.connected && !status.ecu_id.is_empty() {
+            ui.label(format!("Connected ECU · {}", status.ecu_id));
+        }
+        let matched = Choice::bundled_read(status);
+        if matched.is_some() {
+            ui.label("2008 Legacy 2.5 GT Limited bench profile · SH7058 · ISO 15765 · 1 MiB");
+        } else {
+            ui.label("Browse only. Connect a recognized physical ECU and adapter to enable an operation.");
+        }
+        let mut choice = self.choice;
+        ui.add_enabled_ui(
+            self.physical_pending.is_none() && self.write_pending.is_none(),
+            |ui| {
+                egui::ComboBox::from_id_salt("ecu_kernel")
+                    .selected_text(choice.map_or("Choose a kernel…", Choice::label))
+                    .width(ui.available_width().min(430.0))
+                    .height(350.0)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show_ui(ui, |ui| {
+                        if matched.is_none() {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.kernel_filter)
+                                    .hint_text("Filter by vehicle example, processor or transport")
+                                    .desired_width(ui.available_width()),
+                            );
+                        }
+                        let query = self.kernel_filter.trim().to_ascii_lowercase();
+                        let matches = |label: &str, examples: &str| {
+                            let text = format!("{label} {examples}").to_ascii_lowercase();
+                            query.split_whitespace().all(|term| text.contains(term))
+                        };
+                        if matched.is_none()
+                            && ui
+                                .selectable_value(&mut choice, None, "No selection")
+                                .clicked()
+                        {
+                            ui.close();
+                        }
+                        for (i, k) in CATALOG.iter().enumerate() {
+                            if matched.is_some_and(|m| m != Choice::Bundled(i)) {
+                                continue;
+                            }
+                            if !matches(k.label, k.examples) {
+                                continue;
+                            }
+                            let mode = if k.profile.is_some() {
+                                "Bundled read"
+                            } else {
+                                "Reference"
+                            };
+                            if ui
+                                .selectable_value(
+                                    &mut choice,
+                                    Some(Choice::Bundled(i)),
+                                    format!("{} · {mode}", k.label),
+                                )
+                                .on_hover_text(k.examples)
+                                .clicked()
+                            {
+                                ui.close();
+                            }
+                        }
+                        if matches(
+                            Choice::External.label(),
+                            "2008 Legacy 2.5 GT Limited 52125A5007",
+                        ) {
+                            if ui
+                                .selectable_value(
+                                    &mut choice,
+                                    Some(Choice::External),
+                                    Choice::External.label(),
+                                )
+                                .clicked()
+                            {
+                                ui.close();
+                            }
+                        }
+                    });
+            },
+        );
+        if choice != self.choice {
+            self.kernel_filter.clear();
+            self.select_kernel(choice);
+        }
+        match choice {
+            Some(Choice::Bundled(i)) => {
+                let k = &CATALOG[i];
+                ui.monospace(format!("{} · {} bytes", k.filename, k.size()))
+                    .on_hover_text(k.sha256);
+                if matched.is_none() {
+                    ui.label(format!("Vehicle examples only · {}", k.examples));
+                } else {
+                    ui.label(
+                        "Bundled read kernel selected for this ECU. No external file required.",
+                    );
+                }
+                let message = if k.profile.is_none() {
+                    "Reference only. No validated RLiveTuner transport and ECU profile for this kernel."
+                } else {
+                    "Experimental bench read. This build is untested on hardware. Its output cannot be used for automatic restore."
+                };
+                ui.colored_label(ui.visuals().warn_fg_color, message);
+            }
+            Some(Choice::External) => {
+                if self.selection_error.is_none() {
+                    ui.label("Bench-tested local kernel verified. Read and write available on the matching ECU.");
+                }
+            }
+            None => {
+                ui.label(
+                    "Match the processor and transport. Model year alone cannot identify a kernel.",
+                );
+            }
+        }
+        if let Some(error) = &self.selection_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
+
+    pub(super) fn poll_write(&mut self) {
+        if let Some(rx) = &self.write_pending {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.write_pending = None;
+                    self.write_result = Some(result);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.write_pending = None;
+                    self.write_result = Some(Err("Write worker did not return a result.".into()));
+                }
+                Err(mpsc::TryRecvError::Empty) => (),
+            }
+        }
+    }
+
+    pub(super) fn poll_read(&mut self) -> Option<Value> {
+        if std::mem::take(&mut self.open_saved_read) {
+            return self.physical_result.as_ref()?.as_ref().ok().cloned();
+        }
+        if let Some(rx) = &self.physical_pending {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.physical_pending = None;
+                    let opened = result.as_ref().ok().cloned();
+                    self.physical_result = Some(result);
+                    self.physical_confirmed = false;
+                    if opened.is_some() {
+                        self.physical_path.clear();
+                    }
+                    if self.read_for_editor {
+                        self.read_for_editor = false;
+                        return opened;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.physical_pending = None;
+                    self.physical_result =
+                        Some(Err("Physical backup worker did not return a result.".into()));
+                }
+                Err(mpsc::TryRecvError::Empty) => (),
+            }
+        }
+        None
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.physical_pending.is_some() || self.write_pending.is_some()
+    }
+
+    pub(super) fn editor_read(&mut self, ui: &mut egui::Ui, session: &Arc<Session>) {
+        let status = session.worker.status.load_full();
+        self.kernel_menu(ui, &status);
+        self.show_physical(ui, session, &status, true);
+    }
+
+    pub(super) fn begin_editor_read(&mut self, session: &Session, id: &str) {
+        self.physical_confirmed = false;
+        self.physical_result = None;
+        let root = session.store_root.lock().unwrap().clone();
+        let time = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        if id.bytes().all(|c| c.is_ascii_hexdigit()) && root.is_absolute() && root.is_dir() {
+            self.physical_path = root
+                .join(format!("{id}-{time}.ecu-flash.bin"))
+                .display()
+                .to_string();
+        }
+    }
+
+    pub(super) fn editor_write(&mut self, ui: &mut egui::Ui, session: &Arc<Session>) {
+        let status = session.worker.status.load_full();
+        self.kernel_menu(ui, &status);
         self.show_write(ui, session, &status);
+    }
+
+    pub(super) fn stage_editor_image(&mut self, path: String, sha: String, epoch: u64, live: bool) {
+        self.write_sha_pending = None;
+        self.write_image = path;
+        self.write_sha = Some(sha);
+        self.staged_epoch = Some(epoch);
+        self.staged_live = live;
+        self.write_result = None;
+        self.write_confirmed = false;
     }
 
     /// Full-ECU read over the Subaru DensoCAN kernel path (the FastECU
@@ -124,100 +435,84 @@ impl FlashBackupPanel {
         ui: &mut egui::Ui,
         session: &Arc<Session>,
         status: &rt_core::snapshot::WorkerStatus,
+        for_editor: bool,
     ) {
         use std::sync::atomic::Ordering::Relaxed;
         let physical =
             (status.connected && status.denso_backup.is_some()).then_some(status.connection_epoch);
         if physical != self.physical_connection {
-            self.physical_selected = false;
             self.physical_confirmed = false;
             self.physical_connection = physical;
-        }
-        if let Some(rx) = &self.physical_pending {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.physical_pending = None;
-                    self.physical_result = Some(result);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.physical_pending = None;
-                    self.physical_result =
-                        Some(Err("Physical backup worker did not return a result.".into()));
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ui.ctx().request_repaint_after(Duration::from_millis(250))
-                }
-            }
         }
         ui.separator();
         ui.heading("Full ECU backup (physical, read-only)");
         ui.label(
-            "Reads the whole built-in ROM over CAN via the stock DensoCAN kernel \
-             (FastECU method). Bench ECU only. This never writes the ECU.",
+            "Reads the whole built-in ROM over CAN via the selected DensoCAN kernel \
+             (FastECU method). Bench ECU only. Loads code into ECU RAM without programming flash.",
         );
         if physical.is_none() {
             ui.label(
                 "Not available: this connection did not complete the DensoCAN backup handshake.",
             );
-        } else {
-            ui.add_enabled_ui(self.physical_pending.is_none() && !status.running, |ui| {
-                ui.checkbox(
-                    &mut self.physical_selected,
-                    format!("Select {} (1 MiB)", BackupProfile::NAME_SH7058),
-                );
-                ui.horizontal(|ui| {
-                    if ui.button("Choose destination…").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_file_name("ecu.ecu-flash.bin")
-                            .save_file()
-                    {
-                        if let Some(path) = path.to_str() {
-                            self.physical_path = path.to_owned();
-                        } else {
-                            self.physical_result =
-                                Some(Err("Choose a backup path representable as text.".into()));
+        } else if let Some(profile) = self.selected_profile(status) {
+            ui.add_enabled_ui(
+                self.physical_pending.is_none() && self.write_pending.is_none() && !status.running,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Choose destination…").clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("ecu.ecu-flash.bin")
+                                .save_file()
+                        {
+                            if let Some(path) = path.to_str() {
+                                self.physical_path = path.to_owned();
+                            } else {
+                                self.physical_result =
+                                    Some(Err("Choose a backup path representable as text.".into()));
+                            }
                         }
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.physical_path)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Absolute path ending in .ecu-flash.bin"),
+                    );
+                    ui.checkbox(
+                        &mut self.physical_confirmed,
+                        "Bench ECU only. Logging is stopped. I will keep power connected until the read finishes, then cycle the ignition and reconnect.",
+                    );
+                    if ui
+                        .add_enabled(
+                            self.physical_confirmed && !self.physical_path.trim().is_empty(),
+                            egui::Button::new("Read full ECU flash"),
+                        )
+                        .clicked()
+                    {
+                        let args = json!({
+                            "profile": profile.spec().name,
+                            "path": self.physical_path,
+                            "expected_ecu_id": status.ecu_id,
+                            "connection_epoch": status.connection_epoch,
+                        });
+                        let (tx, rx) = mpsc::channel();
+                        let session = session.clone();
+                        std::thread::spawn(move || {
+                            let _ =
+                                tx.send(registry::call(&session, "backup_ecu_flash", &args, "ui"));
+                        });
+                        self.physical_result = None;
+                        self.read_for_editor = for_editor;
+                        self.physical_pending = Some(rx);
+                        ui.ctx().request_repaint();
                     }
-                });
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.physical_path)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Absolute path ending in .ecu-flash.bin"),
-                );
-                ui.checkbox(
-                    &mut self.physical_confirmed,
-                    "Bench ECU only: logging is stopped, I will power-cycle the ECU \
-                         (ignition off, then on) when asked, and the engine app stays down \
-                         until that power-cycle.",
-                );
-                if ui
-                    .add_enabled(
-                        self.physical_selected
-                            && self.physical_confirmed
-                            && !self.physical_path.trim().is_empty(),
-                        egui::Button::new("Read full ECU flash"),
-                    )
-                    .clicked()
-                {
-                    let args = json!({
-                        "profile": BackupProfile::NAME_SH7058,
-                        "path": self.physical_path,
-                        "expected_ecu_id": status.ecu_id,
-                        "connection_epoch": status.connection_epoch,
-                    });
-                    let (tx, rx) = mpsc::channel();
-                    let session = session.clone();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(registry::call(&session, "backup_ecu_flash", &args, "ui"));
-                    });
-                    self.physical_result = None;
-                    self.physical_pending = Some(rx);
-                    ui.ctx().request_repaint();
-                }
-            });
+                },
+            );
             if status.running {
                 ui.label("Stop logging before starting a physical ECU backup.");
             }
+        }
+        if physical.is_some() && self.selected_profile(status).is_none() {
+            ui.label("Select a compatible kernel above to enable reading.");
         }
         if self.physical_pending.is_some() {
             let progress = session
@@ -249,9 +544,11 @@ impl FlashBackupPanel {
                 // write verdict: green bold = the read itself succeeded.
                 ui.colored_label(
                     egui::Color32::from_rgb(70, 200, 120),
-                    egui::RichText::new(
-                        "BACKUP COMPLETE — full ECU image read and verified on disk",
-                    )
+                    egui::RichText::new(if report["profile"] == BackupProfile::BUNDLED_READ {
+                        "Experimental read saved. Ineligible for automatic restore."
+                    } else {
+                        "BACKUP COMPLETE — full ECU image read and verified on disk"
+                    })
                     .strong(),
                 );
                 ui.label(format!(
@@ -268,6 +565,13 @@ impl FlashBackupPanel {
                     "Power-cycle the ECU (ignition off, then on) to restore the application, \
                      then reconnect.",
                 );
+                if !for_editor
+                    && ui
+                        .add_enabled(!self.busy(), egui::Button::new("Open backup in Editor"))
+                        .clicked()
+                {
+                    self.open_saved_read = true;
+                }
             }
             Some(Err(error)) => {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -286,11 +590,9 @@ impl FlashBackupPanel {
         status: &rt_core::snapshot::WorkerStatus,
     ) {
         use std::sync::atomic::Ordering::Relaxed;
-        let writable = status.connected
-            && status
-                .denso_backup
-                .and_then(|n| BackupProfile::from_name(n))
-                .is_some_and(|p| p.spec().writable);
+        let writable = self
+            .selected_profile(status)
+            .is_some_and(|p| p.spec().writable);
         let write_connection = writable.then_some(status.connection_epoch);
         if write_connection != self.write_connection {
             self.write_confirmed = false;
@@ -309,22 +611,6 @@ impl FlashBackupPanel {
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     ui.ctx().request_repaint_after(Duration::from_millis(50))
-                }
-            }
-        }
-        if let Some(rx) = &self.write_pending {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.write_pending = None;
-                    self.write_result = Some(result);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.write_pending = None;
-                    self.write_result =
-                        Some(Err("Write worker did not return a result.".into()));
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ui.ctx().request_repaint_after(Duration::from_millis(250))
                 }
             }
         }
@@ -376,7 +662,7 @@ impl FlashBackupPanel {
                         "image SHA-256: {}",
                         report["image_sha256"].as_str().unwrap_or_default()
                     ));
-                    if let Some(hash)=report["readback_sha256"].as_str(){
+                    if let Some(hash) = report["readback_sha256"].as_str() {
                         ui.monospace(format!("Readback SHA-256: {hash}"));
                     }
                     if let Some(repair) = report.get("checksum_repair") {
@@ -409,7 +695,7 @@ impl FlashBackupPanel {
         }
         ui.separator();
         if write_connection.is_none() {
-            ui.label("Not available: needs the physical DensoCAN profile on this connection.");
+            ui.label("Writing requires the matching ECU and verified local read/write kernel. Select it above to check the FastECU installation or set RLIVETUNER_KERNEL.");
             return;
         }
         // The backup record survives reconnects ON PURPOSE: the
@@ -436,7 +722,7 @@ impl FlashBackupPanel {
             ),
         };
         ui.add_enabled_ui(
-            self.write_pending.is_none() && !status.running,
+            self.write_pending.is_none() && self.physical_pending.is_none() && !status.running,
             |ui| {
                 if ui.button("Choose image…").clicked()
                     && let Some(path) = rfd::FileDialog::new()
@@ -444,28 +730,28 @@ impl FlashBackupPanel {
                         .pick_file()
                 {
                     if let Some(path) = path.to_str() {
+                        self.staged_epoch = None;
+                        self.write_confirmed = false;
                         self.write_image = path.to_owned();
-                        self.write_sha = None;
-                        let (tx, rx) = mpsc::channel();
-                        let path = self.write_image.clone();
-                        std::thread::spawn(move || {
-                            use sha2::{Digest, Sha256};
-                            if let Ok(bytes) = std::fs::read(&path) {
-                                let mut h = Sha256::new();
-                                h.update(&bytes);
-                                let sha: String =
-                                    h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-                                let _ = tx.send(sha);
-                            }
-                        });
-                        self.write_sha_pending = Some(rx);
+                        self.hash_selected_image();
                     }
                 }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.write_image)
+                if self.staged_epoch.is_some() {
+                    ui.label("Prepared from the editor. If you make further edits, prepare a new image.");
+                    ui.monospace(&self.write_image);
+                } else {
+                    let path = ui.add(egui::TextEdit::singleline(&mut self.write_image)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Absolute path to a 1 MiB flash image"),
-                );
+                        .hint_text("Absolute path to a 1 MiB flash image"));
+                    if path.changed() {
+                        self.write_confirmed = false;
+                        self.write_sha = None;
+                        self.write_sha_pending = None;
+                    }
+                    if path.lost_focus() && self.write_sha.is_none() && !self.write_image.is_empty() {
+                        self.hash_selected_image();
+                    }
+                }
                 match &self.write_sha {
                     Some(sha) => ui.monospace(format!("Image SHA-256: {sha}")),
                     None if self.write_sha_pending.is_some() => ui.label("Hashing image…"),
@@ -477,7 +763,11 @@ impl FlashBackupPanel {
                      (without one there is no on-bus recovery source), and I will \
                      wait for verification before power-cycling to start the image.",
                 );
-                let ready = self.write_sha.is_some() && !self.write_image.trim().is_empty();
+                let current = self.staged_epoch.is_none_or(|e| e == status.connection_epoch);
+                if !current {
+                    ui.label("Connection changed. Prepare the ROM again or explicitly choose the saved image.");
+                }
+                let ready = current && self.write_sha.is_some() && !self.write_image.trim().is_empty();
                 if ui
                     .add_enabled(ready, egui::Button::new("Dry run (flash untouched)"))
                     .clicked()
@@ -487,10 +777,8 @@ impl FlashBackupPanel {
                 if ui
                     .add_enabled(
                         ready && self.write_confirmed,
-                        egui::Button::new(
-                            egui::RichText::new("WRITE ECU FLASH (real)").strong(),
-                        )
-                        .fill(ui.visuals().error_fg_color.linear_multiply(0.35)),
+                        egui::Button::new(egui::RichText::new("WRITE ECU FLASH (real)").strong())
+                            .fill(ui.visuals().error_fg_color.linear_multiply(0.35)),
                     )
                     .clicked()
                 {
@@ -513,13 +801,18 @@ impl FlashBackupPanel {
                 let blocks_done = progress.blocks_done.load(Relaxed);
                 let blocks_total = progress.blocks_total.load(Relaxed);
                 let bytes_done = progress.bytes_done.load(Relaxed);
-                if progress.phase.load(Relaxed)==rt_comms::ssm_can::denso_write::W_PHASE_READBACK {
-                    let total=progress.bytes_total.load(Relaxed).max(1);
-                    ui.label(format!("Resident kernel readback — {bytes_done} / {total} bytes"));
+                if progress.phase.load(Relaxed) == rt_comms::ssm_can::denso_write::W_PHASE_READBACK
+                {
+                    let total = progress.bytes_total.load(Relaxed).max(1);
+                    ui.label(format!(
+                        "Resident kernel readback — {bytes_done} / {total} bytes"
+                    ));
                     ui.add(egui::ProgressBar::new(bytes_done as f32 / total as f32));
                     return;
                 }
-                ui.label(format!("{phase} — block {blocks_done}/{blocks_total}, {bytes_done} bytes"));
+                ui.label(format!(
+                    "{phase} — block {blocks_done}/{blocks_total}, {bytes_done} bytes"
+                ));
                 if blocks_total > 0 {
                     let bar = egui::ProgressBar::new(blocks_done as f32 / blocks_total as f32)
                         .text(format!("{blocks_done} / {blocks_total} blocks"));
@@ -531,7 +824,60 @@ impl FlashBackupPanel {
         }
     }
 
-    fn start_write(&mut self, session: &Arc<Session>, status: &rt_core::snapshot::WorkerStatus, dry_run: bool) {
+    fn hash_selected_image(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let path = self.write_image.clone();
+        self.write_sha = None;
+        self.write_sha_pending = Some(rx);
+        std::thread::spawn(move || {
+            use sha2::{Digest, Sha256};
+            if let Ok(bytes) = std::fs::read(path) {
+                let sha = Sha256::digest(&bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let _ = tx.send(sha);
+            }
+        });
+    }
+
+    fn start_write(
+        &mut self,
+        session: &Arc<Session>,
+        status: &rt_core::snapshot::WorkerStatus,
+        dry_run: bool,
+    ) {
+        if let Some(epoch) = self.staged_epoch {
+            let ram = session.worker.ramtune.load_full();
+            let current = epoch == status.connection_epoch
+                && (!self.staged_live || (ram.for_connection(status) && ram.directory_verified()))
+                && session.rom.lock().unwrap().as_ref().is_some_and(|rs| {
+                    self.write_sha
+                        .as_ref()
+                        .is_some_and(|sha| rt_core::matches_sha256(&rs.doc.image, sha))
+                        && (!ram.for_connection(status)
+                            || !ram.supported
+                            || (ram.directory_verified()
+                                && ram.tables.iter().all(|t| {
+                                    !t.pending()
+                                        && (!t.allocated
+                                            || t.live.as_ref().is_some_and(|bytes| {
+                                                let start = t.rom_addr as usize;
+                                                rs.doc.image.get(start..start + bytes.len())
+                                                    == Some(bytes.as_slice())
+                                            }))
+                                })))
+                });
+            if !current {
+                self.write_confirmed = false;
+                self.write_sha = None;
+                self.write_result = Some(Err(
+                    "Editor, ECU or live tables changed. Prepare a new revision before writing."
+                        .into(),
+                ));
+                return;
+            }
+        }
         let args = serde_json::json!({
             "profile": BackupProfile::NAME_SH7058,
             "path": self.write_image,
@@ -548,5 +894,53 @@ impl FlashBackupPanel {
         self.write_result = None;
         self.write_pending = Some(rx);
         self.write_confirmed = false;
+    }
+}
+
+#[cfg(test)]
+mod kernel_tests {
+    use super::*;
+
+    #[test]
+    fn selection_requires_current_target_and_fresh_confirmations() {
+        let mut panel = FlashBackupPanel::default();
+        let mut status = rt_core::snapshot::WorkerStatus::default();
+        panel.select_kernel(Some(Choice::Bundled(0)));
+        assert!(panel.selected_profile(&status).is_none());
+        status.connected = true;
+        status.ecu_id = "52125A5007".into();
+        status.denso_backup = Some(BackupProfile::NAME_SH7058);
+        let local = BackupProfile::Sh7058DensoCan1MiB;
+        let preferred = if local.check_kernel().is_ok() {
+            local
+        } else {
+            BackupProfile::BundledSh7058Read
+        };
+        panel.sync_target(&status);
+        assert_eq!(panel.selected_profile(&status), Some(preferred));
+        for i in 1..CATALOG.len() {
+            panel.select_kernel(Some(Choice::Bundled(i)));
+            assert!(panel.selected_profile(&status).is_none());
+        }
+        panel.physical_confirmed = true;
+        panel.write_confirmed = true;
+        panel.select_kernel(Some(Choice::Bundled(0)));
+        assert!(!panel.physical_confirmed && !panel.write_confirmed);
+        assert_eq!(
+            panel.selected_profile(&status),
+            Some(BackupProfile::BundledSh7058Read)
+        );
+        panel.physical_confirmed = true;
+        panel.write_confirmed = true;
+        status.connection_epoch += 1;
+        panel.sync_target(&status);
+        assert_eq!(panel.selected_profile(&status), Some(preferred));
+        assert!(!panel.physical_confirmed && !panel.write_confirmed);
+        panel.select_kernel(Some(Choice::Bundled(0)));
+        status.ecu_id = "52125A5008".into();
+        panel.sync_target(&status);
+        assert!(panel.choice.is_none());
+        panel.select_kernel(Some(Choice::Bundled(0)));
+        assert!(panel.selected_profile(&status).is_none());
     }
 }

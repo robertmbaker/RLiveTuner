@@ -6,6 +6,10 @@ Free, open-source Subaru ECU logging, diagnostics and calibration software for 6
 
 **Early alpha.** Hardware testing has been limited to a bench ECU from a 2008 Subaru Legacy 2.5 GT Limited. No other vehicle or ECU combination is verified. A successful bench test does not establish roadworthiness or emissions compliance.
 
+## [User guide](docs/guide/README.md)
+
+Start with a [simulated session](docs/guide/start.md), then [organize vehicle records](docs/guide/vehicles.md), [record data](docs/guide/logging.md) and [compare logs](docs/guide/telemetry.md). The guide also covers [wideband sensors](docs/guide/wideband.md), [diagnostics](docs/guide/diagnostics.md), [map editing](docs/guide/editor.md), [bench tuning](docs/guide/tuning.md), [microSD logging](docs/guide/sd.md), [copilot and MCP](docs/guide/automation.md) and [troubleshooting](docs/guide/troubleshooting.md).
+
 ## Safety and legal notice
 
 This experimental software can render an ECU inoperable, damage a vehicle or engine, and create a risk of serious injury. Preserve a known-good backup and have an independent recovery method before considering any modification. Do not rely on the software or AI suggestions for safety-critical decisions. Never operate the interface while driving.
@@ -23,16 +27,36 @@ cargo build --locked --release -p rt-app
 cargo run --locked --release -p rt-app -- --driver mock
 ```
 
-The executable is in `target/release/rt-app.exe`. Run `cargo test --locked --workspace -- --test-threads=1` for the default suite. Hardware and private fixture tests require separate equipment and data. Keep the mock driver selected for offline evaluation.
+The executable is in `target/release/rt-app.exe`. The app opens on **Vehicles** with the last vehicle remembered. It preselects an available OpenPort 2.0 or falls back to mock. Connection always requires **Connect**. Use `--driver mock` for simulation or `--tab logger` to start in Logger.
+
+Run `cargo test --locked --workspace -- --test-threads=1` for the default suite. Hardware and private fixture tests require separate equipment and data.
+
+## From ECU read to a reviewed write
+
+1. Connect the supported bench ECU and choose **Read ECU into Editor**. Confirm the proposed timestamped backup path in the Manager folder or choose another new file. Stop logging, confirm the bench precautions and select **Read full ECU flash**. **Open file instead** starts with an existing ROM.
+2. When the read completes, turn the ignition off and back on, then disconnect and reconnect to the same ECU. The editor loads the backup with your configured definitions. If needed, select the matching XML or folder and choose **Open ROM**. The original backup is protected from overwriting.
+3. Wait for the ROM identity check. For **Standard reflash**, edit the ROM and choose **Prepare ROM for write**. For **Live tuning**, finish all RAM edits, wait for pending operations to finish, stop logging and choose **Capture RAM & review write**. This refreshes the live tables and merges them into the edited ROM. Unmatched tables stop preparation.
+4. Review the separately saved numbered binary, target and checksum. A prepared file or dry run does not program the ECU. Use the verified local kernel and the separate write confirmation on supported hardware. Maintain stable power through verification and follow the displayed result before cycling the ignition.
+
+**Power loss can erase RAM-only edits.** Capture and write the completed tune before ending the session. If writing is unavailable, preserve the revision on disk. Never assume a saved file is running on the ECU.
+
+## Choose a flash kernel
+
+Open **Diagnostics > Subaru ECU flash kernel**. On the matching Legacy bench ECU, the app prefers the verified local read/write kernel when available and otherwise selects the bundled read kernel. Connecting alone never starts a read or write. A new connection resets the confirmations and rechecks compatibility.
+
+While disconnected you can filter the catalog by vehicle example, ECU processor or transport. Model and year are only clues. The Legacy bench ECU uses ISO 15765. The similarly named SH7058 raw CAN kernel did not respond on this ECU.
+
+- **Experimental read** uses the included SH7058 ISO 15765 build on the 2008 Legacy 2.5 GT Limited bench profile (ECU ID `52125A5007`) with a compatible adapter. This build is untested on hardware. Its reads cannot authorize writing or automatic restore.
+- **Reference** entries show the seven other bundled Subaru ECU kernels. They cannot be uploaded until the matching transport, memory layout and ECU identity have been validated.
+- **Verified local read/write** uses the exact [bench build](crates/rt-comms/kernels/PROVENANCE.md). The app checks `RLIVETUNER_KERNEL` if set, otherwise it checks `%LOCALAPPDATA%/FastECU/0.1.0-beta.5/kernels/ssmk_can_tp_sh7058.bin`. Only the known length and SHA-256 enable writes. The bundled image with the same filename has a different SHA-256.
 
 ## Optional local resources
 
-The desktop source package excludes firmware, ROM images, definition packs, the expanded logger catalog, proprietary utilities and third-party kernel binaries. No such files are needed to compile the application.
+The desktop source package excludes MerpMod firmware, vehicle ROM images, definition packs, the expanded logger catalog and proprietary utilities. No such files are needed to compile the application.
 
 - **Definitions.** Supply your own compatible definitions folder via `--defs` or `RLIVETUNER_DEFS`. A ROM can be opened separately. [SubaruDefs](https://github.com/Merp/SubaruDefs) and [RomRaider](https://www.romraider.com/) are reference projects. Check the terms covering your specific files.
 - **Live RAM tuning.** Requires compatible modified [MerpMod](https://github.com/Shamtam/MerpMod/tree/aijmod) firmware. The public upstream branch alone does not reproduce the tested Legacy setup. No compatible firmware release is included or promised.
 - **Expanded Push v2.** Without a separately supplied, verified `RLIVETUNER_PUSH_CATALOG` TSV, only the built-in signal bindings are available. Restart after changing the setting. An arbitrary XML or TSV cannot replace that catalog.
-- **Flash functions.** When a kernel upload is required, the user must independently obtain a lawfully usable compatible [FastECU](https://github.com/miikasyvanen/FastECU) kernel and set `RLIVETUNER_KERNEL` to its file path. The application checks the exact byte length and SHA-256 before upload. No kernel is downloaded automatically.
 - **AI.** Optional services may receive the information you send to them. Review provider terms before sending vehicle or personal data. The MCP listener defaults to loopback.
 
 ## License and source

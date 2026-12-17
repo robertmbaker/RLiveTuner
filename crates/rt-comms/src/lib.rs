@@ -3,6 +3,7 @@ mod dynamic_push_v2;
 pub mod ecusim;
 #[cfg(windows)]
 mod event_serial;
+pub mod kernels;
 pub mod livatune;
 pub mod log_compare;
 pub mod markers;

@@ -216,6 +216,101 @@ fn diagnostics_ui_captures_and_displays_vehicle_history_with_and_without_mileage
 }
 
 #[test]
+fn diagnostics_kernel_browser_resets_on_mock_connect() {
+    let s = Session::start(30, None);
+    let mut app = RtApp::new(s.clone(), "mock".into(), "diagnostics".into(), "");
+    let ctx = Context::default();
+    wait_for_label(&ctx, &mut app, "Choose a kernel…");
+    click(&ctx, &mut app, "Choose a kernel…");
+    wait_for_label(&ctx, &mut app, "SH7058 · K-Line · Reference");
+    click(
+        &ctx,
+        &mut app,
+        "Filter by vehicle example, processor or transport",
+    );
+    frame(&ctx, &mut app, vec![Event::Text("impreza k-line".into())]);
+    assert!(
+        label(
+            &frame(&ctx, &mut app, vec![]),
+            "SH7055 · K-Line · Reference"
+        )
+        .is_none()
+    );
+    click(&ctx, &mut app, "SH7058 · K-Line · Reference");
+    wait_for_label(&ctx, &mut app, "SH7058 · K-Line");
+    s.connect("mock").unwrap();
+    wait_for_label(&ctx, &mut app, "Choose a kernel…");
+    let args = json!({"profile":rt_comms::ssm_can::denso_backup::BackupProfile::BUNDLED_READ});
+    let err = registry::call(&s, "backup_ecu_flash", &args, "mcp").unwrap_err();
+    assert!(err.contains("manual selection"));
+}
+
+#[test]
+fn startup_opens_vehicles_and_preserves_explicit_choices_without_connecting() {
+    let s = Session::start(30, None);
+    let app = RtApp::new(s.clone(), "openport", "", "");
+    assert!(app.tab == super::Tab::Manager);
+    assert_eq!(app.adapter_sel, "openport");
+    assert!(s.worker.status.load().interface.is_empty());
+    let logger = RtApp::new(s.clone(), "mock", "logger", "");
+    assert!(logger.tab == super::Tab::Logger);
+    assert_eq!(logger.adapter_sel, "mock");
+    assert!(s.worker.status.load().interface.is_empty());
+}
+
+#[test]
+fn legacy_bench_prefers_verified_local_writes_and_keeps_bundled_reads() {
+    let s = Session::start(30, None);
+    let mut panel = super::flash_backup_ui::FlashBackupPanel::default();
+    let ctx = Context::default();
+    let target = rt_core::snapshot::WorkerStatus {
+        connected: true,
+        ecu_id: "52125A5007".into(),
+        denso_backup: Some(rt_comms::ssm_can::denso_backup::BackupProfile::NAME_SH7058),
+        ..Default::default()
+    };
+    let mut draw = |events| {
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(980.0, 900.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| panel.show_status(ui, &s, &target),
+        );
+        out.textures_delta.clear();
+        out
+    };
+    let out = draw(vec![]);
+    assert!(label(&out, "Read full ECU flash").is_some());
+    let verified = rt_comms::ssm_can::denso_backup::BackupProfile::Sh7058DensoCan1MiB
+        .check_kernel()
+        .is_ok();
+    let selected = if verified {
+        "SH7058 · ISO 15765 · Verified local read/write"
+    } else {
+        "SH7058 · ISO 15765"
+    };
+    assert_eq!(label(&out, "Dry run (flash untouched)").is_some(), verified);
+    assert_eq!(label(&out, "WRITE ECU FLASH (real)").is_some(), verified);
+    let pos = label(&out, selected).unwrap();
+    assert!(label(&out, "Full flash backup (mock only)").is_none());
+    draw(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        draw(vec![Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    let menu = draw(vec![]);
+    assert!(label(&menu, "SH7058 · ISO 15765 · Bundled read").is_some());
+    assert!(label(&menu, "SH7058 / SH7058S · Raw CAN · Reference").is_none());
+}
+
+#[test]
 fn diagnostics_ui_mock_flash_backup() {
     let s = Session::start(30, None);
     let mut app = RtApp::new(s.clone(), "mock".into(), "diagnostics".into(), "");
@@ -232,7 +327,7 @@ fn diagnostics_ui_mock_flash_backup() {
     wait_for_label(
         &ctx,
         &mut app,
-        "Physical ECU backup is unsupported. Connect the mock driver.",
+        "Connect the mock driver to save a simulated backup.",
     );
     s.connect("mock").unwrap();
     wait_for_label(&ctx, &mut app, "Select mock-denso-1m-v1 (1 MiB)");

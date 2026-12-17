@@ -1,0 +1,41 @@
+# Troubleshooting and support
+
+[User guide](README.md) · [First session](start.md)
+
+## Connection and data
+
+| Symptom | What to check |
+| --- | --- |
+| Mock is selected with a cable attached | Confirm the device in Windows Device Manager. Close other programs using it. Restart with the adapter attached or select **openport** manually. |
+| An adapter is selected but there are no samples | Choose **Connect**, verify the identified ECU, select channels and click **Start**. Check the error counters. |
+| A profile omits channels or Push is missing | Check definitions, channel availability and firmware catalog. Clear the filter. Try a small Poll selection first. |
+| A gauge is blank or a trace has gaps | Check units, the channel selection, sampling rate and measurement age. A stale source must recover before the value returns. |
+| A recording is missing from Vehicles | Check the REC status message and the sessions directory. The open vehicle and connected ECU ID must match at filing time. |
+| Stored DTCs show unavailable | Save the report. Check physical coverage and logger definitions. Unavailable data cannot confirm a clean scan. |
+| Copilot is offline | Check the configured endpoint and model, then restart. An MCP client can still use the local server without a model. |
+
+If the correct OpenPort COM port is known but discovery fails, an explicit override is available. Replace the example port with the confirmed device. Clear the override when it is no longer needed.
+
+```powershell
+$env:RLIVETUNER_OPENPORT_PORT = "COM8"
+.\target\release\rt-app.exe --driver openport
+Remove-Item Env:RLIVETUNER_OPENPORT_PORT
+```
+
+## ROM work
+
+**No definitions match.** Confirm the calibration ID and the complete XML inheritance chain. The vehicle's ECU ID is different from the ROM's internal calibration ID. Never change an ID to force a match. A saved read remains usable after you locate matching definitions.
+
+**Backup fails before reading.** Stop logging. Check that the destination is absolute, new, writable, on a file system supporting hard links and ends in `.ecu-flash.bin`. Confirm the supported ECU and adapter. A filename collision needs a new destination.
+
+**No live table controls.** After a full read, follow the key-cycle prompt and reconnect to the same ECU. Open the matching ROM and use **Refresh & adopt RAM tables**. A supported connection alone cannot establish the firmware's RAM capabilities. Use standard reflash editing only when the ROM matches.
+
+**Cannot prepare or write.** Finish pending table operations, resolve unmapped cells, verify the image starts at zero and is a full 1 MiB binary, and check that the source folder can accept another revision. The bundled kernel only reads. The exact [verified local image](../../crates/rt-comms/kernels/PROVENANCE.md) is required for writing. Recheck any explicit `RLIVETUNER_KERNEL` override. An image or connection change requires another review.
+
+**Write failed or verification is uncertain.** Maintain stable power and the adapter link. Do not follow the normal successful-read restart procedure. Preserve the on-screen message and evidence and consult the recovery procedure for that ECU. A dry run or a saved revision is insufficient proof of a successful write.
+
+## Record a reproducible report
+
+Include the application build stamp, Windows version, selected adapter, simulated or physical mode, relevant firmware/definition versions, steps, expected result and exact error. State whether an issue reproduces with mock. The newest application log is under `%APPDATA%\RLiveTuner\logs`. Look for write evidence under `<Manager root>\flash-write-evidence` when available.
+
+Review logs for personal paths, VINs, vehicle information and provider data before sharing. Never post credentials, private ROMs or proprietary definition packs. Report issues through the [project repository](https://github.com/robertmbaker/RLiveTuner/issues).

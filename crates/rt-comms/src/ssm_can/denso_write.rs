@@ -361,7 +361,7 @@ impl SsmCan {
         // denso_uds_entry wants a BackupProgress for its phase display.
         let entry_progress = BackupProgress::default();
         progress.set(W_PHASE_KERNEL_PROBE);
-        let kernel_alive = self.denso_kernel_probe(true).is_some();
+        let kernel_alive = self.resident_matches(profile, true)?;
         if !kernel_alive {
             let kernel = profile.kernel()?;
             progress.set(W_PHASE_UDS_ENTRY);
@@ -370,7 +370,7 @@ impl SsmCan {
             self.denso_upload_kernel_uds(profile, kernel, deadline, true)?;
             self.phy.clear_buffers();
             match self.denso_kernel_probe(true) {
-                Some(id) => log::info!("denso write: kernel launched, id: {id}"),
+                Some(id) => self.record_upload(profile, &id)?,
                 None => {
                     return Err(Error::BadResponse(
                         "kernel did not answer after start routine; write aborted".into(),
