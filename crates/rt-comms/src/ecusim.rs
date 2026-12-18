@@ -820,6 +820,11 @@ impl EcuSim {
             // never answered with a bare service byte
             return nak_message(SERVICE_READ_ADDRESSES);
         }
+        // The bench ECU refused 102 addresses and cuts shorter answers at 68
+        // bytes. The exact refusal point is not measured.
+        if addrs.len() > 84 {
+            return vec![0x7F, SERVICE_READ_ADDRESSES, 0x13];
+        }
         self.build_sim();
         let t = self.t0.elapsed().as_secs_f64();
         let mut resp = vec![RESP_READ_ADDRESSES];
@@ -844,6 +849,7 @@ impl EcuSim {
             resp.extend(self.synth(a, run, t));
             i += run;
         }
+        resp.truncate(1 + 68);
         resp
     }
 

@@ -9,6 +9,9 @@ use crate::ssm_can::SsmCan;
 
 const STALE: Duration = Duration::from_millis(250);
 const RENEW: Duration = Duration::from_millis(500);
+/// Longest wait between start attempts. Each one pauses polling for about
+/// 200 ms and uses up one of the connection's 64 generations.
+const MAX_RETRY: Duration = Duration::from_secs(30);
 const MAX_SEQUENCE_GAP: Duration = Duration::from_millis(150);
 const UPLOAD_TIMEOUT: Duration = Duration::from_millis(150);
 // Margin over the modeled 5 ms service period of the one-deep RX mailbox.
@@ -33,6 +36,8 @@ pub(crate) struct DynamicPushV2 {
     lease: Option<Lease>,
     release: bool,
     next_attempt: Option<Instant>,
+    /// start attempts in a row that the ECU did not answer
+    failures: u32,
     last_valid: Option<Instant>,
     upload_started: Option<Instant>,
 }
@@ -49,6 +54,7 @@ impl Default for DynamicPushV2 {
             lease: None,
             release: false,
             next_attempt: None,
+            failures: 0,
             last_valid: None,
             upload_started: None,
         }
@@ -58,6 +64,11 @@ impl Default for DynamicPushV2 {
 impl DynamicPushV2 {
     pub fn selected(&self) -> bool {
         !self.layout.is_empty()
+    }
+
+    /// True while the ECU is sending data for this layout.
+    pub fn streaming(&self) -> bool {
+        self.last_valid.is_some()
     }
 
     pub fn reset(&mut self) {
@@ -113,6 +124,7 @@ impl DynamicPushV2 {
         self.held.fill(None);
         self.decoder = Receiver::default();
         self.last_valid = None;
+        self.failures = 0;
         self.status.active = false;
         self.status.fresh.clear();
         self.status.error = None;
@@ -161,7 +173,9 @@ impl DynamicPushV2 {
                 self.lease = None;
                 self.release = false;
                 let retry_delay = if no_confirmation || upload_timeout {
-                    RENEW
+                    let wait = RENEW * (1 << self.failures.min(6));
+                    self.failures += 1;
+                    wait.min(MAX_RETRY)
                 } else {
                     CONTROL_GAP
                 };
@@ -384,6 +398,7 @@ impl DynamicPushV2 {
             }
         };
         self.last_valid = Some(now);
+        self.failures = 0;
         self.status.frames += 1;
         self.status.error = None;
         let mut updates = [(usize::MAX, f64::NAN); 3];

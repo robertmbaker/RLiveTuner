@@ -21,7 +21,7 @@ RLiveTuner is an early Windows alpha for Subaru ECU logging, diagnostics and cal
 
 ## First practice session
 
-With **mock** selected, click **Connect**. In **Logger**, select engine speed and another changing signal, click **Start**, then **REC**. Add a marker called `baseline`. Click **REC** again and wait for the file to finish saving before stopping the logger. In **Telemetry**, open that file and find your marker. This exercise requires no vehicle, ROM, definitions or AI provider.
+With **mock** selected, click **Connect**. In **Logger**, click **Poll** on engine speed and another changing signal, click **Start**, then **Record**. Click **Add marker**. Click **Stop recording** and wait for the file to finish saving before stopping the logger. In **Telemetry**, open that file and find your marker. This exercise requires no vehicle, ROM, definitions or AI provider.
 
 ![Logger with six simulated channels selected and live gauges for engine speed, throttle, coolant temperature and voltage.](images/guide-logger.png)
 

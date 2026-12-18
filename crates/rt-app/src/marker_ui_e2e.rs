@@ -69,6 +69,7 @@ fn marker_ui_uses_configured_key_once_per_press_and_accepts_manual_markers_with_
     *s.store_root.lock().unwrap() = root.clone();
     app.mgr_store = Some(store);
     app.mgr_vehicle = Some(v.id);
+    app.logger_setup = true;
     let ctx = Context::default();
     frame(&ctx, &mut app, true, vec![]);
     let out = frame(&ctx, &mut app, true, vec![]);
@@ -121,7 +122,7 @@ fn marker_ui_uses_configured_key_once_per_press_and_accepts_manual_markers_with_
     s.save_marker_trigger(None, MarkerTrigger::Off).unwrap();
     app.marker.label = "Manual pull".into();
     let out = frame(&ctx, &mut app, true, vec![]);
-    let add = label(&out, "Add Marker").expect("manual button in Off mode");
+    let add = label(&out, "Add marker").expect("manual button in Off mode");
     click(&ctx, &mut app, add);
     assert_eq!(s.worker.markers.events()[2].label, "Manual pull");
 

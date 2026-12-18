@@ -15,10 +15,16 @@ use crate::dtype::{Formula, decode};
 use crate::params::{ParamDef, ParamRuntime, ParamSet};
 use crate::snapshot::{ExtraStatus, SampleFrame};
 
+/// Most addresses in one A8 request. The bench A2TB000N answers at most 68
+/// bytes, and refuses a request for 102.
+pub const MAX_REQUEST_ADDRS: usize = 64;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogPlan {
     /// deduped, ascending wire addresses for the A8 request
     pub addrs: Vec<u32>,
+    /// end index in `addrs` of each request; no value is split between two
+    request_ends: Vec<usize>,
     /// per param: response byte positions (index into response data)
     /// for each of the param's bytes, in address order
     pub columns: Vec<Vec<usize>>,
@@ -38,6 +44,8 @@ pub struct Translator {
     pub set: ParamSet,
     plan: LogPlan,
     auxiliary_address: Option<u32>,
+    /// columns that reach us without polling right now, ascending
+    delivered: Vec<usize>,
     /// live DTC/switch state, kept separate from the enable flags
     dtc_active: Vec<bool>,
     switch_state: Vec<bool>,
@@ -45,13 +53,14 @@ pub struct Translator {
 
 impl Translator {
     pub fn new(set: ParamSet) -> Self {
-        let plan = Self::build_plan(&set, None);
+        let plan = Self::build_plan(&set, None, &[]);
         let dtc_active = vec![false; set.dtcs.len()];
         let switch_state = vec![false; set.switches.len()];
         Self {
             set,
             plan,
             auxiliary_address: None,
+            delivered: Vec::new(),
             dtc_active,
             switch_state,
         }
@@ -60,7 +69,7 @@ impl Translator {
     /// Rebuild the plan; returns true if the address set changed (the
     /// worker then stages a query re-config between cycles).
     pub fn replan(&mut self) -> bool {
-        let new = Self::build_plan(&self.set, self.auxiliary_address);
+        let new = Self::build_plan(&self.set, self.auxiliary_address, &self.delivered);
         if new.addrs != self.plan.addrs {
             self.plan = new;
             true
@@ -72,6 +81,31 @@ impl Translator {
 
     pub fn request_addrs(&self) -> &[u32] {
         &self.plan.addrs
+    }
+
+    /// The addresses as requests the ECU can answer, in order. Decode their
+    /// joined responses together.
+    pub fn requests(&self) -> impl Iterator<Item = &[u32]> {
+        let mut start = 0;
+        self.plan.request_ends.iter().map(move |&end| {
+            let request = &self.plan.addrs[start..end];
+            start = end;
+            request
+        })
+    }
+
+    /// Leave these columns out of the poll while Push supplies them.
+    pub fn set_delivered(&mut self, mut columns: Vec<usize>) {
+        columns.sort_unstable();
+        if self.delivered != columns {
+            self.delivered = columns;
+            self.replan();
+        }
+    }
+
+    /// True when the current poll leaves this column out.
+    pub fn is_delivered(&self, column: usize) -> bool {
+        self.delivered.binary_search(&column).is_ok()
     }
 
     pub fn set_auxiliary_address(&mut self, address: Option<u32>) {
@@ -121,14 +155,16 @@ impl Translator {
             .position(|p| p.def.name.eq_ignore_ascii_case(name))
     }
 
-    fn build_plan(set: &ParamSet, auxiliary_address: Option<u32>) -> LogPlan {
+    fn build_plan(set: &ParamSet, auxiliary_address: Option<u32>, delivered: &[usize]) -> LogPlan {
         let mut addr_set: Vec<u32> = auxiliary_address.into_iter().collect();
-        for p in &set.params {
+        let mut spans = Vec::new();
+        for (i, p) in set.params.iter().enumerate() {
             // broadcast-fed virtual columns have no wire address: they
             // must never appear in the A8 request plan
-            if !p.enabled || p.def.virtual_src {
+            if !p.enabled || p.def.virtual_src || delivered.binary_search(&i).is_ok() {
                 continue;
             }
+            spans.push((p.def.address, p.def.dtype.size()));
             for i in 0..p.def.dtype.size() as u32 {
                 addr_set.push(p.def.address + i);
             }
@@ -151,6 +187,29 @@ impl Translator {
             .enumerate()
             .map(|(i, a)| (a, i))
             .collect();
+
+        // true where a value continues from the address before
+        let mut joined = vec![false; addr_set.len()];
+        for (address, size) in spans {
+            let first = pos[&address];
+            joined[first + 1..first + size].fill(true);
+        }
+        let mut request_ends = Vec::new();
+        let mut start = 0;
+        while start < addr_set.len() {
+            let limit = (start + MAX_REQUEST_ADDRS).min(addr_set.len());
+            let end = if limit == addr_set.len() {
+                limit
+            } else {
+                // Overlapping definitions longer than a request still get cut.
+                (start + 1..=limit)
+                    .rev()
+                    .find(|&i| !joined[i])
+                    .unwrap_or(limit)
+            };
+            request_ends.push(end);
+            start = end;
+        }
 
         let columns = set
             .params
@@ -177,6 +236,7 @@ impl Translator {
 
         LogPlan {
             addrs: addr_set,
+            request_ends,
             columns,
             switch_positions,
             dtc_positions,
@@ -300,6 +360,44 @@ mod tests {
             out.frame.values[idx].is_nan(),
             "virtual column decodes as no-data"
         );
+    }
+
+    #[test]
+    fn requests_stay_small_whole_and_skip_delivered_columns() {
+        let mut set = lit_set();
+        let proto = set.params[0].clone();
+        set.dtcs.clear();
+        set.switches.clear();
+        // 60 adjacent 4-byte values after one byte, so 64 falls inside a value
+        set.params = (0..61u32)
+            .map(|i| {
+                let mut p = proto.clone();
+                p.def.name = format!("V{i}");
+                p.def.dtype = if i == 0 {
+                    crate::dtype::DType::U8
+                } else {
+                    crate::dtype::DType::F32
+                };
+                p.def.address = if i == 0 { 99 } else { 96 + 4 * i };
+                p
+            })
+            .collect();
+        let mut tr = Translator::new(set);
+        let requests: Vec<_> = tr.requests().map(<[u32]>::to_vec).collect();
+        assert_eq!(requests.concat(), tr.request_addrs());
+        assert_eq!(requests.len(), 4);
+        for r in &requests {
+            assert!(r.len() <= MAX_REQUEST_ADDRS);
+            assert!(r[0] == 99 || r[0] % 4 == 0, "value split at {}", r[0]);
+        }
+        tr.set_delivered((1..61).rev().collect());
+        assert_eq!(tr.request_addrs(), [99]);
+        let out = tr.decode(&[7], 0).unwrap();
+        assert!(out.frame.values[0].is_finite() && out.frame.values[1].is_nan());
+        tr.set_delivered((0..61).collect());
+        assert_eq!(tr.requests().count(), 0);
+        tr.set_delivered(Vec::new());
+        assert_eq!(tr.request_addrs().len(), 241);
     }
 
     #[test]

@@ -1963,6 +1963,48 @@ mod tests {
     }
 
     #[test]
+    fn a_long_poll_list_is_split_into_reads_the_ecu_accepts() {
+        let (log_tx, log_rx) = bounded::<SampleFrame>(10_000);
+        let mut set = builtin_param_set();
+        let mut proto = set.params[0].clone();
+        proto.enabled = true;
+        proto.def.virtual_src = false;
+        proto.def.dtype = rt_core::dtype::DType::F32;
+        set.params = (0..40u32)
+            .map(|i| {
+                let mut p = proto.clone();
+                p.def.name = format!("V{i}");
+                p.def.address = 0xFF_4000 + 4 * i;
+                p
+            })
+            .collect();
+        let tr = Translator::new(set);
+        assert!(tr.request_addrs().len() > 102);
+        let mut handle = spawn_worker(
+            Some(Box::new(MockCanPhy::new(EcuSim::new()))),
+            tr,
+            "mock",
+            33,
+            Some(log_tx),
+            None,
+            Default::default(),
+        );
+        handle.send(WorkerCommand::Start).unwrap();
+        let row = log_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a polled row");
+        assert!(row.values.iter().all(|v| !v.is_nan()));
+        // status is published after the row, so wait for the next one
+        log_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a second row");
+        let st = handle.status.load_full();
+        assert!(st.connected && st.last_poll_error.is_none());
+        handle.send(WorkerCommand::Shutdown).unwrap();
+        handle.thread.take().unwrap().join().unwrap();
+    }
+
+    #[test]
     fn unpaced_phy_is_not_artificially_capped() {
         let (log_tx, log_rx) = bounded::<SampleFrame>(100_000);
         let mut tr = Translator::new(builtin_param_set());

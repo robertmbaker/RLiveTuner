@@ -92,6 +92,10 @@ fn main() -> Result<(), eframe::Error> {
         log::warn!("No logger definitions loaded. Using built-in parameters.");
     }
 
+    let app_dir = rt_agent::hub::app_dir();
+    rt_core::dynamic_push_v2::set_default_catalog(
+        app_dir.join(rt_core::dynamic_push_v2::CATALOG_FILE),
+    );
     let session = rt_app::session::Session::start(hz, logger);
     eframe::run_native(
         &format!("RLiveTuner · {}", rt_app::app::build_stamp()),
@@ -102,6 +106,7 @@ fn main() -> Result<(), eframe::Error> {
         Box::new(move |cc| {
             rt_app::theme::apply(&cc.egui_ctx);
             let mut app = rt_app::app::RtApp::new(session, &driver, &start_tab, &map_name);
+            app.use_settings(app_dir.join("config.json"));
             if let Some(root) = &defs {
                 app.defs_path_text = root.clone();
             }

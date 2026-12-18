@@ -58,12 +58,19 @@ mod marker_ui;
 #[cfg(test)]
 #[path = "marker_ui_e2e.rs"]
 mod marker_ui_e2e;
+#[path = "profile_ui.rs"]
+mod profile_ui;
 #[path = "rom_compare_ui.rs"]
 mod rom_compare_ui;
 #[path = "telemetry_ui.rs"]
 mod telemetry_ui;
 #[path = "tuning_workflow.rs"]
 mod tuning_workflow;
+#[path = "vehicle_ui.rs"]
+mod vehicle_ui;
+#[cfg(test)]
+#[path = "vehicle_ui_e2e.rs"]
+mod vehicle_ui_e2e;
 #[path = "wideband_ui.rs"]
 mod wideband_ui;
 #[cfg(test)]
@@ -116,14 +123,23 @@ pub struct RtApp {
     log_rx: Receiver<Result<LogData, String>>,
     // named logging profiles (Logger tab)
     profiles: Vec<LogProfile>,
-    prof_pick: usize,
+    /// name of the picked profile
+    prof_pick: Option<String>,
+    /// profile load running in the background
+    prof_rx: Option<Receiver<Result<Value, String>>>,
     prof_name: String,
     prof_note: String,
     ai_task: String,
     prof_msg: String,
-    /// local mirror of param logging toggles (defaults: all enabled)
+    /// local mirror of the worker's logging selection, and the worker state
+    /// it was last copied from
     enabled: Vec<bool>,
+    enabled_seen: Vec<bool>,
+    push_draft: crate::dynamic_push_v2_ui::PushDraft,
     parameter_filter: String,
+    show_all_channels: bool,
+    /// Logger shows its Setup view instead of the gauges
+    logger_setup: bool,
     // editor tab
     pub rom_path_text: String,
     pub defs_path_text: String,
@@ -191,18 +207,16 @@ pub struct RtApp {
     mgr_store: Option<Store>,
     mgr_note: String,
     mgr_filter: String,
-    mgr_sel: Option<String>,
+    mgr_list: vehicle_ui::VehicleList,
+    mgr_view: vehicle_ui::VehicleView,
+    /// open row editor for a tune or log
+    mgr_edit: Option<vehicle_ui::RowEdit>,
     mgr_vehicle: Option<String>,
     mgr_vehicle_name: String,
     mgr_saved_vin: String,
     mgr_draft: VehicleDraft,
     mgr_new_open: bool,
     mgr_new: VehicleDraft,
-    mgr_tune_label: String,
-    mgr_tune_notes: String,
-    /// revision whose label/notes are loaded into the inputs for edit
-    mgr_tune_edit: Option<String>,
-    mgr_log_note: String,
     /// A stopped REC take awaiting the CSV writer's final flush.
     pending_rec_file: Option<(PathBuf, Option<RecordingOwner>)>,
     recording_owner: Option<RecordingOwner>,
@@ -216,6 +230,9 @@ pub struct RtApp {
     /// id awaiting a second click to confirm deletion
     mgr_confirm: Option<String>,
     // AI chat
+    ai_open: bool,
+    /// settings file; `None` in tests, which must not change the user's
+    config_path: Option<PathBuf>,
     chat_input: String,
     chat_msgs: Vec<Value>,
     chat_busy: bool,
@@ -276,11 +293,7 @@ impl RtApp {
             .and_then(|id| mgr_store.as_ref()?.get_vehicle(id));
         let mgr_draft = saved.as_ref().map(VehicleDraft::from_v).unwrap_or_default();
         let mgr_vehicle_name = saved
-            .map(|v| {
-                format!("{} {} {}", v.year, v.make, v.model)
-                    .trim()
-                    .to_string()
-            })
+            .map(|v| vehicle_ui::vehicle_name(&v))
             .unwrap_or_default();
         let tab = match start_tab {
             "manager" | "vehicles" | "vehicle" => Tab::Manager,
@@ -329,13 +342,18 @@ impl RtApp {
             log_tx,
             log_rx,
             profiles: Vec::new(),
-            prof_pick: 0,
+            prof_pick: None,
+            prof_rx: None,
             prof_name: String::new(),
             prof_note: String::new(),
             ai_task: String::new(),
             prof_msg: String::new(),
             enabled: vec![false; ncols],
+            enabled_seen: Vec::new(),
+            push_draft: Default::default(),
             parameter_filter: String::new(),
+            show_all_channels: true,
+            logger_setup: false,
             rom_path_text: String::new(),
             defs_path_text: default_defs_path(cfg.as_ref()).unwrap_or_default(),
             defs_dirty: false,
@@ -374,17 +392,15 @@ impl RtApp {
             mgr_store,
             mgr_note: String::new(),
             mgr_filter: String::new(),
-            mgr_sel: mgr_vehicle.clone(),
+            mgr_list: Default::default(),
+            mgr_view: Default::default(),
+            mgr_edit: None,
             mgr_vehicle,
             mgr_vehicle_name,
             mgr_saved_vin: mgr_draft.vin.clone(),
             mgr_draft,
             mgr_new_open: false,
             mgr_new: VehicleDraft::default(),
-            mgr_tune_label: String::new(),
-            mgr_tune_notes: String::new(),
-            mgr_tune_edit: None,
-            mgr_log_note: String::new(),
             pending_rec_file: None,
             recording_owner: None,
             marker: Default::default(),
@@ -392,6 +408,8 @@ impl RtApp {
             rec_shown: None,
             rec_note: String::new(),
             mgr_confirm: None,
+            ai_open: true,
+            config_path: None,
             chat_input: String::new(),
             chat_msgs: Vec::new(),
             chat_busy: false,
@@ -403,6 +421,8 @@ impl RtApp {
 
     fn tab_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
+            self.ai_toggle(ui);
+            ui.separator();
             for (t, label) in [
                 (Tab::Manager, "Vehicles"),
                 (Tab::Logger, "Logger"),
@@ -553,7 +573,7 @@ impl RtApp {
                     json!({"driver": self.adapter_sel.clone()})
                 };
                 match registry::call(&self.session, tool, &args, "ui") {
-                    Ok(v) => {
+                    Ok(_) => {
                         if attached {
                             self.ram_loading.clear();
                             self.grid_ram.clear();
@@ -561,8 +581,8 @@ impl RtApp {
                             self.ram_sync_rx = None;
                             self.adapter_note = "disconnected".to_string();
                         } else {
-                            self.adapter_note =
-                                format!("on {}", v["interface"].as_str().unwrap_or("?"));
+                            // The status bar already names the adapter.
+                            self.adapter_note.clear();
                         }
                     }
                     Err(e) => self.adapter_note = format!("{tool} failed: {e}"),
@@ -584,35 +604,12 @@ impl RtApp {
                     .rec_shown
                     .clone()
                     .unwrap_or_else(|| self.session.csv_path());
-                if ui
-                    .selectable_label(rec, if rec { "● REC" } else { "REC" })
-                    .on_hover_text(if csv.as_os_str().is_empty() {
-                        "record the running log to a CSV file".to_string()
-                    } else {
-                        // the file is easy to lose track of otherwise
-                        format!("CSV log:\n{}", csv.display())
-                    })
-                    .clicked()
-                {
-                    self.session.set_recording(!rec);
-                    if rec {
-                        // stopped: file it once the writer has flushed
-                        let p = self.session.csv_path();
-                        if !p.as_os_str().is_empty() {
-                            self.pending_rec_file = Some((p, self.recording_owner.take()));
-                        }
-                    } else {
-                        self.recording_owner = self.mgr_store.as_ref().zip(self.mgr_vehicle.as_ref())
-                            .map(|(store, vid)| RecordingOwner {
-                                root: store.root().to_owned(),
-                                vehicle: vid.clone(),
-                                connection_epoch: st.connection_epoch,
-                            });
-                        self.rec_shown = Some(self.session.csv_path());
-                        self.rec_note.clear();
-                    }
+                // The Logger tab has these in its own session strip.
+                let elsewhere = self.tab != Tab::Logger;
+                if elsewhere {
+                    self.record_button(ui);
+                    self.add_marker_button(ui, rec);
                 }
-                self.add_marker_button(ui, rec);
                 if !self.rec_note.is_empty() {
                     ui.label(
                         RichText::new(self.rec_note.clone())
@@ -649,15 +646,8 @@ impl RtApp {
                     ui.separator();
                 }
                 ui.separator();
-                if ui
-                    .selectable_label(st.running, if st.running { "Stop" } else { "Start" })
-                    .clicked()
-                {
-                    self.session.command(if st.running {
-                        WorkerCommand::Stop
-                    } else {
-                        WorkerCommand::Start
-                    });
+                if elsewhere {
+                    self.run_button(ui);
                 }
                 if ui
                     .selectable_label(
@@ -674,11 +664,63 @@ impl RtApp {
         });
     }
 
-    // ---------------- logging profiles (Logger tab) ----------------
+    fn run_button(&self, ui: &mut Ui) {
+        let running = self.session.worker.status.load().running;
+        let (button, command) = if running {
+            (egui::Button::new("Stop"), WorkerCommand::Stop)
+        } else {
+            (theme::primary_button("Start"), WorkerCommand::Start)
+        };
+        if ui.add(button).clicked() {
+            self.session.command(command);
+        }
+    }
 
-    // ---------------- Telemetry tab (stacked graphs + log viewer) ----------------
-
-    // ---------------- OpenPort 2.0 SD LogCfg generator tab ----------------
+    fn record_button(&mut self, ui: &mut Ui) {
+        let rec = self.session.recording();
+        let (text, color) = if rec {
+            ("● Stop recording", theme::BAD)
+        } else {
+            ("● Record", theme::FG)
+        };
+        let csv = self
+            .rec_shown
+            .clone()
+            .unwrap_or_else(|| self.session.csv_path());
+        if !ui
+            .button(RichText::new(text).color(color))
+            .on_hover_text(if csv.as_os_str().is_empty() {
+                "Record the running log to a CSV file".to_string()
+            } else {
+                // the file is easy to lose track of otherwise
+                format!("CSV log:\n{}", csv.display())
+            })
+            .clicked()
+        {
+            return;
+        }
+        self.session.set_recording(!rec);
+        if rec {
+            // stopped: file it once the writer has flushed
+            let p = self.session.csv_path();
+            if !p.as_os_str().is_empty() {
+                self.pending_rec_file = Some((p, self.recording_owner.take()));
+            }
+        } else {
+            let connection_epoch = self.session.worker.status.load().connection_epoch;
+            self.recording_owner = self
+                .mgr_store
+                .as_ref()
+                .zip(self.mgr_vehicle.as_ref())
+                .map(|(store, vid)| RecordingOwner {
+                    root: store.root().to_owned(),
+                    vehicle: vid.clone(),
+                    connection_epoch,
+                });
+            self.rec_shown = Some(self.session.csv_path());
+            self.rec_note.clear();
+        }
+    }
 }
 
 impl RtApp {
@@ -697,17 +739,25 @@ impl RtApp {
         self.tuning_status(ui);
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        // AI chat lives in the always-visible left pane (agent stays
-        // reachable from every tab); params moved into the Logger tab
-        egui::Panel::left("ai")
-            .resizable(true)
-            .default_size(380.0)
-            .show(ui, |ui| self.ai_tab(ui));
+        // AI chat lives in the left pane, reachable from every tab. The
+        // toggle in the tab bar hides it and shows waiting requests.
+        self.poll_chat();
+        if self.ai_open {
+            egui::Panel::left("ai")
+                .resizable(true)
+                .default_size(380.0)
+                .show(ui, |ui| self.ai_tab(ui));
+        }
         if self.tab != Tab::Diagnostics {
             self.diagnostics.cancel_confirmation();
             self.active_dtcs.cancel_prompt();
         }
-        egui::CentralPanel::default().show(ui, |ui| match self.tab {
+        let mut frame = egui::Frame::central_panel(ui.style());
+        if matches!(self.tab, Tab::Manager | Tab::Logger) {
+            // These tabs are made of panels with margins of their own.
+            frame = frame.inner_margin(0.0);
+        }
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| match self.tab {
             Tab::Manager => {
                 self.manager_tab(ui);
                 self.session.set_dtc_vehicle(self.mgr_vehicle.as_deref());

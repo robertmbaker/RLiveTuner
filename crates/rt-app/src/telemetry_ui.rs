@@ -506,6 +506,7 @@ impl RtApp {
     pub(super) fn telemetry_tab(&mut self, ui: &mut Ui) {
         if self.log_comparison.active {
             if let Some(draft) = self.log_comparison.show(ui) {
+                self.set_ai_open(true);
                 self.chat_input = draft;
             }
             return;

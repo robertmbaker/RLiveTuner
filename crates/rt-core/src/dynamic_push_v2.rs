@@ -45,22 +45,64 @@ fn invalid_catalog_never_reaches_the_binding_parser() {
     assert!(validated_catalog(String::new()).is_none());
 }
 
+/// File name looked for in the app's settings folder.
+pub const CATALOG_FILE: &str = "push_v2_a2tb000n.tsv";
+static DEFAULT_CATALOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Use this file when `RLIVETUNER_PUSH_CATALOG` is unset. Only the app's
+/// startup calls this, before any binding lookup, so tests never depend on
+/// what is installed on the machine.
+pub fn set_default_catalog(path: std::path::PathBuf) {
+    let _ = DEFAULT_CATALOG.set(path);
+}
+
+fn read_catalog(path: &std::path::Path) -> Option<String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => {
+            log::warn!(
+                "No expanded Push catalog: {}: {e}. Only built-in bindings available.",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let verified = validated_catalog(text);
+    if verified.is_some() {
+        log::info!("expanded Push catalog: {}", path.display());
+    } else {
+        log::warn!(
+            "{} is not the supported Push catalog. Only built-in bindings available.",
+            path.display()
+        );
+    }
+    verified
+}
+
+#[test]
+fn missing_or_altered_catalog_file_is_rejected() {
+    let path = std::env::temp_dir().join(format!("rt-push-catalog-{}.tsv", std::process::id()));
+    assert!(read_catalog(&path).is_none());
+    std::fs::write(&path, "id\n1\tbogus\n").unwrap();
+    assert!(read_catalog(&path).is_none());
+    std::fs::remove_file(path).unwrap();
+}
+
 fn catalog() -> Option<&'static str> {
     static EXTRA: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     EXTRA
         .get_or_init(|| {
-            let path = std::env::var_os("RLIVETUNER_PUSH_CATALOG")?;
-            let verified = std::fs::read_to_string(path)
-                .ok()
-                .and_then(validated_catalog);
-            if verified.is_none() {
-                log::warn!(
-                    "Cannot verify RLIVETUNER_PUSH_CATALOG. Only built-in bindings available."
-                );
-            }
-            verified
+            let path = std::env::var_os("RLIVETUNER_PUSH_CATALOG")
+                .map(std::path::PathBuf::from)
+                .or_else(|| DEFAULT_CATALOG.get().cloned())?;
+            read_catalog(&path)
         })
         .as_deref()
+}
+
+/// False when only the few built-in bindings can match.
+pub fn has_expanded_catalog() -> bool {
+    catalog().is_some()
 }
 
 // v1 and v2 share the same CAN IDs; only v2 is selected by the host.

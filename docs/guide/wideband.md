@@ -2,19 +2,19 @@
 
 [User guide](README.md) · [Logger and gauges](logging.md)
 
-Open **Logger** and expand **External wideband** below the logging profile. RLiveTuner can receive one independent serial stream, read a wideband signal through the ECU, or compare the two.
+Open **Logger → Setup** and expand **External wideband**. RLiveTuner can receive one independent serial stream, read a wideband signal through the ECU, or compare the two.
 
 **Physical controller qualification is still pending.** Verify readings against the controller before relying on them. The examples below use the built-in simulator and a demo vehicle. No physical controller was connected.
 
 ## Try the simulator first
 
-1. Select **mock** in the bottom bar and choose **Connect**. Return to **Logger → External wideband**. The scenario menu appears once the mock ECU connects.
+1. Select **mock** in the bottom bar and choose **Connect**. Return to **Logger → Setup → External wideband**. The scenario menu appears once the mock ECU connects.
 2. Choose **AEM UEGO AFR · 9600** and leave the port at **Select port**. The simulator needs no serial device.
 3. Select **Serial primary**, **TGV left** and **disagreement**. Keep the default voltage conversion and the **0.050 λ** disagreement threshold.
 
 ![External wideband setup with no port selected, Serial primary, TGV left and the disagreement scenario.](images/wideband-simulator.png)
 
-Choose **Simulate wideband**, then **Start** in the bottom bar to begin logging. The header should say **SIMULATED**. In this scenario, the red warning is expected.
+Choose **Simulate wideband**, then **Start** to begin logging. The header should say **SIMULATED**. In this scenario, the red warning is expected.
 
 ![Simulated stream reporting lambda 1.000, 14.70 AFR and a warning that the serial and ECU readings disagree.](images/wideband-disagreement.png)
 
@@ -28,8 +28,8 @@ Look for channels prefixed with `SIM` in the gauge dashboard. The simulator send
 
 ### Try a delayed measurement
 
-1. End **REC** if it is running. Choose **Stop**, then **Disconnect wideband** to return to the setup controls. Leave the mock ECU connected.
-2. Choose **delayed** and set **Target lookback** to **0 ms**. Choose **Simulate wideband**, then **Start** and **REC**. Record a few cycles.
+1. End the recording if one is running. Choose **Stop**, then **Disconnect wideband** to return to the setup controls. Leave the mock ECU connected.
+2. Choose **delayed** and set **Target lookback** to **0 ms**. Choose **Simulate wideband**, then **Start** and **Record**. Record a few cycles.
 3. End the recording and repeat with **200 ms** as shown below. Compare **SIM WB Measured**, **SIM WB Aligned Target** and **SIM WB Error** across the two takes.
 
 ![Delayed scenario with Target lookback set to 200 ms and Serial primary selected.](images/wideband-lookback.png)
@@ -38,7 +38,7 @@ The simulated measurement trails the target by 200 ms. The second take should sh
 
 ## Connect a controller
 
-End any simulation and disconnect the mock ECU. Open the intended vehicle. In **Logger → External wideband**, choose **Scan ports** and select the controller's dedicated port. RLiveTuner excludes identified OpenPort adapters. **COM7** is an example. Use the port assigned to your controller.
+End any simulation and disconnect the mock ECU. Open the intended vehicle. In **Logger → Setup → External wideband**, choose **Scan ports** and select the controller's dedicated port. RLiveTuner excludes identified OpenPort adapters. **COM7** is an example. Use the port assigned to your controller.
 
 ![Controller setup showing AEM UEGO AFR at 9600 baud, example port COM7, Stoich AFR 14.70, Save for vehicle and Connect wideband.](images/wideband-controller.png)
 

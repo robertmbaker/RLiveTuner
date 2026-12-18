@@ -8,9 +8,10 @@
 | --- | --- |
 | Mock is selected with a cable attached | Confirm the device in Windows Device Manager. Close other programs using it. Restart with the adapter attached or select **openport** manually. |
 | An adapter is selected but there are no samples | Choose **Connect**, verify the identified ECU, select channels and click **Start**. Check the error counters. |
-| A profile omits channels or Push is missing | Check definitions, channel availability and firmware catalog. Clear the filter. Try a small Poll selection first. |
+| A Push channel's gauge says **Poll** | The ECU is not sending Push data, so the app polls the channel instead. Read the message above **Push load**. Choose **Stop** and **Start** to retry at once. |
+| A profile omits channels or Push is missing | Check definitions, channel availability and firmware catalog. The note below the channel list says why Push is missing. Choose **All** and clear the search. Try a small Poll selection first. |
 | A gauge is blank or a trace has gaps | Check units, the channel selection, sampling rate and measurement age. A stale source must recover before the value returns. |
-| A recording is missing from Vehicles | Check the REC status message and the sessions directory. The open vehicle and connected ECU ID must match at filing time. |
+| A recording is missing from Vehicles | Check the recording message and the sessions directory. The open vehicle and connected ECU ID must match at filing time. |
 | Stored DTCs show unavailable | Save the report. Check physical coverage and logger definitions. Unavailable data cannot confirm a clean scan. |
 | Copilot is offline | Check the configured endpoint and model, then restart. An MCP client can still use the local server without a model. |
 

@@ -204,8 +204,9 @@ pub(super) fn list_logging_profiles(s: &Session) -> Result<Value, String> {
 
 pub(super) fn save_logging_profile(s: &Session, args: &Value) -> Result<Value, String> {
     let store = s.store()?;
-    let pr = LogProfile {
-        name: args["name"].as_str().unwrap_or("").to_string(),
+    let name = args["name"].as_str().unwrap_or("");
+    let mut pr = LogProfile {
+        name: name.to_string(),
         params: args["params"]
             .as_array()
             .map(|a| {
@@ -214,9 +215,14 @@ pub(super) fn save_logging_profile(s: &Session, args: &Value) -> Result<Value, S
                     .collect()
             })
             .unwrap_or_default(),
+        // Overwriting a profile keeps the Push rates of params it still has.
+        push: store.get_profile(name).and_then(|old| old.push),
         notes: args["notes"].as_str().unwrap_or("").to_string(),
         created: 0,
     };
+    if let Some(push) = &mut pr.push {
+        push.retain(|name, _| pr.params.contains(name));
+    }
     let saved = store.save_profile(pr).map_err(|e| e.to_string())?;
     Ok(json!({"saved": saved.name, "params": saved.params}))
 }
@@ -229,10 +235,26 @@ pub(super) fn apply_logging_profile(s: &Session, args: &Value) -> Result<Value, 
         .ok_or_else(|| format!("no profile named {name}"))?;
     let known: Vec<String> = s.column_list().into_iter().map(|(n, _)| n).collect();
     let unknown: Vec<&String> = pr.params.iter().filter(|n| !known.contains(n)).collect();
+    // Push first: selecting params keeps every applied Push channel enabled.
+    let push = &s.worker.status.load().dynamic_push_v2;
+    let can_push = push.capable && !push.catalog_mismatch;
+    let rates = pr.push.clone().unwrap_or_default();
+    let (pushed, polled): (Vec<_>, Vec<_>) = rates
+        .into_iter()
+        .partition(|(n, _)| can_push && push.available.iter().any(|(a, _)| a == n));
+    if can_push && pr.push.is_some() {
+        s.configure_dynamic_push_v2(pushed.clone())?;
+    }
     s.command(WorkerCommand::ApplyParamSelection {
         names: pr.params.clone(),
     });
-    Ok(json!({"profile": name, "enabled": pr.params.len(), "unknown_to_current_ecu": unknown}))
+    Ok(json!({
+        "profile": name,
+        "enabled": pr.params.len(),
+        "unknown_to_current_ecu": unknown,
+        "push": pushed.len(),
+        "push_polled_instead": polled.len(),
+    }))
 }
 
 pub(super) fn delete_logging_profile(s: &Session, args: &Value) -> Result<Value, String> {

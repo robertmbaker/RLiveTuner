@@ -21,10 +21,10 @@ On startup, **Vehicles** opens with the previously selected vehicle remembered. 
 2. Confirm **mock** in the bottom bar. Choose **Connect** and check the interface and ECU ID.
 
    ![Attached mock ECU with ID 52125A5007 and zero samples before starting Logger.](images/start-attached.png)
-3. Open **Logger**, select channels and choose **Start**. The sample count should increase. **REC** starts a separate file. See [recording a session](logging.md).
+3. Open **Logger**, click **Poll** on a few channels and choose **Start**. The sample count should increase. **Record** starts a separate file. See [recording a session](logging.md).
 
    ![Active recording with a CSV filename, Add Marker and REC highlighted.](images/logging-record.png)
-4. End REC, wait for the save message, then **Stop** and **Disconnect**. The adapter can remain selected while disconnected.
+4. End the recording, wait for the save message, then **Stop** and **Disconnect**. The adapter can remain selected while disconnected.
 
 The simulated ECU supports test data, diagnostics and RAM tuning with matching test definitions. A mock flash backup is synthetic and cannot recover a vehicle.
 

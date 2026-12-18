@@ -431,7 +431,11 @@ fn logger_all_none_enables_every_column() {
 
     let mut out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
     out.textures_delta.clear();
-    let all = find_text(&out, "All").expect("All button on Logger sidebar");
+    let menu = find_text(&out, "Poll \u{25be}").expect("Poll menu on the channel list");
+    click_at(&ctx, &mut input, &mut app, menu.center());
+    out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
+    out.textures_delta.clear();
+    let all = find_text(&out, "Poll all shown").expect("Poll all in the menu");
     click_at(&ctx, &mut input, &mut app, all.center());
     // worker applies the command on its own cadence; poll briefly
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
@@ -440,10 +444,10 @@ fn logger_all_none_enables_every_column() {
     }
     assert_eq!(on_count(), total, "All must enable every column");
 
-    // redraw to relocate the (now re-rendered) None button, click it
+    click_at(&ctx, &mut input, &mut app, menu.center());
     out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
     out.textures_delta.clear();
-    let none = find_text(&out, "None").expect("None button on Logger sidebar");
+    let none = find_text(&out, "Poll none shown").expect("Poll none in the menu");
     click_at(&ctx, &mut input, &mut app, none.center());
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
     while on_count() != 0 && std::time::Instant::now() < deadline {

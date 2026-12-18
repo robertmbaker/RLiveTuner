@@ -73,7 +73,7 @@ verification limits and recovery requirements. This is not universal ECU support
                        │  ├─ Editor tab (ROM tables + live tune,  │
                        │  │   maps→windows, RAM-view toggle)      │
                        │  ├─ Vehicles tab (ROM/tune/log store)    │
-                       │  └─ AI chat pane (always-visible left)   │
+                       │  └─ AI chat pane (collapsible left)      │
                        └───┬─────────────┬──────────────┬───────────┘
              snapshots (ArcSwap)   commands (mpsc)  samples (chan)
                            │             │              │
@@ -470,7 +470,7 @@ tools → confirmation cards.
 
 ## 8. UI (VSCode-style, dark, single window)
 
-Layout: ActivityBar (left, icon rail) · always-visible left AI chat pane
+Layout: ActivityBar (left, icon rail) · collapsible left AI chat pane
 (agent policy, confirm cards, chat) · **Tabbed editor area** (Vehicles |
 Logger | Telemetry | Editor | Diagnostics | SD LogCfg; Logger tab carries the param
 list as its own nested left panel, not a global sidebar; live RAM
@@ -484,10 +484,13 @@ each ROM table opens a native OS window (editable grid + scale/offset
 preview). On Windows, the main window and map windows center on their
 monitor’s usable desktop at launch, accounting for borders, DPI, the taskbar
 and the initial map auto-fit. Moving a window later does not re-center it.
-Logger tab: **Gauge dashboard** with configurable live gauges
-for selected logging channels (numeric tiles when no dashboard is saved).
-Checkboxes in the parameter list mean collect+record, never graph;
-All/None bulk selection and named logging profiles live on this tab.
+Logger tab: one channel list on the left and **Live** (gauges, or plain
+tiles until a dashboard is saved) and **Setup** (marker button, external
+wideband, AI profile request, profile notes) on the right. The profile
+picker, Start, Record and Add marker sit above both. Each row offers Poll
+and, where the connected ECU supports it, Push at 20 or 100 Hz; each source
+has one color everywhere. Choosing a source means collect+record, never
+graph. Named logging profiles keep both the channels and their Push rates.
 **Telemetry tab (implemented)** owns all graphing: its sidebar lists
 only logged params (checkbox or name toggles that param's graph;
 All/None toggles graphing only); stacked per-param lanes on relative
@@ -548,15 +551,14 @@ The app **starts on Vehicles** even with a remembered vehicle.
 `--tab` overrides this default. OpenPort 2.0 is preselected when discovered,
 otherwise mock is selected. `--driver` takes priority. The adapter stays
 disconnected until the user presses Connect. Create a vehicle (make/model/
-year, optional owner + VIN + mileage) or pick an existing one (filter
-box, also matches owner), then
-**Open vehicle →** lands in the main UI (Logger tab); every tune/log
+year, optional owner + VIN + mileage) or click one in the list on the
+left (its search also matches owner and VIN). The vehicle opens on the
+right with **Tunes**, **Logs** and **Details**; every tune/log
 filed afterwards belongs to that vehicle. The open vehicle id persists
-as `manager.last_vehicle` in config.json and is restored next launch;
-**Switch vehicle** returns to the picker.
+as `manager.last_vehicle` in config.json and is restored next launch.
 
-Store root is configurable (`manager.root` in config.json; field +
-folder-picker on the tab, **Apply** reopens the store; env override
+Store root is configurable (`manager.root` in config.json; **Change…**
+at the bottom of the tab picks a folder and reopens the store; env override
 `RLIVETUNER_MANAGER_ROOT`), defaulting to
 `%USERPROFILE%\Documents\RLiveTuner\Manager`. Plain directory tree,
 human-editable JSON, no database (rt-core `tunestore`):
@@ -571,32 +573,32 @@ human-editable JSON, no database (rt-core `tunestore`):
     logs/          one copy per log file
 ```
 
-ROM revisions: **Import ROM revision…** (file dialog) or **Archive open
-ROM as revision** (writes the Editor's current ROM — edits included —
+Tunes: **Import file…** (file dialog), **Read ECU and save** (full ROM
+backup, opened and filed) or **Save open ROM here** (writes the Editor's current ROM — edits included —
 through `save_rom` into a staging file, then files it). Every revision
-carries label, notes, origin (`import`/`save`), size, source path and a
+carries label, notes, origin (`import`/`save`/`read`), size, source path and a
 **sha256**; identical bytes are refused as a duplicate of an existing
 revision, so a filed revision is always provable against what was
-flashed. Rows: **Open in Editor** (loads the stored copy, jumps to the
-Editor tab), Edit (label/notes), Delete (double-click confirm).
+flashed. Rows: **Open** (loads the stored copy, jumps to the Editor
+tab), **Compare** (with the tune before it) and a **…** menu: rename and
+edit notes, show file, delete (second click confirms).
 
-Logs: **Import log file…** with a one-line note; copies stored under
-`logs/`, same double-click-confirm delete. Logger CSV auto-filing into
-the store is *planned*.
+Logs: finished recordings are filed automatically when the ECU matches;
+**Import log…** adds others. Copies are stored under `logs/`. Rows: **View**
+(Telemetry), **Compare** and a **…** menu: edit note, show file, delete.
 
 Vehicle metadata (VIN, mileage, mods one-per-line, notes, ROM ID,
-ECU ID) edits inline on the vehicle page at any time; **Save vehicle
-details** persists (ids are upper-cased on save).
+ECU ID) edits under **Details** at any time; **Save** persists (ids are
+upper-cased on save). Unsaved changes block switching vehicles.
 
 **Identity & filing gates:** a vehicle carries two identity tokens.
 `ecu_id` is filled **automatically on first connect** — when the worker
 identifies an ECU on the bus ($AA identify) while that vehicle page is
 open, the id is added to the vehicle definition (shown green
-"verified on the bus" while it matches the connection, red if a
-*different* ECU is connected). `rom_id` is the calibration token the
+while it matches the connection, red if a *different* ECU is connected). `rom_id` is the calibration token the
 vehicle's ROM declares (defs `id_string`, e.g. A2TB000N); it is typed
-manually (Save vehicle details) or set immediately — no draft — with
-the **use open ROM ID …** button when the Editor holds an identified
+manually under Details or set immediately — no draft — with
+the **Use open ROM's ID** button when the Editor holds an identified
 ROM. First-filing bootstrap: when a vehicle has no `rom_id` yet and an
 identified ROM is filed (import or archive), that file's calibration
 id is **adopted into the vehicle definition** (mirrors ecu_id
@@ -767,18 +769,21 @@ ideas (§13.3) are not counted twice. See §13.4 for proposed sequencing.
    default; diagnostic decoding and historical CSV playback are unchanged.
    The optional A2TB000N/A2TBAM16 v2 selector uses 60 catalog-bound
    ordinary logger signals (up to 12 at 100 Hz and 48 at 20 Hz, nominal).
-   The Logger Parameters sidebar provides independently scrollable Poll
-   and Push lists when the connected ECU advertises a compatible catalog
-   and the current definitions have exact matches. Otherwise Poll uses the
-   full sidebar. A shared live filter matches all words in any order across
-   parameter names and units, ignoring case. Filtering preserves hidden Poll
-   selections and staged Push rates. All shown / None shown affect only
-   matching Poll rows; Apply Push applies the entire draft, including hidden
-   rows. Clear filter restores both lists. Exact matches get a single Push row with mutually exclusive
-   20/100 Hz checkboxes and a staged Apply action. The footer shows decoded
-   v2 sample frames per second only while v2 is streaming. Sparse Push rows retain ordinary Poll
-   fallback; Poll bulk/profile changes leave applied Push channels enabled,
-   and noncatalog parameters stay Poll/Derived.
+   Logger shows one channel list. Each row has a Poll button and, when the
+   connected ECU advertises a compatible catalog and the current definitions
+   have an exact match, 20 Hz and 100 Hz Push buttons; other rows say "Poll
+   only". Without Push the Push column is absent and a note says why. A
+   channel has one source. Search matches all words in any order across
+   names and units, ignoring case, and preserves hidden selections.
+   Selected groups the chosen channels by source. Poll all/none shown affect
+   only matching rows. Poll changes apply at once; Push changes are staged
+   and Apply sends the entire draft, including hidden rows. The footer shows
+   slots used and the nominal messages per second for the draft; it is not a
+   measured or verified bus limit. A channel is left out of the poll while
+   its Push data is fresh and polled again when it is not. Polls are split
+   into reads of at most 64 addresses. Poll bulk changes leave applied Push
+   channels enabled, and noncatalog parameters stay Poll/Derived. A profile also saves Push rates;
+   an ECU without Push polls those channels instead.
    See `docs/dynamic-push-v2.md`. Offline simulator and linked verification
    do not establish physical cadence or adapter jitter.
 3. **Log overlay + A/B diff across sessions.** Telemetry overlays up to
@@ -799,7 +804,7 @@ ideas (§13.3) are not counted twice. See §13.4 for proposed sequencing.
    B7 push, map tracing, logging profiles); what's new is the loop +
    guardrail model. This loop is not implemented.
 5. **ROM/definition diff between revisions.** Editor → Compare ROM and
-   Vehicles → Compare previous compare open edits, local images, and
+   Vehicles → Tunes → Compare both compare open edits, local images, and
    archived revisions against their respective definitions. Heat shading
    shows signed engineering deltas; changed axes and incompatible units or
    dimensions are flagged. A separate read-only ECU preflight verifies the
@@ -834,7 +839,7 @@ ideas (§13.3) are not counted twice. See §13.4 for proposed sequencing.
    timestamps. Trigger changes and testing are policy-gated; there are no
    ECU writes for markers.
 7. **External wideband (implemented; physical qualification pending).**
-   Logger → External wideband opens one independent receive-only serial input.
+   Logger → Setup → External wideband opens one independent receive-only serial input.
    AEM ASCII and Innovate MTS decoders feed lambda, configured-scale AFR and
    sample age to Poll and Push frames, gauges, Telemetry and CSV. Never add
    ECU addresses. Missing, invalid or older-than-500-ms data become gaps.
@@ -847,7 +852,7 @@ ideas (§13.3) are not counted twice. See §13.4 for proposed sequencing.
    are file evidence only. No automatic mixture corrections or new ECU reads.
    CAN pods and physical controller/voltage tests remain future work.
 8. **Configurable gauge dashboard + audible alarms (implemented).** In
-   Logger → Configure gauges, add or drag currently selected channels
+   Logger → Live → Arrange gauges, add or drag currently selected channels
    (e.g. boost, AFR, coolant, knock retard or gear where the active
    definitions provide them). Reorder by dragging or with Up/Down.
    Each tile shows its exact logger engineering unit and current zone.

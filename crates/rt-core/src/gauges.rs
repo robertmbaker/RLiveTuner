@@ -241,6 +241,11 @@ impl Dashboard {
         self.binding(gauge).is_some()
     }
 
+    /// Which columns are being logged, current even while stopped.
+    pub fn enabled(&self) -> &[bool] {
+        &self.enabled
+    }
+
     pub fn choices(&self) -> &[(String, String)] {
         &self.choices
     }

@@ -61,6 +61,18 @@ pub fn default_defs_path(config: Option<&Value>) -> Option<String> {
 }
 
 pub(super) fn save_defs_path(path: &std::path::Path, selection: &str) -> std::io::Result<()> {
+    let selection = selection.trim();
+    let value = (!selection.is_empty()).then(|| json!(selection));
+    save_setting(path, "editor", "defs_path", value)
+}
+
+/// Set (or with `None` remove) one `config.json` value, keeping the rest.
+pub(super) fn save_setting(
+    path: &std::path::Path,
+    block: &str,
+    key: &str,
+    value: Option<Value>,
+) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
 
     let mut cfg: Value = match std::fs::read(path) {
@@ -68,20 +80,18 @@ pub(super) fn save_defs_path(path: &std::path::Path, selection: &str) -> std::io
         Err(e) if e.kind() == ErrorKind::NotFound => json!({}),
         Err(e) => return Err(e),
     };
-    let invalid = || Error::new(ErrorKind::InvalidData, "invalid editor configuration");
-    let editor = cfg
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid configuration");
+    let settings = cfg
         .as_object_mut()
         .ok_or_else(invalid)?
-        .entry("editor")
+        .entry(block)
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or_else(invalid)?;
-    let selection = selection.trim();
-    if selection.is_empty() {
-        editor.remove("defs_path");
-    } else {
-        editor.insert("defs_path".into(), json!(selection));
-    }
+    match value {
+        Some(value) => settings.insert(key.into(), value),
+        None => settings.remove(key),
+    };
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&temp, serde_json::to_vec_pretty(&cfg)?)?;
     std::fs::rename(temp, path)
@@ -128,12 +138,12 @@ impl RtApp {
         }
     }
 
-    /// persist manager.root + last_vehicle into config.json (merging
-    /// with whatever else the file holds — never drops the ai block)
+    /// Remember the definitions folder for the next launch.
     pub(super) fn save_defs_if_changed(&mut self) {
-        if std::mem::take(&mut self.defs_dirty) {
-            let path = rt_agent::hub::app_dir().join("config.json");
-            if let Err(e) = save_defs_path(&path, &self.defs_path_text) {
+        if std::mem::take(&mut self.defs_dirty)
+            && let Some(path) = &self.config_path
+        {
+            if let Err(e) = save_defs_path(path, &self.defs_path_text) {
                 self.editor_note = format!("Could not remember definitions: {e}");
                 log::warn!("{}", self.editor_note);
             }

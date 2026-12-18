@@ -3,6 +3,7 @@ use egui::{Color32, Frame, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use rt_agent::hub::{GaugeDashboardView, Session};
 use rt_core::gauges::{Gauge, GaugeConfig, MAX_GAUGES, Reading, Zone};
 
+use crate::dynamic_push_v2_ui::Source;
 use crate::theme;
 
 #[derive(Default)]
@@ -54,18 +55,39 @@ fn apply_drop(gauges: &mut Vec<Gauge>, target: usize, drag: &Drag) {
 }
 
 impl GaugeUi {
-    /// Returns true if custom tiles replaced the legacy numeric dashboard.
-    pub fn show(&mut self, ui: &mut Ui, session: &Session) -> bool {
-        let view = match session.gauge_dashboard() {
-            Ok(view) => view,
-            Err(error) => {
-                ui.colored_label(theme::BAD, error);
-                return false;
-            }
-        };
+    /// The saved gauges, or `plain` tiles until some are arranged, with the
+    /// dashboard controls below. `source` says how a channel is collected.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &Session,
+        source: impl Fn(&str) -> Option<Source>,
+        plain: impl FnOnce(&mut Ui),
+    ) {
+        let view = session.gauge_dashboard();
+        egui::ScrollArea::vertical()
+            .id_salt("gauge-tiles")
+            .auto_shrink([false, false])
+            .show(ui, |ui| match &view {
+                Ok(view) => {
+                    if view.config.gauges.is_empty() {
+                        plain(ui);
+                    } else {
+                        tiles(ui, view, source);
+                    }
+                    ui.add_space(6.0);
+                    self.controls(ui, session, view);
+                }
+                Err(error) => {
+                    ui.colored_label(theme::BAD, error);
+                    plain(ui);
+                }
+            });
+    }
+
+    fn controls(&mut self, ui: &mut Ui, session: &Session, view: &GaugeDashboardView) {
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Gauge dashboard");
-            if ui.button("Configure gauges").clicked() {
+            if ui.button("Arrange gauges").clicked() {
                 self.edit = Some(Edit {
                     base: view.config.clone(),
                     draft: view.config.clone(),
@@ -85,33 +107,10 @@ impl GaugeUi {
             }
         });
         if self.edit.is_some() {
-            self.editor(ui.ctx(), session, &view);
+            self.editor(ui.ctx(), session, view);
         } else if !self.error.is_empty() {
             ui.colored_label(theme::BAD, &self.error);
         }
-        if view.config.gauges.is_empty() {
-            return false;
-        }
-        egui::ScrollArea::vertical()
-            .id_salt("gauge-tiles")
-            .show(ui, |ui| {
-                let width = (ui.available_width() - 12.).clamp(1., 200.);
-                ui.horizontal_wrapped(|ui| {
-                    for (g, reading) in view.config.gauges.iter().zip(&view.readings) {
-                        Frame::new()
-                            .fill(theme::SIDE)
-                            .corner_radius(6.)
-                            .inner_margin(6.)
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width(width);
-                                    tile(ui, g, reading, width);
-                                });
-                            });
-                    }
-                });
-            });
-        true
     }
 
     fn editor(&mut self, ctx: &egui::Context, session: &Session, view: &GaugeDashboardView) {
@@ -120,7 +119,7 @@ impl GaugeUi {
         };
         let mut open = true;
         let mut done = false;
-        egui::Window::new("Configure gauge dashboard")
+        egui::Window::new("Gauge dashboard")
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
             .open(&mut open).default_size([560., 510.]).vscroll(true).show(ctx, |ui| {
@@ -210,6 +209,28 @@ impl GaugeUi {
             self.edit = Some(edit);
         }
     }
+}
+
+fn tiles(ui: &mut Ui, view: &GaugeDashboardView, source: impl Fn(&str) -> Option<Source>) {
+    let width = (ui.available_width() - 12.).clamp(1., 200.);
+    ui.horizontal_wrapped(|ui| {
+        for (g, reading) in view.config.gauges.iter().zip(&view.readings) {
+            Frame::new()
+                .fill(theme::SIDE)
+                .corner_radius(6.)
+                .inner_margin(6.)
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        tile(ui, g, reading, width);
+                        if let Some(source) = source(&g.channel) {
+                            let text = RichText::new(source.label()).size(12.);
+                            ui.label(text.color(source.color()));
+                        }
+                    });
+                });
+        }
+    });
 }
 
 fn new_gauge(channel: String, unit: String) -> Gauge {

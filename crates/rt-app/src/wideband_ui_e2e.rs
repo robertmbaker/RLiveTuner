@@ -3,6 +3,7 @@ use super::{RtApp, Session};
 fn logger_has_external_wideband_controls_without_opening_a_port() {
     let s = Session::start(30, None);
     let mut app = RtApp::new(s.clone(), "mock".into(), "logger".into(), "");
+    app.logger_setup = true;
     let ctx = egui::Context::default();
     let mut found = false;
     for _ in 0..3 {

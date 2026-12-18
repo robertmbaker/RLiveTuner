@@ -4,6 +4,8 @@
 
 RLiveTuner was developed with AI assistance. The optional runtime copilot can inspect application state and request tools. You can log, edit and review files without a model. Automated closed-loop calibration and automatic rollback are not implemented.
 
+The **AI** button at the left of the tab bar hides or shows the copilot pane, and the app remembers your choice. While the pane is hidden, the button shows how many agent actions are waiting for approval.
+
 ## Try a read-only question
 
 1. Start with **mock**, select **read-only** in the left pane and record a short log.
@@ -13,7 +15,7 @@ RLiveTuner was developed with AI assistance. The optional runtime copilot can in
 3. Enter a question and click **Send**. Try “Which channels have samples, what units do they use, and where are the gaps?” Check the answer against Telemetry.
 
    ![An unsent question asking which channels have samples.](images/automation-question.png)
-4. In Logger, describe a task and click **Ask copilot** to put a proposed profile request into chat. Review it before pressing **Send**. Saving or applying a profile needs action permission. **Draft copilot narration** in log comparison can summarize the report. Validate interpretations yourself before taking action.
+4. In **Logger → Setup**, describe a task and click **Ask AI** to put a proposed profile request into chat. Review it before pressing **Send**. Saving or applying a profile needs action permission. **Draft copilot narration** in log comparison can summarize the report. Validate interpretations yourself before taking action.
 
    ![Logger task field with Monitor a cold start beside Ask copilot.](images/logging-profile.png)
 

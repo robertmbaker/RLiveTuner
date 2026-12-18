@@ -339,14 +339,27 @@ impl Worker {
                 .resolve(&self.io.markers, &self.st.ecu_id, self.st.connected);
         self.translator
             .set_auxiliary_address(marker.as_ref().map(|s| s.address()));
+        // Poll is the fallback, so it only asks for what Push is not sending.
+        let delivered = self.push2.fresh(&self.translator, now);
+        self.translator
+            .set_delivered(delivered.into_iter().map(|(i, _)| i).collect());
         let addrs = self.translator.request_addrs();
-        if negotiating || addrs.is_empty() || (self.push2.selected() && now < self.next_a8) {
+        if negotiating || addrs.is_empty() || (self.push2.streaming() && now < self.next_a8) {
             return;
         }
         self.next_a8 = now + Duration::from_millis(self.sample_interval_ms.max(10));
-        let count = addrs.len();
+        let mut count = 0;
         let mut phase = "transmit";
-        match client.read_addresses_with_phase(addrs, &mut phase) {
+        let read = self
+            .translator
+            .requests()
+            .try_fold(Vec::new(), |mut data, request| {
+                count = request.len();
+                phase = "transmit";
+                data.extend(client.read_addresses_with_phase(request, &mut phase)?);
+                Ok(data)
+            });
+        match read {
             Ok(data) => {
                 self.consecutive_timeouts = 0;
                 let observed_at = Instant::now();
@@ -422,7 +435,10 @@ impl Worker {
         // is not a fresh observation or evidence for debounce.
         let mut gauges = self.io.gauges.lock().unwrap();
         gauges.observe_frame(observed_at, |i| {
-            let held = self.external.contains(i) || fresh.iter().any(|&(col, _)| col == i);
+            // Includes a Push value that expired while this poll was running.
+            let held = self.external.contains(i)
+                || self.translator.is_delivered(i)
+                || fresh.iter().any(|&(col, _)| col == i);
             frame.values.get(i).copied().filter(|_| !held)
         });
         drop(gauges);
@@ -561,15 +577,14 @@ impl Worker {
 
     // ---- status + pacing ----
 
-    /// Update the measured rates. True when Push, not polling, sets the pace.
+    /// Update the measured rates. True when the loop must keep draining Push
+    /// traffic instead of following the poll rate.
     fn update_rates(&mut self) -> bool {
         // the rate EMA tracks poll cycles only while running: idle
         // iterations (and the command-woken first cycle after Start)
         // are not poll cycles and would skew the estimate
-        let push_paced = self.running
-            && (self.push2.selected()
-                || (self.st.connected && self.translator.request_addrs().is_empty()));
-        if push_paced {
+        let no_poll = self.st.connected && self.translator.request_addrs().is_empty();
+        if self.running && (self.push2.selected() || no_poll) {
             let now = Instant::now();
             let (start, count) = *self
                 .push_rate_start
@@ -614,7 +629,7 @@ impl Worker {
             self.push2_rate_win = None;
             self.st.push_hz = 0.0;
         }
-        push_paced
+        self.running && (self.push2.streaming() || self.push2.negotiating() || no_poll)
     }
 
     fn publish_and_pace(&mut self, push_paced: bool) {

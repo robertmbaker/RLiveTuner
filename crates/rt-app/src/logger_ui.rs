@@ -1,422 +1,506 @@
-//! Logger tab: parameter selection, profiles and the live dashboard.
+//! Logger tab: one channel list for Poll and Push, and the Live and Setup
+//! views. Profiles are in `profile_ui`.
 
-use egui::Ui;
+use std::collections::HashMap;
+
+use egui::{Align, Button, Color32, Layout, RichText, Ui, UiBuilder};
 
 use rt_comms::worker::WorkerCommand;
-use rt_core::tunestore::LogProfile;
 
 use super::{RtApp, fmt};
+use crate::dynamic_push_v2_ui::{Source, applied, available, pushed_now};
 use crate::theme;
 
+const ROW_H: f32 = 40.0;
+const GROUP_H: f32 = 26.0;
+const BUTTON_H: f32 = 25.0;
+const POLL_W: f32 = 52.0;
+const PUSH_W: f32 = 116.0;
+const GAP: f32 = 4.0;
+const DIM: Color32 = Color32::from_gray(0xA6);
+
+enum Item {
+    Group(Source, usize),
+    Row(usize),
+}
+
+/// One source button in a channel row: filled in its own color while chosen.
+fn source_button(source: Source, text: &str, on: bool, width: f32) -> Button<'_> {
+    let (fill, line, ink) = if on {
+        let c = source.color();
+        (c.gamma_multiply(0.35), c, Color32::WHITE)
+    } else {
+        (Color32::TRANSPARENT, Color32::from_gray(0x55), DIM)
+    };
+    Button::new(RichText::new(text).size(12.0).color(ink))
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, line))
+        .min_size(egui::vec2(width, BUTTON_H))
+}
+
 impl RtApp {
-    pub(super) fn param_sidebar(&mut self, ui: &mut Ui) {
-        let snap = self.session.worker.latest.load_full();
-        let cols = self.session.column_list();
-        // the worker republishes the column list when the ECU's logger
-        // definitions resolve at connect; re-sync the local toggle
-        // mirror to the worker's actual enablement when that happens
-        // logging ticks mirror the worker — the source of truth survives
-        // profile loads and copilot/MCP applies; a fresh set starts dark
-        if self.enabled.len() != cols.len() {
-            self.enabled = if snap.enabled.len() == cols.len() {
-                snap.enabled.clone()
-            } else {
-                vec![false; cols.len()]
-            };
+    /// How the list shows a channel: staged Push choices included.
+    pub(super) fn shown_source(&self, i: usize, name: &str) -> Option<Source> {
+        self.push_draft.source(name).or_else(|| {
+            (self.enabled.get(i) == Some(&true) && !self.push_draft.stops(name))
+                .then_some(Source::Poll)
+        })
+    }
+
+    /// How a channel is collected right now, for the gauges.
+    fn live_source(&self, i: usize, name: &str) -> Option<Source> {
+        pushed_now(&self.session.worker.status.load(), name)
+            .or_else(|| (self.enabled.get(i) == Some(&true)).then_some(Source::Poll))
+    }
+
+    /// Poll changes take effect at once. Push changes wait for Apply.
+    fn choose_source(&mut self, i: usize, name: &str, want: Option<Source>) {
+        let pushed = applied(&self.session.worker.status.load(), name).is_some();
+        let hz = want.and_then(Source::hz);
+        self.push_draft.set(name, hz, want.is_none());
+        let on = want.is_some();
+        if hz.is_none() && !pushed && self.enabled[i] != on {
+            self.enabled[i] = on;
+            self.session.command(WorkerCommand::SetParamEnabled {
+                name: name.to_owned(),
+                enabled: on,
+            });
         }
-        ui.heading("Parameters");
-        let st = self.session.worker.status.load_full();
-        let show_push = crate::dynamic_push_v2_ui::available(&st);
-        let reset_scroll = ui
-            .horizontal(|ui| {
-                let width = (ui.available_width() - 94.0).max(60.0);
-                let response = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.parameter_filter)
-                            .desired_width(width)
-                            .hint_text("Filter parameters…"),
-                    )
-                    .on_hover_text(
-                        "Search Poll and Push by name or unit. All words must match, in any order.",
-                    );
-                let clear = ui
-                    .add_enabled(
-                        !self.parameter_filter.is_empty(),
-                        egui::Button::new("Clear filter"),
-                    )
-                    .clicked();
-                if clear {
-                    self.parameter_filter.clear();
-                }
-                response.changed() || clear
-            })
-            .inner;
-        let query = self.parameter_filter.to_lowercase();
-        let terms: Vec<_> = query.split_whitespace().collect();
-        let filtering = !terms.is_empty();
-        let visible: Vec<_> = cols
-            .iter()
-            .enumerate()
-            .filter(|(_, (name, unit))| {
-                if rt_comms::wideband_analysis::managed(name) {
-                    return false;
-                }
-                if !filtering {
-                    return true;
-                }
-                let text = format!("{name} {unit}").to_lowercase();
-                terms.iter().all(|term| text.contains(term))
-            })
-            .collect();
-        let matches: std::collections::HashSet<&str> =
-            visible.iter().map(|(_, col)| col.0.as_str()).collect();
-        let poll_height = if show_push {
-            (ui.available_height() * 0.42).max(0.0)
-        } else {
-            crate::dynamic_push_v2_ui::clear_draft(ui.ctx());
-            f32::INFINITY // the Poll scroller takes the full remaining panel
-        };
-        ui.heading("Poll");
-        let is_push = |name: &str| st.dynamic_push_v2.selected.iter().any(|(n, _)| n == name);
-        ui.label(
-            egui::RichText::new("☐ tick = collect + record · graph them on Telemetry")
-                .small()
-                .color(theme::MUTED),
-        );
-        ui.horizontal(|ui| {
-            for (on, label) in [(true, "All"), (false, "None")] {
-                let label = if filtering {
-                    format!("{label} shown")
-                } else {
-                    label.into()
-                };
-                if ui
-                    .add_enabled(!visible.is_empty(), egui::Button::new(label))
-                    .on_hover_text(
-                        "Change only visible Poll rows. Applied Push channels keep Poll fallback.",
-                    )
-                    .clicked()
-                {
-                    for &(i, (name, _)) in &visible {
-                        self.enabled[i] = on || is_push(name);
-                    }
-                    self.session.command(WorkerCommand::SetPollRows {
-                        names: matches.iter().map(|n| (*n).to_owned()).collect(),
-                        enabled: on,
-                    });
-                }
-            }
-            if filtering {
-                ui.small(format!("{} shown", visible.len()));
-            }
-        });
-        if !st.params_source.is_empty() {
-            ui.label(egui::RichText::new(st.params_source.clone()).weak().small());
+    }
+
+    /// Mirror the worker's logging selection, which profiles and agents also
+    /// change. A click shows at once, before the worker has caught up.
+    fn sync_enabled(&mut self, columns: &[(String, String)]) {
+        let gauges = &self.session.worker.gauges;
+        let worker = gauges.lock().unwrap().enabled().to_vec();
+        if self.enabled_seen != worker || self.enabled.len() != columns.len() {
+            self.enabled.clone_from(&worker);
+            self.enabled.resize(columns.len(), false);
+            self.enabled_seen = worker;
         }
-        for (i, (name, _)) in cols.iter().enumerate() {
-            if is_push(name) || rt_comms::wideband_analysis::managed(name) {
-                self.enabled[i] = true;
-            }
-        }
-        let poll = egui::ScrollArea::vertical()
-            .id_salt("logger_poll_rows")
-            .max_height(poll_height)
-            .auto_shrink([false, false]);
-        let poll = if reset_scroll {
-            poll.vertical_scroll_offset(0.0)
-        } else {
-            poll
-        };
-        poll.show(ui, |ui| {
-            if filtering && visible.is_empty() {
-                ui.weak("No Poll matches");
-            }
-            for (i, (name, unit)) in visible {
-                let v = snap.values.get(i).copied().unwrap_or(f64::NAN);
-                let frame = egui::Frame::new()
-                    .fill(theme::SIDE)
-                    .inner_margin(egui::Margin::symmetric(4, 2));
-                frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let mut on = self.enabled[i];
-                        if ui
-                            .push_id(i, |ui| {
-                                ui.add_enabled(
-                                    !is_push(name),
-                                    egui::Checkbox::without_text(&mut on),
-                                )
-                            })
-                            .inner
-                            .on_disabled_hover_text(
-                                "Kept enabled for Push fallback; clear its Push rate first",
-                            )
-                            .on_hover_text("collect + record this parameter")
-                            .changed()
-                        {
-                            self.enabled[i] = on;
-                            self.session.command(WorkerCommand::SetParamEnabled {
-                                name: name.clone(),
-                                enabled: on,
-                            });
-                        }
-                        // truncate name/value/unit: the mock feed can emit
-                        // absurdly long names and values which previously
-                        // overflowed the row right-to-left into negative x
-                        let has_unit = !unit.is_empty();
-                        let unit_w = if has_unit {
-                            46.0f32.min(ui.available_width())
-                        } else {
-                            0.0
-                        };
-                        let value_w = 120.0f32.min(ui.available_width() - unit_w);
-                        let name_w = (ui.available_width() - value_w - unit_w - 12.0).max(50.0);
-                        ui.add_sized([name_w, 16.0], egui::Label::new(name.as_str()).truncate())
-                            .on_hover_text(name);
-                        if has_unit {
-                            ui.add_sized(
-                                [unit_w, 14.0],
-                                egui::Label::new(
-                                    egui::RichText::new(unit.clone())
-                                        .color(theme::MUTED)
-                                        .size(11.0),
-                                )
-                                .truncate()
-                                .halign(egui::Align::RIGHT),
-                            );
-                        }
-                        ui.add_sized(
-                            [value_w, 14.0],
-                            egui::Label::new(egui::RichText::new(fmt(v)).monospace())
-                                .truncate()
-                                .halign(egui::Align::RIGHT),
-                        );
-                    });
-                });
-            }
-        });
-        if show_push {
-            ui.separator();
-            crate::dynamic_push_v2_ui::controls(
-                ui,
-                &self.session,
-                &st,
-                filtering.then_some(&matches),
-                reset_scroll,
-            );
+        for (on, (name, _)) in self.enabled.iter_mut().zip(columns) {
+            *on |= rt_comms::wideband_analysis::managed(name);
         }
     }
 
     pub(super) fn logger_tab(&mut self, ui: &mut Ui) {
-        // param list belongs to the logger: nested left panel, only here
-        egui::Panel::left("params")
+        let columns = self.session.column_list();
+        let status = self.session.worker.status.load_full();
+        self.sync_enabled(&columns);
+        self.push_draft.sync(&status);
+
+        egui::Panel::top("logger_session").show(ui, |ui| self.session_strip(ui));
+        egui::Panel::left("logger_channels")
             .resizable(true)
-            .default_size(320.0)
-            .show(ui, |ui| self.param_sidebar(ui));
+            .default_size(386.0)
+            .size_range(330.0..=640.0)
+            .show(ui, |ui| self.channel_list(ui, &columns));
+        theme::main_area(ui, |ui| self.logger_main(ui, &columns));
+    }
 
-        // named logging profiles: load / save / AI-built; the graph
-        // itself lives on the Telemetry tab now
-        self.profiles_bar(ui);
-        self.wideband_controls(ui);
+    fn logger_main(&mut self, ui: &mut Ui, columns: &[(String, String)]) {
+        ui.horizontal(|ui| {
+            for (setup, label) in [(false, "Live"), (true, "Setup")] {
+                if theme::view_tab(ui, self.logger_setup == setup, label) {
+                    self.logger_setup = setup;
+                }
+            }
+        });
         ui.separator();
-        self.marker_controls(ui);
-        ui.separator();
-
-        if !self.gauges.show(ui, &self.session) {
-            self.dashboard(ui);
+        let dtcs = &self.session.worker.latest.load().dtc_active;
+        if !dtcs.is_empty() {
+            ui.colored_label(theme::BAD, format!("DTCs active: {}", dtcs.join(", ")));
         }
-        ui.separator();
+        if self.logger_setup {
+            self.logger_setup_view(ui);
+            return;
+        }
+        let sources: HashMap<&str, Source> = columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (name, _))| Some((name.as_str(), self.live_source(i, name)?)))
+            .collect();
+        let session = self.session.clone();
+        let mut gauges = std::mem::take(&mut self.gauges);
+        gauges.show(
+            ui,
+            &session,
+            |name| sources.get(name).copied(),
+            |ui| self.dashboard(ui, columns),
+        );
+        self.gauges = gauges;
+    }
 
-        // DTC strip
+    // ---------------- channel list ----------------
+
+    fn channel_list(&mut self, ui: &mut Ui, columns: &[(String, String)]) {
+        let status = self.session.worker.status.load_full();
+        let can_push = available(&status);
+        egui::Panel::bottom("logger_push")
+            .resizable(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                if can_push {
+                    self.push_draft.footer(ui, &self.session, &status);
+                } else {
+                    self.poll_only_note(ui, &status);
+                }
+                ui.add_space(4.0);
+            });
+
+        ui.add_space(4.0);
+        let reset_scroll = self.channel_search(ui);
+        let query = self.parameter_filter.to_lowercase();
+        let terms: Vec<_> = query.split_whitespace().collect();
+        let matches: Vec<usize> = columns
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, unit))| {
+                let text = format!("{name} {unit}").to_lowercase();
+                !rt_comms::wideband_analysis::managed(name)
+                    && terms.iter().all(|term| text.contains(term))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let items = self.channel_items(columns, &matches);
+        self.channel_header(ui, columns, &matches, can_push);
+
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("logger_channel_rows")
+            .auto_shrink([false, false]);
+        if reset_scroll {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
         let snap = self.session.worker.latest.load_full();
-        if !snap.dtc_active.is_empty() {
-            ui.separator();
-            ui.colored_label(
-                theme::BAD,
-                format!("DTCs active: {}", snap.dtc_active.join(", ")),
-            );
+        let mut choice = None;
+        // Only rows in view are laid out: a catalog can hold hundreds.
+        scroll.show_viewport(ui, |ui, viewport| {
+            if items.is_empty() {
+                ui.weak(if !self.show_all_channels && terms.is_empty() {
+                    "No channels selected. Choose All to add some."
+                } else {
+                    "No channels match."
+                });
+                return;
+            }
+            let origin = ui.max_rect().min;
+            let width = ui.available_width();
+            let mut y = 0.0;
+            for item in &items {
+                let height = match item {
+                    Item::Group(..) => GROUP_H,
+                    Item::Row(_) => ROW_H,
+                };
+                let top = y;
+                y += height;
+                if y < viewport.min.y || top > viewport.max.y {
+                    continue;
+                }
+                let rect = egui::Rect::from_min_size(
+                    origin + egui::vec2(0.0, top),
+                    egui::vec2(width, height),
+                );
+                match item {
+                    Item::Group(source, count) => group_row(ui, rect, *source, *count),
+                    Item::Row(i) => {
+                        let value = snap.values.get(*i).copied().unwrap_or(f64::NAN);
+                        if let Some(want) =
+                            self.channel_row(ui, rect, *i, &columns[*i], value, can_push)
+                        {
+                            choice = Some((*i, want));
+                        }
+                    }
+                }
+            }
+            ui.allocate_space(egui::vec2(width, y));
+        });
+        if let Some((i, want)) = choice {
+            self.choose_source(i, &columns[i].0, want);
         }
     }
 
-    pub(super) fn profiles_bar(&mut self, ui: &mut Ui) {
-        if let Some(s) = self.mgr_store.as_ref() {
-            self.profiles = s.list_profiles();
-        }
-        let names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
-        if self.prof_pick > names.len() {
-            self.prof_pick = 0;
-        }
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                ui.label("Logging profile:");
-                let cur = if self.prof_pick == 0 {
-                    "(none)".to_string()
-                } else {
-                    names[self.prof_pick - 1].clone()
-                };
-                egui::ComboBox::from_id_salt("prof_pick")
-                    .selected_text(cur)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.prof_pick, 0, "(none)");
-                        for (i, nm) in names.iter().enumerate() {
-                            ui.selectable_value(&mut self.prof_pick, i + 1, nm);
-                        }
-                    });
-                if self.prof_pick > 0 && ui.button("Load").clicked() {
-                    let nm = names[self.prof_pick - 1].clone();
-                    if let Some(p) = self.profiles.iter().find(|p| p.name == nm) {
-                        self.session
-                            .command(WorkerCommand::ApplyParamSelection {
-                                names: p.params.clone(),
-                            });
-                        self.prof_msg =
-                            format!("profile '{nm}' loaded ({} params)", p.params.len());
-                    }
-                }
-                if self.prof_pick > 0 && ui.button("Delete").clicked() {
-                    let nm = names[self.prof_pick - 1].clone();
-                    if let Some(s) = self.mgr_store.as_ref() {
-                        match s.delete_profile(&nm) {
-                            Ok(()) => {
-                                self.prof_pick = 0;
-                                self.prof_msg = format!("profile '{nm}' deleted");
-                            }
-                            Err(e) => self.prof_msg = format!("profile delete failed: {e}"),
-                        }
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [170.0, 18.0],
-                    egui::TextEdit::singleline(&mut self.prof_name).hint_text("new profile name"),
-                );
-                ui.add_sized(
-                    [210.0, 18.0],
-                    egui::TextEdit::singleline(&mut self.prof_note)
-                        .hint_text("notes \u{2014} what task is this log for"),
-                );
-                if ui.button("Save current selection").clicked() {
-                    let cols = self.session.column_list();
-                    let sel: Vec<String> = cols
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| self.enabled.get(*i).copied().unwrap_or(false))
-                        .map(|(_, (n, _))| n.clone())
-                        .collect();
-                    if sel.is_empty() {
-                        self.prof_msg = "nothing selected to save".into();
-                    } else if let Some(s) = self.mgr_store.as_ref() {
-                        let pr = LogProfile {
-                            name: self.prof_name.clone(),
-                            params: sel,
-                            notes: self.prof_note.clone(),
-                            created: 0,
-                        };
-                        match s.save_profile(pr) {
-                            Ok(p) => {
-                                self.prof_msg =
-                                    format!("profile '{}' saved ({} params)", p.name, p.params.len());
-                                self.prof_name.clear();
-                                self.prof_note.clear();
-                            }
-                            Err(e) => self.prof_msg = format!("profile save failed: {e}"),
-                        }
-                    } else {
-                        self.prof_msg = "set a manager root on the Vehicles tab first".into();
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [330.0, 18.0],
-                    egui::TextEdit::singleline(&mut self.ai_task)
-                        .hint_text("tuning task for an AI-built profile (knock pull, part-throttle AFR\u{2026})"),
-                );
-                if ui
-                    .button("Ask copilot")
-                    .on_hover_text(
-                        "writes a profile-building prompt into the copilot chat; the copilot \
-                         lists params, picks them, saves and applies the profile",
-                    )
-                    .clicked()
-                {
-                    let task = if self.ai_task.trim().is_empty() {
-                        "general drive-quality logging".to_string()
-                    } else {
-                        self.ai_task.trim().to_string()
-                    };
-                    self.chat_input = format!(
-                        "Build a logging profile for this tuning task: {task}. Call \
-                         list_logging_params to see what this ECU supports, choose the \
-                         parameters that actually matter for the task (stay focused, 10-25 \
-                         params), save_logging_profile with a short descriptive name, then \
-                         apply_logging_profile."
-                    );
-                    self.prof_msg = "prompt written into the copilot chat \u{2014} send it there".into();
-                }
-            });
-            if !self.prof_msg.is_empty() {
-                let bad = self.prof_msg.contains("failed") || self.prof_msg.contains("nothing");
-                ui.colored_label(if bad { theme::BAD } else { theme::MUTED }, &self.prof_msg);
+    /// Search box and Selected/All. True when the list should go to its top.
+    fn channel_search(&mut self, ui: &mut Ui) -> bool {
+        let mut moved = false;
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 124.0).max(80.0);
+            let edit = egui::TextEdit::singleline(&mut self.parameter_filter)
+                .desired_width(width)
+                .margin(egui::Margin::symmetric(6, 4))
+                .hint_text("Find a channel");
+            let find = theme::text_field(ui, edit)
+                .on_hover_text("Search by name or unit. All words must match, in any order.");
+            if find.changed() {
+                moved = true;
+                // Searching is for finding something new to log.
+                self.show_all_channels |= !self.parameter_filter.is_empty();
             }
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (all, label) in [(false, "Selected"), (true, "All")] {
+                let on = self.show_all_channels == all;
+                if ui.selectable_label(on, label).clicked() {
+                    self.show_all_channels = all;
+                    moved = true;
+                }
+            }
+        });
+        moved
+    }
+
+    /// Rows to show: everything that matches, or the selection by source.
+    fn channel_items(&self, columns: &[(String, String)], matches: &[usize]) -> Vec<Item> {
+        if self.show_all_channels {
+            return matches.iter().map(|&i| Item::Row(i)).collect();
+        }
+        let mut items = Vec::new();
+        for source in Source::ALL {
+            let rows: Vec<_> = matches
+                .iter()
+                .filter(|&&i| self.shown_source(i, &columns[i].0) == Some(source))
+                .map(|&i| Item::Row(i))
+                .collect();
+            if !rows.is_empty() {
+                items.push(Item::Group(source, rows.len()));
+                items.extend(rows);
+            }
+        }
+        items
+    }
+
+    /// Column heads, drawn from the right like the rows so they line up.
+    fn channel_header(
+        &mut self,
+        ui: &mut Ui,
+        columns: &[(String, String)],
+        matches: &[usize],
+        can_push: bool,
+    ) {
+        let size = egui::vec2(ui.available_width(), 24.0);
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            ui.spacing_mut().button_padding.x = 2.0;
+            ui.add_space(6.0);
+            if can_push {
+                let push = ui.add_sized(
+                    [PUSH_W, 22.0],
+                    egui::Label::new(RichText::new("Push").strong()),
+                );
+                ui.painter().hline(
+                    push.rect.x_range(),
+                    push.rect.bottom(),
+                    egui::Stroke::new(1.0, theme::MUTED),
+                );
+                ui.add_space(GAP);
+            }
+            let head = RichText::new("Poll \u{25be}").color(Source::Poll.color());
+            let head = Button::new(head).min_size(egui::vec2(POLL_W, 22.0));
+            egui::containers::menu::MenuButton::from_button(head).ui(ui, |ui| {
+                for (on, label) in [(true, "Poll all shown"), (false, "Poll none shown")] {
+                    if ui
+                        .add_enabled(!matches.is_empty(), Button::new(label))
+                        .on_hover_text("Channels hidden by the search are left alone.")
+                        .clicked()
+                    {
+                        self.poll_rows(columns, matches, on);
+                    }
+                }
+            });
+            let source = self.session.worker.status.load().params_source.clone();
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.weak("Channel").on_hover_text(if source.is_empty() {
+                    "Built-in channels".to_owned()
+                } else {
+                    source
+                });
+            });
         });
     }
 
-    /// Legacy numeric fallback when no custom gauge layout is saved.
-    pub(super) fn dashboard(&mut self, ui: &mut Ui) {
+    fn poll_rows(&mut self, columns: &[(String, String)], rows: &[usize], on: bool) {
+        let status = self.session.worker.status.load_full();
+        for &i in rows {
+            self.enabled[i] = on || applied(&status, &columns[i].0).is_some();
+        }
+        self.session.command(WorkerCommand::SetPollRows {
+            names: rows.iter().map(|&i| columns[i].0.clone()).collect(),
+            enabled: on,
+        });
+    }
+
+    /// Draw one channel. Returns the clicked source, or `Some(None)` for off.
+    fn channel_row(
+        &self,
+        ui: &mut Ui,
+        rect: egui::Rect,
+        i: usize,
+        (name, unit): &(String, String),
+        value: f64,
+        can_push: bool,
+    ) -> Option<Option<Source>> {
+        let current = self.shown_source(i, name);
+        let mut clicked = None;
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom(),
+            egui::Stroke::new(1.0, Color32::from_gray(0x30)),
+        );
+        let row = UiBuilder::new()
+            .id_salt(("logger_channel", i))
+            .max_rect(rect)
+            .layout(Layout::right_to_left(Align::Center));
+        let ui = &mut ui.new_child(row);
+        ui.spacing_mut().item_spacing.x = GAP;
+        ui.spacing_mut().button_padding.x = 2.0;
+        ui.add_space(6.0);
+        let mut button = |ui: &mut Ui, source: Source, text: &str, free: bool, width: f32| {
+            let on = current == Some(source);
+            let response = ui
+                .add_enabled(free || on, source_button(source, text, on, width))
+                .on_hover_text(if on {
+                    format!("{}. Click to stop logging {name}.", source.label())
+                } else {
+                    format!("Log {name} with {}", source.label())
+                })
+                .on_disabled_hover_text("No free Push slot at this rate");
+            if response.clicked() {
+                clicked = Some((!on).then_some(source));
+            }
+        };
+        if can_push {
+            if self.push_draft.supports(name) {
+                let half = (PUSH_W - GAP) / 2.0;
+                for (source, hz, text) in [
+                    (Source::Push100, 100, "100 Hz"),
+                    (Source::Push20, 20, "20 Hz"),
+                ] {
+                    let free = self.push_draft.editable() && self.push_draft.has_room(hz);
+                    button(ui, source, text, free, half);
+                }
+            } else {
+                let text = RichText::new("Poll only").size(12.0).color(theme::MUTED);
+                ui.add_sized([PUSH_W, BUTTON_H], egui::Label::new(text));
+            }
+            ui.add_space(GAP);
+        }
+        button(ui, Source::Poll, "Poll", true, POLL_W);
+        ui.add_space(GAP);
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(4.0);
+            let ink = if current.is_some() { 0xE2 } else { 0xA6 };
+            let title = RichText::new(name).color(Color32::from_gray(ink));
+            ui.add(egui::Label::new(title).truncate())
+                .on_hover_text(name);
+            let reading = if self.enabled.get(i) == Some(&true) && value.is_finite() {
+                format!("{} {unit}", fmt(value))
+            } else {
+                unit.clone()
+            };
+            let reading = RichText::new(reading).monospace().size(11.5).color(DIM);
+            ui.add(egui::Label::new(reading).truncate());
+        });
+        clicked
+    }
+
+    fn poll_only_note(&self, ui: &mut Ui, status: &rt_core::snapshot::WorkerStatus) {
+        let push = &status.dynamic_push_v2;
+        let note = if !status.connected {
+            "Push channels are offered when a supported modified ECU is connected."
+        } else if push.capable || push.catalog_mismatch {
+            "This ECU can push, but its channel list does not match the loaded definitions."
+        } else {
+            "This ECU supports polling only. Push needs modified firmware."
+        };
+        ui.add(egui::Label::new(note).wrap());
+        let saved = self.profile().and_then(|p| p.push.as_ref());
+        if status.connected && saved.is_some_and(|p| !p.is_empty()) {
+            ui.weak("Push channels in this profile are polled instead.");
+        }
+    }
+
+    // ---------------- Live and Setup ----------------
+
+    /// One tile per collected channel, until a gauge layout is saved.
+    fn dashboard(&self, ui: &mut Ui, columns: &[(String, String)]) {
         let snap = self.session.worker.latest.load_full();
-        let cols = self.session.column_list();
-        let active: Vec<(usize, &String, &String)> = cols
+        let mut active: Vec<(usize, Source)> = columns
             .iter()
             .enumerate()
-            .filter(|(i, _)| self.enabled.get(*i).copied().unwrap_or(false))
-            .map(|(i, (n, u))| (i, n, u))
+            .filter_map(|(i, (name, _))| Some((i, self.live_source(i, name)?)))
             .collect();
         if active.is_empty() {
             ui.colored_label(
                 theme::MUTED,
-                "Nothing selected \u{2014} tick parameters in the list (left), load a profile, or ask the copilot.",
+                "Nothing selected. Choose channels in the list, or pick a profile.",
             );
             return;
         }
-        let tile_w = 190.0f32;
-        let per = ((ui.available_width() / tile_w).floor() as usize).max(1);
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for chunk in active.chunks(per) {
-                    ui.horizontal(|ui| {
-                        for (i, name, unit) in chunk {
-                            let v = snap.values.get(*i).copied().unwrap_or(f64::NAN);
-                            egui::Frame::new()
-                                .fill(theme::SIDE)
-                                .inner_margin(egui::Margin::symmetric(8, 6))
-                                .show(ui, |ui| {
-                                    ui.set_width(tile_w - 24.0);
-                                    ui.label(
-                                        egui::RichText::new(name.as_str())
-                                            .small()
-                                            .color(theme::MUTED),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(fmt(v)).monospace().size(20.0),
-                                        );
-                                        if !unit.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(unit.as_str())
-                                                    .small()
-                                                    .color(theme::MUTED),
-                                            );
-                                        }
-                                    });
-                                });
-                            ui.add_space(8.0);
-                        }
-                    });
-                    ui.add_space(6.0);
+        active.sort_by_key(|(_, source)| Source::ALL.iter().position(|s| s == source));
+        let gap = 8.0;
+        let per = ((ui.available_width() + gap) / (150.0 + gap))
+            .floor()
+            .max(1.0);
+        let width = ((ui.available_width() + gap) / per - gap).floor();
+        for row in active.chunks(per as usize) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &(i, source) in row {
+                    let (name, unit) = &columns[i];
+                    let value = snap.values.get(i).copied().unwrap_or(f64::NAN);
+                    live_tile(ui, width, name, unit, value, source);
                 }
             });
+            ui.add_space(gap - 4.0);
+        }
     }
+
+    fn logger_setup_view(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("logger_setup")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.strong("Marker button");
+                self.marker_controls(ui);
+                ui.add_space(12.0);
+                self.wideband_controls(ui);
+                ui.add_space(12.0);
+                self.profile_setup(ui);
+            });
+    }
+}
+
+fn group_row(ui: &Ui, rect: egui::Rect, source: Source, count: usize) {
+    ui.painter()
+        .rect_filled(rect, 0.0, Color32::from_gray(0x2D));
+    ui.painter().text(
+        rect.left_center() + egui::vec2(6.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        format!("{} · {count}", source.label()),
+        egui::FontId::proportional(13.0),
+        source.color(),
+    );
+}
+
+fn live_tile(ui: &mut Ui, width: f32, name: &str, unit: &str, value: f64, source: Source) {
+    egui::Frame::new()
+        .fill(theme::SIDE)
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(width - 20.0);
+                ui.add(egui::Label::new(RichText::new(name).color(DIM)).truncate())
+                    .on_hover_text(name);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(fmt(value)).size(22.0));
+                    let unit = RichText::new(unit).small().color(theme::MUTED);
+                    ui.add(egui::Label::new(unit).truncate());
+                });
+                ui.label(
+                    RichText::new(source.label())
+                        .size(12.0)
+                        .color(source.color()),
+                );
+            });
+        });
 }

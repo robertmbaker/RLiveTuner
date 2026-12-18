@@ -103,9 +103,9 @@ impl RtApp {
 
     pub(super) fn add_marker_button(&mut self, ui: &mut Ui, recording: bool) {
         if ui
-            .add_enabled(recording, egui::Button::new("Add Marker"))
+            .add_enabled(recording, egui::Button::new("Add marker"))
             .on_disabled_hover_text(
-                "Start REC to add a marker; no trigger or ECU connection is required.",
+                "Start recording to add a marker. No trigger or ECU connection is needed.",
             )
             .on_hover_text("Add the Logger's marker label to this take (or “Marker” if blank).")
             .clicked()
@@ -201,7 +201,7 @@ impl RtApp {
             ui.small(if state.testing {
                 "Test while stationary; no markers are recorded."
             } else {
-                "Trigger presses add markers only during REC."
+                "Trigger presses add markers only while recording."
             });
         });
         if !self.marker.note.is_empty() {

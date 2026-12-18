@@ -45,7 +45,7 @@ Log parameters that match the axis names and select **Trace**. The cursor follow
 
 ## Compare revisions or check a limited ECU region
 
-- **Editor → Compare ROM → ROM revisions / definitions** starts with the opened baseline and current edits. You can select files and their respective definitions or use **Vehicles → Compare previous** for an archived pair. Leave the table blank for a summary. Use an exact name or **Use Editor selection** for the grid. Check the scale index, units, dimensions and changed axes before interpreting signed deltas.
+- **Editor → Compare ROM → ROM revisions / definitions** starts with the opened baseline and current edits. You can select files and their respective definitions or use **Vehicles → Tunes → Compare** for an archived pair. Leave the table blank for a summary. Use an exact name or **Use Editor selection** for the grid. Check the scale index, units, dimensions and changed axes before interpreting signed deltas.
 
   Here the edited copy increased each selected cell by two raw units. The grid shows **After − Before**. Check that the 12 highlighted cells match the original selection and that the surrounding cells show zero.
 

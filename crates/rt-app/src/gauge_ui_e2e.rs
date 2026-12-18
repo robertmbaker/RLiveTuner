@@ -103,7 +103,7 @@ fn gauge_ui_adds_selected_channel_and_renders_fresh_alarm_then_stop() {
     until(|| s.gauge_dashboard().is_ok_and(|v| v.choices.len() == 2));
     let ctx = Context::default();
     frame(&ctx, &mut app, vec![]);
-    click(&ctx, &mut app, "Configure gauges");
+    click(&ctx, &mut app, "Arrange gauges");
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![]);
     click(&ctx, &mut app, &format!("Add {channel} ({unit})"));

@@ -150,7 +150,21 @@ mod a8_transmit_timeout {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    const DETAIL: &str = "A8 transmit (5 addresses): OpenPort error 9 (ERR_TIMEOUT)";
+    // Push already supplies Engine Speed, so only the status bytes are polled.
+    const DETAIL: &str = "A8 transmit (3 addresses): OpenPort error 9 (ERR_TIMEOUT)";
+    const STATUS_POLL: [u8; 11] = [
+        SERVICE_READ_ADDRESSES,
+        0,
+        0,
+        0,
+        0x64,
+        0,
+        0,
+        0x9f,
+        0,
+        0,
+        0xa0,
+    ];
     const ENGINE_SPEED_POLL: [u8; 17] = [
         SERVICE_READ_ADDRESSES,
         0,
@@ -251,7 +265,7 @@ mod a8_transmit_timeout {
             if bytes.first() == Some(&SERVICE_IDENTIFY) {
                 let failures = trace.failures;
                 trace.identifies_after_failures.push(failures);
-            } else if bytes == ENGINE_SPEED_POLL {
+            } else if bytes == ENGINE_SPEED_POLL || bytes == STATUS_POLL {
                 trace
                     .traffic
                     .push((SERVICE_READ_ADDRESSES, 0, Instant::now()));
@@ -454,6 +468,25 @@ mod a8_transmit_timeout {
             .unwrap();
         assert_eq!((timeout.generation, timeout.upload_adapter_acks), (0, 6));
         assert!(timeout.first_candidate_after_commit_ms.is_none());
+    }
+
+    #[test]
+    fn unanswered_attempts_wait_longer_each_time_until_restarted() {
+        let (mut push, mut client, _) = begin_upload();
+        let fail = |push: &mut DynamicPushV2, client: &mut SsmCan| {
+            let late = push.upload_started.unwrap().max(Instant::now()) + UPLOAD_TIMEOUT;
+            push.drive(client, true, late);
+            let wait = push.next_attempt.unwrap() - late;
+            push.drive(client, true, push.next_attempt.unwrap());
+            wait
+        };
+        let waits: Vec<_> = (0..8).map(|_| fail(&mut push, &mut client)).collect();
+        let secs: Vec<_> = waits.iter().map(Duration::as_secs_f64).collect();
+        assert_eq!(secs, [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]);
+        assert!(!push.streaming());
+        push.invalidate(); // Stop, or a new selection
+        push.release = false;
+        assert_eq!(fail(&mut push, &mut client), RENEW);
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub(super) struct Workflow {
     offered: Option<u64>,
     reconnect: Option<(String, u64)>,
     matched: Option<(u64, PathBuf, bool)>,
+    /// vehicle whose Tunes should list the read in progress
+    list_under: Option<String>,
 }
 
 impl Workflow {
@@ -153,7 +155,14 @@ mod tests {
         assert!(app.tab == Tab::Editor && app.workflow.awaiting_key_cycle());
         assert!(!app.rom_loading && app.editor_note.contains("definitions"));
         app.defs_path_text = defs.display().to_string();
+        app.mgr_store = Some(rt_core::tunestore::Store::open(store.root()).unwrap());
+        app.mgr_vehicle = Some(vehicle.id.clone());
+        app.workflow.list_under = Some(vehicle.id.clone());
         app.accept_read(&report);
+        let tunes = store.list_tunes(&vehicle.id);
+        assert_eq!(tunes.len(), 1, "{}", app.mgr_note);
+        assert_eq!((&*tunes[0].origin, &*tunes[0].rom_id), ("read", "A2TBAM16"));
+        assert!(app.workflow.list_under.is_none());
         let open = app
             .rom_rx
             .recv_timeout(Duration::from_secs(5))
@@ -306,6 +315,10 @@ impl RtApp {
         let Some(path) = report["archive_path"].as_str().or_else(|| report["path"].as_str()) else {
             return;
         };
+        if let Some(vid) = self.workflow.list_under.take() {
+            self.add_tune_rev(&vid, Path::new(path), "Read from ECU", "read");
+            self.mgr_note = format!("ECU read saved. {}", self.mgr_note);
+        }
         self.workflow.step = Step::Edit;
         self.workflow.reset_match();
         let status = self.session.worker.status.load_full();
@@ -382,10 +395,7 @@ impl RtApp {
                         ui.label("Start with a fresh ROM backup.");
                         if ui.add_enabled(!self.rom_loading && self.ram_sync_rx.is_none(),
                             egui::Button::new("Read ECU into Editor")).clicked() {
-                            self.flash_backup.begin_editor_read();
-                            self.workflow.offered = Some(st.connection_epoch);
-                            self.workflow.step = Step::Read;
-                            self.tab = Tab::Editor;
+                            self.start_ecu_read(None);
                         }
                         if ui.add_enabled(!self.rom_loading, egui::Button::new("Open file instead…")).clicked() {
                             self.workflow.offered = Some(st.connection_epoch);
@@ -409,6 +419,27 @@ impl RtApp {
         }
     }
 
+    fn ecu_idle(&self) -> bool {
+        !self.rom_loading && self.ram_sync_rx.is_none() && !self.flash_backup.busy()
+    }
+
+    pub(super) fn can_read_ecu(&self) -> bool {
+        self.ecu_idle()
+            && self.workflow.step == Step::Edit
+            && !self.workflow.awaiting_key_cycle()
+            && !live_tables(&self.session)
+    }
+
+    /// Show the Editor's read page. `list_under` also files the finished
+    /// backup under that vehicle's Tunes.
+    pub(super) fn start_ecu_read(&mut self, list_under: Option<String>) {
+        self.flash_backup.begin_editor_read();
+        self.workflow.list_under = list_under;
+        self.workflow.offered = Some(self.session.worker.status.load().connection_epoch);
+        self.workflow.step = Step::Read;
+        self.tab = Tab::Editor;
+    }
+
     pub(super) fn editor_workflow(&mut self, ui: &mut egui::Ui) -> bool {
         if self.workflow.step != Step::Edit {
             let reading = self.workflow.step == Step::Read;
@@ -421,6 +452,7 @@ impl RtApp {
                     .clicked()
                 {
                     self.workflow.step = Step::Edit;
+                    self.workflow.list_under = None;
                 }
                 ui.heading(if reading {
                     "Read ECU into Editor"
@@ -446,18 +478,15 @@ impl RtApp {
         let st = self.session.worker.status.load_full();
         if st.connected && st.denso_backup.is_some() && self.workflow.reconnect.is_none() {
             ui.horizontal_wrapped(|ui| {
-                let idle =
-                    !self.rom_loading && self.ram_sync_rx.is_none() && !self.flash_backup.busy();
+                let idle = self.ecu_idle();
                 if ui
                     .add_enabled(
-                        idle && !live_tables(&self.session),
+                        self.can_read_ecu(),
                         egui::Button::new("Read ECU…"),
                     )
                     .clicked()
                 {
-                    self.flash_backup.begin_editor_read();
-                    self.workflow.step = Step::Read;
-                    self.workflow.offered = Some(st.connection_epoch);
+                    self.start_ecu_read(None);
                 }
                 if let Some(live) = self.workflow.mode(&self.session, &st) {
                     if live {

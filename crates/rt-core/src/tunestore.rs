@@ -90,6 +90,10 @@ pub struct LogProfile {
     pub name: String,
     /// exact set of param names to enable (everything else off)
     pub params: Vec<String>,
+    /// Push v2 rate (20 or 100 Hz) by param name. `None` in profiles that
+    /// never chose rates: loading one leaves the applied Push set alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<std::collections::BTreeMap<String, u8>>,
     #[serde(default)]
     pub notes: String,
     #[serde(default)]
@@ -606,6 +610,15 @@ impl Store {
         all.push(e.clone());
         write_json(&self.log_file(vid), &all)?;
         Ok(e)
+    }
+
+    pub fn update_log(&self, vid: &str, entry: LogEntry) -> Result<()> {
+        let mut all = self.list_logs(vid);
+        let Some(slot) = all.iter_mut().find(|l| l.id == entry.id) else {
+            return Err(Error::Config(format!("unknown log in {vid}")));
+        };
+        *slot = entry;
+        write_json(&self.log_file(vid), &all)
     }
 
     pub fn delete_log(&self, vid: &str, log_id: &str) -> Result<()> {

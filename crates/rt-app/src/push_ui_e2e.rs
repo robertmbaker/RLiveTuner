@@ -20,9 +20,10 @@ fn disconnected_logger_only_shows_poll() {
     let out = frame(&ctx, &mut app, vec![]);
     assert!(texts(&out, "Poll").next().is_some());
     assert!(texts(&out, "Push").next().is_none());
-    // Check the rendered Poll list below its old half-height clipping boundary.
-    assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
-        if t.pos.y > 540.0 && s.clip_rect.contains(t.pos) && t.pos.x < 300.0)));
+    assert!(texts(&out, "20 Hz").next().is_none());
+    assert!(texts(&out, "Poll only").next().is_none());
+    // The list fills the height: rows reach well below the middle.
+    assert!(texts(&out, "Poll").any(|p| p.y > 540.0));
 }
 
 #[test]
@@ -285,7 +286,7 @@ fn texts<'a>(out: &'a FullOutput, expected: &'a str) -> impl Iterator<Item = Pos
         .iter()
         .filter_map(move |shape| match &shape.shape {
             Shape::Text(s) if s.galley.text() == expected => {
-                let p = Rect::from_min_size(s.pos, s.galley.size()).center();
+                let p = s.pos + s.galley.rect.center().to_vec2(); // right for any alignment
                 shape.clip_rect.contains(p).then_some(p)
             }
             _ => None,
@@ -334,8 +335,35 @@ fn scroll_panel(ctx: &Context, app: &mut RtApp, point: Pos2) -> FullOutput {
     frame(ctx, app, vec![])
 }
 
+/// The button with this text in a channel's row.
+fn row_button(out: &FullOutput, channel: &str, text: &str) -> Option<Pos2> {
+    let head = texts(out, "Channel").next()?;
+    let row = texts(out, channel).find(|p| p.y > head.y && p.x < head.x + 300.0)?;
+    texts(out, text).find(|p| p.x > row.x && (p.y - row.y).abs() < 18.0)
+}
+
+fn push_mock() -> (std::sync::Arc<Session>, Context, RtApp) {
+    let session = Session::start(30, None);
+    session.connect("mock").unwrap();
+    until(|| session.worker.status.load().dynamic_push_v2.capable);
+    let ctx = Context::default();
+    let mut app = RtApp::new(session.clone(), "mock", "logger", "");
+    // Not the store of whoever runs the tests: it may hold a gauge layout.
+    *session.store_root.lock().unwrap() =
+        std::env::temp_dir().join(format!("rt-push-no-store-{}", std::process::id()));
+    frame(&ctx, &mut app, vec![]);
+    (session, ctx, app)
+}
+
+fn poll_enabled(session: &Session, name: &str) -> bool {
+    let i = session.column_list().iter().position(|c| c.0 == name);
+    let gauges = session.worker.gauges.lock().unwrap();
+    i.and_then(|i| gauges.enabled().get(i).copied())
+        .unwrap_or(false)
+}
+
 #[test]
-fn expanded_logger_poll_and_push_scroll_independently() {
+fn expanded_catalog_rows_scroll_in_one_list() {
     let Some(path) = std::env::var_os("PUSH_V2_A2TB000N_LOGGER_XML") else {
         return;
     };
@@ -344,185 +372,118 @@ fn expanded_logger_poll_and_push_scroll_independently() {
     session.connect("mock").unwrap();
     until(|| session.worker.status.load().dynamic_push_v2.available.len() == 60);
     let ctx = Context::default();
-    let mut app = RtApp::new(session.clone(), "mock".into(), "logger".into(), "");
+    let mut app = RtApp::new(session.clone(), "mock", "logger", "");
     frame(&ctx, &mut app, vec![]);
     let out = frame(&ctx, &mut app, vec![]);
-    let push_head = texts(&out, "Push").next().unwrap();
-    let push_row = texts(&out, "20 Hz").next().unwrap();
-    let first_name = session.column_list()[0].0.clone();
-    let poll_row = |out: &FullOutput| {
-        texts(out, &first_name).find(|p| p.y < push_head.y && p.x > push_head.x - 40.0)
-    };
-    let first_poll = poll_row(&out).expect("first Poll row visible");
-    let first_push_name = session.worker.status.load().dynamic_push_v2.available[0]
-        .0
-        .clone();
-    let first_push = |out: &FullOutput| texts(out, &first_push_name).find(|p| p.y > push_head.y);
-    assert!(first_push(&out).is_some());
-    let out = scroll_panel(&ctx, &mut app, first_poll);
+    let first = session.column_list()[0].0.clone();
+    assert!(texts(&out, "Poll only").next().is_some());
+    let row = row_button(&out, &first, "Poll").expect("first row visible");
+    let out = scroll_panel(&ctx, &mut app, row);
     assert!(
-        poll_row(&out).is_none(),
-        "Poll wheel scrolls the top row away"
+        row_button(&out, &first, "Poll").is_none(),
+        "scrolled out of view"
     );
-    assert_eq!(texts(&out, "20 Hz").next(), Some(push_row));
-    assert!(
-        first_push(&out).is_some(),
-        "Poll wheel does not scroll Push"
-    );
-    let out = scroll_panel(&ctx, &mut app, push_row);
-    assert!(
-        first_push(&out).is_none(),
-        "Push wheel scrolls its first row away"
-    );
-    assert!(poll_row(&out).is_none(), "Push wheel does not reset Poll");
+    let drawn = texts(&out, "Poll").count();
+    assert!((5..60).contains(&drawn), "only rows in view: {drawn}");
 }
 
 #[test]
-fn filtered_poll_bulk_actions_preserve_hidden_channels() {
-    let session = Session::start(30, None);
-    session.connect("mock").unwrap();
-    until(|| session.worker.status.load().connected);
-    let ctx = Context::default();
-    let mut app = RtApp::new(session.clone(), "mock".into(), "logger".into(), "");
-    let cols = session.column_list();
-    let index = |name: &str| cols.iter().position(|c| c.0 == name).unwrap();
-    let enabled = |name: &str| {
-        session
-            .worker
-            .latest
-            .load()
-            .enabled
-            .get(index(name))
-            .copied()
-    };
+fn search_and_poll_menu_preserve_hidden_channels() {
+    let (session, ctx, mut app) = push_mock();
     session.command(WorkerCommand::ApplyParamSelection {
         names: vec!["RPM".into()],
     });
-    session.command(WorkerCommand::Start);
-    until(|| enabled("RPM") == Some(true) && enabled("IAT") == Some(false));
-    frame(&ctx, &mut app, vec![]);
+    until(|| poll_enabled(&session, "RPM") && !poll_enabled(&session, "IAT"));
     let out = frame(&ctx, &mut app, vec![]);
-    click(
-        &ctx,
-        &mut app,
-        texts(&out, "Filter parameters…").next().unwrap(),
-    );
-    frame(&ctx, &mut app, vec![Event::Text("°c  iAt".into())]);
-    let out = frame(&ctx, &mut app, vec![]);
-    assert!(texts(&out, "1 shown").next().is_some());
-    let out = click(&ctx, &mut app, texts(&out, "All shown").next().unwrap());
-    until(|| enabled("IAT") == Some(true));
-    assert_eq!(enabled("RPM"), Some(true));
-    click(&ctx, &mut app, texts(&out, "None shown").next().unwrap());
-    until(|| enabled("IAT") == Some(false));
-    assert_eq!(enabled("RPM"), Some(true));
-}
-
-#[test]
-fn logger_search_filters_both_lists_without_losing_push_drafts() {
-    let session = Session::start(30, None);
-    session.connect("mock").unwrap();
-    until(|| session.worker.status.load().dynamic_push_v2.capable);
-    let ctx = Context::default();
-    let mut app = RtApp::new(session.clone(), "mock".into(), "logger".into(), "");
-    frame(&ctx, &mut app, vec![]);
-    let out = frame(&ctx, &mut app, vec![]);
-    click(
-        &ctx,
-        &mut app,
-        texts(&out, "Filter parameters…").next().unwrap(),
-    );
-    frame(&ctx, &mut app, vec![Event::Text("rPm".into())]);
-    let out = frame(&ctx, &mut app, vec![]);
-    let x = texts(&out, "Poll").next().unwrap().x;
-    let sidebar = |p: &Pos2| (x - 40.0..x + 305.0).contains(&p.x);
-    assert_eq!(texts(&out, "RPM").filter(sidebar).count(), 2);
-    assert!(texts(&out, "IAT").filter(sidebar).next().is_none());
-    let out = click(&ctx, &mut app, texts(&out, "100 Hz").next().unwrap());
-    let out = click(&ctx, &mut app, texts(&out, "Clear filter").next().unwrap());
-    assert!(texts(&out, "IAT").filter(sidebar).next().is_some());
-    click(
-        &ctx,
-        &mut app,
-        texts(&out, "Filter parameters…").next().unwrap(),
-    );
-    frame(&ctx, &mut app, vec![Event::Text("zznotfound".into())]);
-    let out = frame(&ctx, &mut app, vec![]);
-    assert!(texts(&out, "No Poll matches").next().is_some());
-    assert!(texts(&out, "No Push matches").next().is_some());
-    assert!(
-        session
-            .worker
-            .status
-            .load()
-            .dynamic_push_v2
-            .selected
-            .is_empty()
-    );
-    click(&ctx, &mut app, texts(&out, "Apply Push").next().unwrap());
-    until(|| session.worker.status.load().dynamic_push_v2.selected == vec![("RPM".into(), 100)]);
-}
-
-#[test]
-fn logger_push_row_stages_one_rate_and_receives_samples() {
-    let session = Session::start(30, None);
-    session.connect("mock").unwrap();
-    until(|| session.worker.status.load().dynamic_push_v2.capable);
-    let ctx = Context::default();
-    let mut app = RtApp::new(session.clone(), "mock".into(), "logger".into(), "");
-    frame(&ctx, &mut app, vec![]);
-    let out = frame(&ctx, &mut app, vec![]);
-    let poll = texts(&out, "Poll").next().expect("Poll list heading");
-    let push = texts(&out, "Push").next().expect("Push list heading");
-    assert!(poll.y < push.y);
-    assert!(texts(&out, "Dynamic push v1 · off").next().is_none());
-    assert!(texts(&out, "No push signal").next().is_none());
-    let rpm: Vec<_> = texts(&out, "RPM")
-        .filter(|p| (push.x - 40.0..push.x + 305.0).contains(&p.x) && p.y > push.y)
-        .collect();
-    assert_eq!(
-        rpm.len(),
-        1,
-        "one Push row for the exact eligible parameter: {:?}",
-        out.shapes
-            .iter()
-            .filter_map(|s| if let Shape::Text(t) = &s.shape {
-                (t.pos.y > push.y && t.pos.x < 500.0).then(|| (t.galley.text(), t.pos, s.clip_rect))
-            } else {
-                None
-            })
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        texts(&out, "IAT").all(|p| p.y < push.y || !(push.x - 40.0..push.x + 305.0).contains(&p.x))
-    );
-    let rate = |label| {
-        texts(&out, label)
-            .find(|p| (p.y - rpm[0].y).abs() < 4.0)
-            .unwrap()
+    let find = texts(&out, "Find a channel").next().unwrap();
+    click(&ctx, &mut app, find);
+    frame(&ctx, &mut app, vec![Event::Text("\u{b0}c  iAt".into())]);
+    let choose = |app: &mut RtApp, item: &str| {
+        let out = frame(&ctx, app, vec![]);
+        assert!(row_button(&out, "IAT", "Poll").is_some());
+        assert!(row_button(&out, "RPM", "Poll").is_none());
+        let menu = texts(&out, "Poll \u{25be}").next().unwrap();
+        let out = click(&ctx, app, menu);
+        let item = texts(&out, item).next().unwrap();
+        click(&ctx, app, item);
     };
-    click(&ctx, &mut app, rate("20 Hz"));
-    let ready = click(&ctx, &mut app, rate("100 Hz"));
-    assert!(
+    choose(&mut app, "Poll all shown");
+    until(|| poll_enabled(&session, "IAT"));
+    assert!(poll_enabled(&session, "RPM"));
+    choose(&mut app, "Poll none shown");
+    until(|| !poll_enabled(&session, "IAT"));
+    assert!(poll_enabled(&session, "RPM"));
+
+    click(&ctx, &mut app, find);
+    frame(&ctx, &mut app, vec![Event::Text("zz".into())]);
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(texts(&out, "No channels match.").next().is_some());
+}
+
+#[test]
+fn channel_rows_stage_push_stop_and_fall_back_to_poll() {
+    let (session, ctx, mut app) = push_mock();
+    let selected = || {
         session
             .worker
             .status
             .load()
             .dynamic_push_v2
             .selected
-            .is_empty(),
-        "editing must not apply"
-    );
-    click(
-        &ctx,
-        &mut app,
-        texts(&ready, "Apply Push")
-            .next()
-            .expect("Apply Push button"),
-    );
-    until(|| session.worker.status.load().dynamic_push_v2.selected == [("RPM".into(), 100)]);
+            .clone()
+    };
+    let press = |app: &mut RtApp, channel: &str, text: &str| {
+        let out = frame(&ctx, app, vec![]);
+        let pos = row_button(&out, channel, text)
+            .unwrap_or_else(|| panic!("no {text} button for {channel}"));
+        click(&ctx, app, pos)
+    };
+    let apply = |app: &mut RtApp| {
+        let out = frame(&ctx, app, vec![]);
+        let pos = texts(&out, "Apply").next().expect("Apply button");
+        click(&ctx, app, pos);
+    };
     let out = frame(&ctx, &mut app, vec![]);
-    assert!(texts(&out, "Staged (press Start)").next().is_some());
+    assert!(row_button(&out, "IAT", "Poll only").is_some());
+    assert!(row_button(&out, "IAT", "20 Hz").is_none());
+
+    // One source per channel, and nothing is sent before Apply.
+    press(&mut app, "RPM", "20 Hz");
+    press(&mut app, "RPM", "100 Hz");
+    let out = frame(&ctx, &mut app, vec![]); // the footer grew for Apply
+    assert!(texts(&out, "1 Push change not sent yet").next().is_some());
+    assert!(texts(&out, "100 messages/s").next().is_some());
+    assert!(selected().is_empty());
+    let undo = texts(&out, "Undo").next().unwrap();
+    click(&ctx, &mut app, undo);
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(texts(&out, "0 messages/s").next().is_some());
+    press(&mut app, "RPM", "100 Hz");
+    apply(&mut app);
+    until(|| selected() == [("RPM".into(), 100)]);
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(texts(&out, "Press Start to stream").next().is_some());
+    assert!(
+        texts(&out, "Push 100 Hz").next().is_some(),
+        "gauge shows its source"
+    );
+
+    // Clicking Poll falls back to polling; clicking a lit button stops.
+    press(&mut app, "RPM", "Poll");
+    apply(&mut app);
+    until(|| selected().is_empty());
+    assert!(poll_enabled(&session, "RPM"));
+    press(&mut app, "RPM", "100 Hz");
+    apply(&mut app);
+    until(|| selected().len() == 1);
+    until(|| app_is_settled(&ctx, &mut app));
+    press(&mut app, "RPM", "100 Hz");
+    apply(&mut app);
+    until(|| selected().is_empty() && !poll_enabled(&session, "RPM"));
+
+    press(&mut app, "RPM", "100 Hz");
+    apply(&mut app);
+    until(|| selected().len() == 1);
     session.command(WorkerCommand::Start);
     until(|| session.worker.status.load().dynamic_push_v2.fresh == ["RPM"]);
     until(|| session.worker.status.load().push_hz > 0.0);
@@ -539,4 +500,107 @@ fn logger_push_row_stages_one_rate_and_receives_samples() {
     assert!(status.dynamic_push_v2.available.is_empty());
     assert!(status.dynamic_push_v2.selected.is_empty());
     assert!(status.dynamic_push_v2.fresh.is_empty());
+}
+
+/// No staged change left on screen.
+fn app_is_settled(ctx: &Context, app: &mut RtApp) -> bool {
+    let out = frame(ctx, app, vec![]);
+    texts(&out, "Apply").next().is_none()
+}
+
+#[test]
+fn profiles_keep_push_rates_and_poll_them_without_push() {
+    let root = std::env::temp_dir().join(format!("rt-push-profile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (session, ctx, mut app) = push_mock();
+    *session.store_root.lock().unwrap() = root.clone();
+    let store = || rt_core::tunestore::Store::open(&root).unwrap();
+    app.use_test_store(store());
+    session
+        .configure_dynamic_push_v2(vec![("RPM".into(), 100)])
+        .unwrap();
+    session.command(WorkerCommand::ApplyParamSelection {
+        names: vec!["RPM".into(), "IAT".into()],
+    });
+    until(|| poll_enabled(&session, "IAT"));
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.save_profile_for_test("Pull"));
+    let saved = store().get_profile("Pull").unwrap();
+    assert_eq!(saved.params, ["IAT", "RPM"]);
+    assert_eq!(saved.push.as_ref().unwrap()["RPM"], 100);
+
+    // Loading restores both kinds.
+    session.configure_dynamic_push_v2(vec![]).unwrap();
+    session.command(WorkerCommand::ApplyParamSelection { names: vec![] });
+    until(|| !poll_enabled(&session, "RPM"));
+    app.load_profile_for_test("Pull");
+    until(|| {
+        session.worker.status.load().dynamic_push_v2.selected == [("RPM".into(), 100)]
+            && poll_enabled(&session, "IAT")
+    });
+    // The list follows what the profile switched on.
+    until(|| {
+        let out = frame(&ctx, &mut app, vec![]);
+        texts(&out, "Push 100 Hz · 1").next().is_some() && texts(&out, "Poll · 1").next().is_some()
+    });
+
+    // On an ECU without Push the same channels are polled, and saving there
+    // keeps the rates for later.
+    session.disconnect().unwrap();
+    until(|| !session.worker.status.load().connected);
+    let _beacons = attach_beacon_mock(&session);
+    app.load_profile_for_test("Pull");
+    until(|| {
+        let out = frame(&ctx, &mut app, vec![]);
+        texts(&out, "Poll · 2").next().is_some()
+            && texts(&out, "Push channels in this profile are polled instead.")
+                .next()
+                .is_some()
+    });
+    assert!(app.save_profile_for_test("Pull"));
+    assert_eq!(store().get_profile("Pull").unwrap().push, saved.push);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn ai_pane_collapses_remembers_and_still_shows_waiting_approvals() {
+    let dir = std::env::temp_dir().join(format!("rt-ai-pane-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.json");
+    std::fs::write(&config, r#"{"ai":{"model":"demo"}}"#).unwrap();
+    let session = Session::start(30, None);
+    let ctx = Context::default();
+    let mut app = RtApp::new(session.clone(), "mock", "manager", "");
+    app.use_settings(config.clone());
+    frame(&ctx, &mut app, vec![]);
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(texts(&out, "agent policy:").next().is_some());
+
+    let toggle = texts(&out, "« AI").next().unwrap();
+    let out = click(&ctx, &mut app, toggle);
+    assert!(texts(&out, "agent policy:").next().is_none());
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({"ai":{"model":"demo"}, "ai_pane":{"open":false}})
+    );
+
+    // A restart keeps it hidden, but a request for approval is announced.
+    let mut app = RtApp::new(session.clone(), "mock", "manager", "");
+    app.use_settings(config);
+    session.set_policy(rt_agent::policy::Policy::Confirm);
+    let _ = rt_agent::registry::call(
+        &session,
+        "connect",
+        &serde_json::json!({"driver": "mock"}),
+        "agent",
+    );
+    assert_eq!(session.pending.lock().unwrap().len(), 1);
+    frame(&ctx, &mut app, vec![]);
+    let out = frame(&ctx, &mut app, vec![]);
+    let badge = texts(&out, "» AI · 1 to approve").next().unwrap();
+    let out = click(&ctx, &mut app, badge);
+    assert!(texts(&out, "Approve").next().is_some());
+    std::fs::remove_dir_all(dir).unwrap();
 }

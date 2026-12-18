@@ -1,4 +1,4 @@
-//! Agent chat and confirmations, in the always-visible left pane.
+//! Agent chat and confirmations, in the collapsible left pane.
 
 use crossbeam_channel::unbounded;
 use egui::{Color32, Ui};
@@ -38,8 +38,50 @@ pub(super) fn kv(ui: &mut Ui, color: Color32, key: &str, value: &str) {
 }
 
 impl RtApp {
-    pub(super) fn ai_tab(&mut self, ui: &mut Ui) {
-        // drain async chat replies
+    /// Keep settings in `config`, and restore the pane state from it.
+    pub fn use_settings(&mut self, config: std::path::PathBuf) {
+        self.ai_open = std::fs::read(&config)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|c| c["ai_pane"]["open"].as_bool())
+            .unwrap_or(true);
+        self.config_path = Some(config);
+    }
+
+    pub(super) fn set_ai_open(&mut self, open: bool) {
+        if self.ai_open == open {
+            return;
+        }
+        self.ai_open = open;
+        if let Some(path) = &self.config_path
+            && let Err(e) =
+                super::editor_ui::save_setting(path, "ai_pane", "open", Some(json!(open)))
+        {
+            log::warn!("AI pane state not saved: {e}");
+        }
+    }
+
+    /// Tab-bar button for the pane. While the pane is hidden it counts the
+    /// agent actions that are waiting for Approve or Deny.
+    pub(super) fn ai_toggle(&mut self, ui: &mut Ui) {
+        let waiting = self.session.pending.lock().unwrap().len();
+        let (text, hover) = if self.ai_open {
+            (egui::RichText::new("« AI"), "Hide the AI pane")
+        } else if waiting > 0 {
+            (
+                egui::RichText::new(format!("» AI · {waiting} to approve")).color(theme::WARN),
+                "The agent is waiting for your approval. Show the AI pane",
+            )
+        } else {
+            (egui::RichText::new("» AI"), "Show the AI pane")
+        };
+        if ui.button(text).on_hover_text(hover).clicked() {
+            self.set_ai_open(!self.ai_open);
+        }
+    }
+
+    /// Drain async chat replies, also while the pane is hidden.
+    pub(super) fn poll_chat(&mut self) {
         while let Ok(r) = self.chat_rx.try_recv() {
             self.chat_busy = false;
             let text = match r {
@@ -49,7 +91,9 @@ impl RtApp {
             self.chat_msgs
                 .push(json!({"role": "assistant", "content": text}));
         }
+    }
 
+    pub(super) fn ai_tab(&mut self, ui: &mut Ui) {
         // action-tool policy picker + MCP status (wrapped: the pane is
         // narrow and a plain horizontal row overflowed into overlap)
         ui.horizontal_wrapped(|ui| {
