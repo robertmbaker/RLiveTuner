@@ -1,8 +1,10 @@
 //! The Editor comparison window uses the same tools as the copilot/MCP.
-use super::{RtApp, Session, TuneRev, heat_text, theme};
+use super::map_grid_ui::heat_text;
+use super::{RtApp, Session, theme};
 use crossbeam_channel::{Receiver, unbounded};
 use egui::{Color32, Context, RichText, Ui};
 use serde_json::{Value, json};
+use rt_core::tunestore::TuneRev;
 use std::sync::Arc;
 
 #[derive(Default)]

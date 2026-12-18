@@ -1,0 +1,180 @@
+//! Agent chat and confirmations, in the always-visible left pane.
+
+use crossbeam_channel::unbounded;
+use egui::{Color32, Ui};
+use serde_json::{Value, json};
+
+use rt_agent::policy::Policy;
+use rt_agent::registry;
+
+use super::RtApp;
+use crate::theme;
+
+/// Paint `key value` as ONE unit: same line if the rest of the line
+/// can hold the pair; if not, the WHOLE pair moves down together; key
+/// and value only end up on different lines when even a full line of
+/// the pane is too narrow for the pair. The NBSP between key and value
+/// makes the joined label unbreakable at word level.
+pub(super) fn kv(ui: &mut Ui, color: Color32, key: &str, value: &str) {
+    let joined = format!("{key}\u{A0}{value}");
+    let font = ui.style().text_styles[&egui::TextStyle::Body].clone();
+    let w = ui
+        .painter()
+        .layout_no_wrap(joined.clone(), font, color)
+        .size()
+        .x;
+    if w <= ui.available_width() {
+        ui.colored_label(color, joined);
+    } else {
+        // pair cannot share the rest of this line — try the full next line
+        ui.end_row();
+        if w <= ui.available_width() {
+            ui.colored_label(color, joined);
+        } else {
+            // pane too small even alone: only now split key from value
+            ui.colored_label(color, format!("{key} {value}"));
+        }
+    }
+}
+
+impl RtApp {
+    pub(super) fn ai_tab(&mut self, ui: &mut Ui) {
+        // drain async chat replies
+        while let Ok(r) = self.chat_rx.try_recv() {
+            self.chat_busy = false;
+            let text = match r {
+                Ok(t) => t,
+                Err(e) => format!("[provider error] {e}"),
+            };
+            self.chat_msgs
+                .push(json!({"role": "assistant", "content": text}));
+        }
+
+        // action-tool policy picker + MCP status (wrapped: the pane is
+        // narrow and a plain horizontal row overflowed into overlap)
+        ui.horizontal_wrapped(|ui| {
+            ui.label("agent policy:");
+            let cur = self.session.policy();
+            for (pol, label) in [
+                (Policy::ReadOnly, "read-only"),
+                (Policy::Confirm, "confirm"),
+                (Policy::Unattended, "unattended"),
+            ] {
+                if ui.selectable_label(cur == pol, label).clicked() {
+                    self.session.set_policy(pol);
+                }
+            }
+            // each status is ONE label — key and value can never land
+            // on different lines unless the pane is too narrow for the
+            // whole pair (a right_to_left sub-layout here used to
+            // overlap the MCP label instead of wrapping)
+            let port = self
+                .session
+                .mcp_port
+                .load(std::sync::atomic::Ordering::Relaxed);
+            kv(ui, theme::MUTED, "MCP:", &format!("127.0.0.1:{port}"));
+            match self.provider.as_ref() {
+                Some(p) => kv(ui, theme::GOOD, "model:", &p.model),
+                None => kv(ui, theme::WARN, "offline:", "RLIVETUNER_AI_KEY unset"),
+            }
+        });
+        ui.separator();
+
+        // confirmation cards for queued agent actions
+        let ids: Vec<(u64, String, Value)> = self
+            .session
+            .pending
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| (c.id, c.tool.clone(), c.args.clone()))
+            .collect();
+        for (id, tool, args) in ids {
+            let frame = egui::Frame::new()
+                .fill(Color32::from_rgb(0x2D, 0x24, 0x14))
+                .inner_margin(egui::Margin::same(6));
+            frame.show(ui, |ui| {
+                // key+value as one label per line: the long args JSON
+                // gets the full pane width instead of overflowing, and
+                // the buttons never collide with either
+                ui.colored_label(theme::WARN, format!("agent requests: {tool}"));
+                ui.colored_label(theme::MUTED, args.to_string());
+                ui.horizontal(|ui| {
+                    if ui.button("Approve").clicked() {
+                        if let Some(c) = self.session.take_confirmation(id, true) {
+                            let s = self.session.clone();
+                            std::thread::spawn(move || {
+                                match registry::run_approved(&s, &c.tool, &c.args) {
+                                    Ok(v) => {
+                                        log::info!("approved agent action {} -> ok: {v}", c.tool)
+                                    }
+                                    Err(e) => {
+                                        log::warn!("approved agent action {} failed: {e}", c.tool)
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if ui.button("Deny").clicked() {
+                        self.session.take_confirmation(id, false);
+                    }
+                });
+            });
+        }
+
+        // transcript — cap its height so the composer row below stays
+        // visible (an uncapped auto_shrink ScrollArea claims the whole
+        // remaining pane and clips the input row off-screen)
+        let composer_h = 64.0; // separator + composer row + slack
+        let transcript_h = (ui.available_height() - composer_h).max(80.0);
+        egui::ScrollArea::vertical()
+            .id_salt("chat_scroll")
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .max_height(transcript_h)
+            .show(ui, |ui| {
+                for m in &self.chat_msgs {
+                    let role = m["role"].as_str().unwrap_or("?");
+                    let content = m["content"].as_str().unwrap_or("");
+                    if role == "user" {
+                        ui.colored_label(theme::ACCENT, format!("you: {content}"));
+                    } else if role == "assistant" {
+                        ui.label(content);
+                    }
+                }
+                if self.chat_busy {
+                    ui.colored_label(theme::MUTED, "thinking… (tool rounds run against the same registry the MCP server serves)");
+                }
+            });
+        ui.separator();
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 130.0).max(120.0);
+            let re = ui.add_sized(
+                [w, 22.0],
+                egui::TextEdit::singleline(&mut self.chat_input).hint_text("ask about logs, params, or tuning…"),
+            );
+            let send = ui.button(if self.chat_busy { "…" } else { "Send" }).clicked()
+                || (re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if send && !self.chat_busy && !self.chat_input.trim().is_empty() {
+                let text = std::mem::take(&mut self.chat_input);
+                self.chat_msgs.push(json!({"role": "user", "content": text}));
+                if let Some(p) = self.provider.clone() {
+                    self.chat_busy = true;
+                    let s = self.session.clone();
+                    let mut msgs = self.chat_msgs.clone();
+                    let (tx, rx) = unbounded();
+                    self.chat_rx = rx;
+                    std::thread::spawn(move || {
+                        let out = p.chat(&s, &mut msgs);
+                        let _ = tx.send(out);
+                    });
+                } else {
+                    self.chat_msgs.push(json!({"role": "assistant", "content":
+                        "no model configured: set RLIVETUNER_AI_KEY (and optionally RLIVETUNER_AI_BASE / RLIVETUNER_AI_MODEL), \
+                         or an ai:{base_url,model} block in %APPDATA%\\RLiveTuner\\config.json (keyless local servers OK). \
+                         External agents can already drive the app over MCP on the tool registry."}));
+                }
+            }
+        });
+    }
+}

@@ -320,7 +320,7 @@ fn surface_handles_flat_and_missing_samples() {
                 assert!(
                     mesh.vertices
                         .iter()
-                        .all(|v| v.pos.is_finite() && v.color == super::heat_tint(0.5))
+                        .all(|v| v.pos.is_finite() && v.color == super::map_grid_ui::heat_tint(0.5))
                 );
                 triangles += mesh.indices.len() / 3;
             }
@@ -343,7 +343,7 @@ fn definitions_preference_round_trips_without_overwriting_other_settings() {
     let path = root.join("config.json");
     let read =
         || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
-    super::save_defs_path(&path, "SubaruDefs/subaru standard").unwrap();
+    super::editor_ui::save_defs_path(&path, "SubaruDefs/subaru standard").unwrap();
     assert_eq!(
         super::default_defs_path(Some(&read())).as_deref(),
         Some("SubaruDefs/subaru standard")
@@ -351,16 +351,16 @@ fn definitions_preference_round_trips_without_overwriting_other_settings() {
     let original = json!({"manager":{"last_vehicle":"demo"}, "editor":{"zoom": 2}});
     std::fs::write(&path, original.to_string()).unwrap();
     for selection in ["C:/Subaru Definitions", "C:/Subaru Definitions/demo.xml"] {
-        super::save_defs_path(&path, selection).unwrap();
+        super::editor_ui::save_defs_path(&path, selection).unwrap();
         assert_eq!(
             super::default_defs_path(Some(&read())).as_deref(),
             Some(selection)
         );
     }
-    super::save_defs_path(&path, " ").unwrap();
+    super::editor_ui::save_defs_path(&path, " ").unwrap();
     assert_eq!(read(), original);
     std::fs::write(&path, "{invalid").unwrap();
-    assert!(super::save_defs_path(&path, "demo.xml").is_err());
+    assert!(super::editor_ui::save_defs_path(&path, "demo.xml").is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{invalid");
     std::fs::remove_dir_all(root).unwrap();
 }

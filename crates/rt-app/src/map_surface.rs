@@ -1,5 +1,6 @@
 //! Read-only orthographic view of the current map snapshot.
-use super::{Grid, heat_tint, theme};
+use super::map_grid_ui::{Grid, heat_tint};
+use super::theme;
 use egui::{Align2, Color32, FontId, Mesh, Pos2, Sense, Stroke, Ui, vec2};
 
 pub(super) struct View {

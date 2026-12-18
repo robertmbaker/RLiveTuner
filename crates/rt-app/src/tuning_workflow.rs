@@ -196,7 +196,7 @@ mod tests {
         let (reply, recv) = std::sync::mpsc::channel();
         s.command(WorkerCommand::RamTuneBarrier { reply });
         recv.recv_timeout(Duration::from_secs(5)).unwrap();
-        let sync = super::super::enumerate_ecu_ramtune(&s).unwrap();
+        let sync = super::super::editor_ui::enumerate_ecu_ramtune(&s).unwrap();
         app.workflow.observe_sync(&sync, &s);
         assert!(live_tables(&s));
         let (live, _, _) = app.prepare_revision(true, true).unwrap();
