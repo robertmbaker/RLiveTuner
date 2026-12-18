@@ -54,9 +54,9 @@ While disconnected you can filter the catalog by vehicle example, ECU processor 
 
 The desktop source package excludes MerpMod firmware, vehicle ROM images, definition packs and proprietary utilities. No such files are needed to compile the application.
 
+- **Push channels.** The [60-channel list](crates/rt-core/src/push_v2_a2tb000n.tsv) for A2TB000N is built in. It was compiled for this app from parameters found in the RomRaider and EcuFlash definitions. Push needs compatible MerpMod firmware. Four channels work without logger definitions. The others need logger definitions that list them.
 - **Definitions.** Supply your own compatible definitions folder via `--defs` or `RLIVETUNER_DEFS`. A ROM can be opened separately. [SubaruDefs](https://github.com/Merp/SubaruDefs) and [RomRaider](https://www.romraider.com/) are reference projects. Check the terms covering your specific files.
 - **Live RAM tuning.** Requires compatible modified [MerpMod](https://github.com/Shamtam/MerpMod/tree/aijmod) firmware. The public upstream branch alone does not reproduce the tested Legacy setup. No compatible firmware release is included or promised.
-- **Expanded Push v2.** Four channels work without setup. The full list of 60 for A2TB000N is in [`push_v2_a2tb000n.tsv`](crates/rt-core/src/push_v2_a2tb000n.tsv). It was compiled for this app from parameters found in the RomRaider and EcuFlash definitions. Copy it to `%APPDATA%\RLiveTuner`, or set `RLIVETUNER_PUSH_CATALOG` to its path, then restart. The app verifies it before use. An arbitrary XML or TSV cannot replace that catalog.
 - **AI.** Optional services may receive the information you send to them. Review provider terms before sending vehicle or personal data. The MCP listener defaults to loopback.
 
 ## License and source

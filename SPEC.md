@@ -775,7 +775,7 @@ ideas (§13.3) are not counted twice. See §13.4 for proposed sequencing.
    offers selectable Push v1 in Logger, MCP, or the copilot. The separate
    fixed `0x640`/`0x641` broadcasts are not subscribed to or logged by
    default; diagnostic decoding and historical CSV playback are unchanged.
-   The optional A2TB000N/A2TBAM16 v2 selector uses 60 catalog-bound
+   The A2TB000N/A2TBAM16 v2 selector uses a built-in list of 60
    ordinary logger signals (up to 12 at 100 Hz and 48 at 20 Hz, nominal).
    Logger shows one channel list. Each row has a Poll button and, when the
    connected ECU advertises a compatible catalog and the current definitions

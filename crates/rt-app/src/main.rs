@@ -93,9 +93,6 @@ fn main() -> Result<(), eframe::Error> {
     }
 
     let app_dir = rt_agent::hub::app_dir();
-    rt_core::dynamic_push_v2::set_default_catalog(
-        app_dir.join(rt_core::dynamic_push_v2::CATALOG_FILE),
-    );
     let session = rt_app::session::Session::start(hz, logger);
     eframe::run_native(
         &format!("RLiveTuner · {}", rt_app::app::build_stamp()),

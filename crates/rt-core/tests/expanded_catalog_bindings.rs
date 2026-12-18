@@ -20,11 +20,7 @@ fn exact_binding_and_quantized_conversion_for_all_additions() {
         })
         .collect();
     assert_eq!(matched.len(), 52);
-    let catalog = std::fs::read_to_string(
-        std::env::var_os("RLIVETUNER_PUSH_CATALOG")
-            .expect("set RLIVETUNER_PUSH_CATALOG for expanded tests"),
-    )
-    .unwrap();
+    let catalog = include_str!("../src/push_v2_a2tb000n.tsv");
     for (d, b) in matched {
         let row: Vec<_> = catalog
             .lines()
@@ -69,5 +65,38 @@ fn exact_binding_and_quantized_conversion_for_all_additions() {
         let mut bad = d.clone();
         bad.virtual_src = true;
         assert!(v2::binding(&bad).is_none());
+    }
+}
+
+#[test]
+fn every_catalog_row_binds_to_its_own_id() {
+    let rows: Vec<Vec<_>> = include_str!("../src/push_v2_a2tb000n.tsv")
+        .lines()
+        .skip(1)
+        .map(|line| line.split('\t').collect())
+        .collect();
+    assert_eq!(rows.len(), 60);
+    for (i, row) in rows.iter().enumerate() {
+        let id = i as u8 + 1;
+        assert_eq!(row[0], id.to_string());
+        let (gain, bias): (f64, f64) = (row[5].parse().unwrap(), row[6].parse().unwrap());
+        // Engine speed and coolant arrive in standard SSM bytes when polled.
+        let (gain, bias) = match id {
+            1 => (0.25, 0.0),
+            4 => (gain, bias - gain * 40.0),
+            _ => (gain, bias),
+        };
+        let mut def = rt_core::defs::builtin_param_set().params[0].def.clone();
+        def.name = row[3].into();
+        def.unit = row[4].into();
+        def.address = u32::from_str_radix(row[11], 16).unwrap();
+        def.dtype = match row[12] {
+            "F32" => DType::F32,
+            "U16" => DType::U16,
+            "U8" => DType::U8,
+            other => panic!("unexpected type {other}"),
+        };
+        def.formula = rt_core::dtype::Formula::linear(gain, bias);
+        assert_eq!(v2::binding(&def).map(|b| b.id), Some(id), "{}", row[3]);
     }
 }

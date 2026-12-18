@@ -302,14 +302,6 @@ impl PushDraft {
                 });
             });
         });
-        if !rt_core::dynamic_push_v2::has_expanded_catalog() {
-            ui.colored_label(theme::WARN, "Only built-in Push channels are available.")
-                .on_hover_text(format!(
-                    "For the full list, put {} in {} and restart RLiveTuner.",
-                    rt_core::dynamic_push_v2::CATALOG_FILE,
-                    rt_agent::hub::app_dir().display()
-                ));
-        }
     }
 }
 

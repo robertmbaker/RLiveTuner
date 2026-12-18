@@ -1,108 +1,16 @@
-//! A2TB000N wire compatibility. The expanded catalog is an optional external input.
+//! A2TB000N wire compatibility. The channel catalog is built in.
 use crate::params::ParamDef;
 
-// The firmware advertises this fixed protocol revision. The four mock bindings
-// use our own builtin_param_set labels, units and conversions.
+// The firmware advertises this fixed protocol revision.
 const KEY: [u8; 4] = 0x5FAB1BD5u32.to_be_bytes();
-// For a default install, match only the four signals defined by the simulator.
-// No expansion of the user's XML by name alone.
-fn builtin_binding(def: &ParamDef) -> Option<Binding> {
-    use crate::defs::{E_MAP_REL, E_TPS, P_CLT, P_RPM};
-    use crate::dtype::DType;
-    let (id, gain, offset, scale) =
-        match (def.name.as_str(), def.unit.as_str(), def.address, def.dtype) {
-            ("RPM" | "Engine Speed", "rpm", P_RPM, DType::U16) => (1, 0.25, 0.0, 1.0),
-            ("MapRel_Avg", "psi", E_MAP_REL, DType::F32) => (2, 0.0193, 0.0, 0.0193 / 10.0),
-            ("TPS_E", "deg", E_TPS, DType::F32) => (3, 1.0, 0.0, 0.01),
-            ("CLT", "°C", P_CLT, DType::U8) => (4, 1.0, -40.0, 0.01),
-            _ => return None,
-        };
-    conversion_matches(def, gain, offset).then_some(Binding {
-        id,
-        scale,
-        bias: 0.0,
-    })
-}
+/// One row per firmware signal, in ID order. The first four rows also name
+/// the matching `builtin_param_set` parameters. It must match the firmware.
+const CATALOG: &str = include_str!("push_v2_a2tb000n.tsv");
 
 fn conversion_matches(def: &ParamDef, gain: f64, offset: f64) -> bool {
     [0.0, 1.0, 17.0, 100.0, 251.0]
         .into_iter()
         .all(|x| (def.formula.apply(x) - (x * gain + offset)).abs() < 1e-7)
-}
-
-fn validated_catalog(text: String) -> Option<String> {
-    let text = text.replace("\r\n", "\n");
-    crate::matches_sha256(
-        text.as_bytes(),
-        "4f9afaafa913ef34e052acdd833353ff23ae4889323b1897f4bedacfd92a8650",
-    )
-    .then_some(text)
-}
-
-#[test]
-fn invalid_catalog_never_reaches_the_binding_parser() {
-    assert!(validated_catalog("id\r\n1\tbogus\r\n".into()).is_none());
-    assert!(validated_catalog(String::new()).is_none());
-}
-
-/// File name looked for in the app's settings folder.
-pub const CATALOG_FILE: &str = "push_v2_a2tb000n.tsv";
-static DEFAULT_CATALOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
-/// Use this file when `RLIVETUNER_PUSH_CATALOG` is unset. Only the app's
-/// startup calls this, before any binding lookup, so tests never depend on
-/// what is installed on the machine.
-pub fn set_default_catalog(path: std::path::PathBuf) {
-    let _ = DEFAULT_CATALOG.set(path);
-}
-
-fn read_catalog(path: &std::path::Path) -> Option<String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) => {
-            log::warn!(
-                "No expanded Push catalog: {}: {e}. Only built-in bindings available.",
-                path.display()
-            );
-            return None;
-        }
-    };
-    let verified = validated_catalog(text);
-    if verified.is_some() {
-        log::info!("expanded Push catalog: {}", path.display());
-    } else {
-        log::warn!(
-            "{} is not the supported Push catalog. Only built-in bindings available.",
-            path.display()
-        );
-    }
-    verified
-}
-
-#[test]
-fn missing_or_altered_catalog_file_is_rejected() {
-    let path = std::env::temp_dir().join(format!("rt-push-catalog-{}.tsv", std::process::id()));
-    assert!(read_catalog(&path).is_none());
-    std::fs::write(&path, "id\n1\tbogus\n").unwrap();
-    assert!(read_catalog(&path).is_none());
-    std::fs::remove_file(path).unwrap();
-}
-
-fn catalog() -> Option<&'static str> {
-    static EXTRA: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    EXTRA
-        .get_or_init(|| {
-            let path = std::env::var_os("RLIVETUNER_PUSH_CATALOG")
-                .map(std::path::PathBuf::from)
-                .or_else(|| DEFAULT_CATALOG.get().cloned())?;
-            read_catalog(&path)
-        })
-        .as_deref()
-}
-
-/// False when only the few built-in bindings can match.
-pub fn has_expanded_catalog() -> bool {
-    catalog().is_some()
 }
 
 // v1 and v2 share the same CAN IDs; only v2 is selected by the host.
@@ -137,11 +45,8 @@ pub fn binding(def: &ParamDef) -> Option<Binding> {
     if def.virtual_src {
         return None;
     }
-    let Some(catalog) = catalog() else {
-        return builtin_binding(def);
-    };
     let dtype = format!("{:?}", def.dtype);
-    for line in catalog.lines().skip(1) {
+    for line in CATALOG.lines().skip(1) {
         let c: Vec<_> = line.split('\t').collect();
         for (base, addr) in [(3, 11), (7, 13)] {
             if def.name == c[base]
