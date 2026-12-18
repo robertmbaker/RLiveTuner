@@ -19,6 +19,7 @@ mod rom;
 mod vehicles;
 
 pub use catalog::{ToolDef, tools};
+pub use ramtune::rom_edits_at_risk;
 pub(crate) use rom::{ecu_cell_addr, find_table};
 
 /// Tools that NEVER run without an explicit human confirmation, even

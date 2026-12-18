@@ -233,6 +233,20 @@ fn live_tables(session: &Session) -> bool {
         && rt.tables.iter().any(|t| t.allocated || t.pending())
 }
 
+/// Ask before RAM values replace edits made only in the ROM.
+pub(super) fn ask_replace_rom_edits(tables: &str) -> bool {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Replace your ROM edits?")
+        .set_description(format!(
+            "These tables have ROM view edits that the ECU RAM copy does not have:\n\n{tables}\n\n\
+             Replace them with the RAM values? To keep them, choose No and use Save as first."
+        ))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        == rfd::MessageDialogResult::Yes
+}
+
 // Exclusive creation protects the baseline and prior tuning revisions.
 fn save_revision(source: &Path, image: &[u8]) -> Result<PathBuf, String> {
     let source = std::path::absolute(source).map_err(|e| e.to_string())?;
@@ -252,6 +266,28 @@ fn save_revision(source: &Path, image: &[u8]) -> Result<PathBuf, String> {
 }
 
 impl RtApp {
+    /// Run a RAM → ROM copy tool; `ask` decides when ROM edits would be lost.
+    pub(super) fn copy_ram(
+        &self,
+        tool: &str,
+        mut args: Value,
+        ask: impl FnOnce(&str) -> bool,
+    ) -> Result<Value, String> {
+        let result = registry::call(&self.session, tool, &args, "ui");
+        let Some(tables) = result
+            .as_ref()
+            .err()
+            .and_then(|e| registry::rom_edits_at_risk(e))
+        else {
+            return result;
+        };
+        if !ask(tables) {
+            return Err("Canceled. Your ROM edits were kept and nothing was copied.".into());
+        }
+        args["replace_rom_edits"] = json!(true);
+        registry::call(&self.session, tool, &args, "ui")
+    }
+
     pub(super) fn confirm_end_session(&self) -> bool {
         if self.flash_backup.busy() {
             return false;
@@ -487,12 +523,8 @@ impl RtApp {
             {
                 return Err("Finish pending RAM operations and refresh the tables.".into());
             }
-            registry::call(
-                &self.session,
-                "commit_live_tune_to_rom",
-                &json!({"require_complete":true}),
-                "ui",
-            )?;
+            let args = json!({"require_complete":true});
+            self.copy_ram("commit_live_tune_to_rom", args, ask_replace_rom_edits)?;
         }
         let now = self.session.worker.status.load_full();
         if now.ecu_id != st.ecu_id || self.workflow.mode(&self.session, &now) != Some(live) {

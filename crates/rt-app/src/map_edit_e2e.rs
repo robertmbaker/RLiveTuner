@@ -483,6 +483,35 @@ fn loading_to_ram_switches_the_view_and_marks_the_copy_in_use() {
 }
 
 #[test]
+fn copying_ram_asks_before_replacing_rom_edits() {
+    let (app, root) = mock_ecu("ask");
+    let name = json!({"name":"T"});
+    registry::call(&app.session, "ramtune_load_table", &name, "ui").unwrap();
+    staged(&app);
+    let cells = || app.grid_snapshot(0).unwrap().cell_eng;
+    let copy = |ask: &dyn Fn(&str) -> bool| {
+        app.copy_ram("copy_ram_table_to_rom", name.clone(), |tables| ask(tables))
+    };
+    copy(&|_| panic!("nothing to lose")).unwrap();
+    let edit = json!({"name":"T","x":0,"y":0,"value":50});
+    registry::call(&app.session, "edit_map_cell", &edit, "ui").unwrap();
+    let asked = |tables: &str| assert_eq!(tables, "T (1 cell)");
+    let error = copy(&|t| {
+        asked(t);
+        false
+    });
+    assert!(error.unwrap_err().contains("kept"));
+    assert_eq!(cells(), [50., 100., 100., 100.]);
+    copy(&|t| {
+        asked(t);
+        true
+    })
+    .unwrap();
+    assert_eq!(cells(), [100.; 4]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn failed_load_to_ram_stays_on_the_rom() {
     let (mut app, root) = mock_ecu("load-fail");
     let (tx, rx) = std::sync::mpsc::channel();

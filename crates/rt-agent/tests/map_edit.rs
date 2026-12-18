@@ -223,6 +223,65 @@ fn rom_edits_leave_a_loaded_ram_copy_alone() {
 }
 
 #[test]
+fn copying_ram_refuses_to_lose_rom_only_edits() {
+    let f = Fixture::new("lost");
+    let set = |target: &str, x: u8, value: u32| {
+        f.edit(target, json!({"op":"set","value":value,"cells":[[x,0]]}))
+            .unwrap();
+        if target == "ram" {
+            f.ram_raw(); // wait for the worker to publish the edit
+        }
+    };
+    let copy = |tool: &str| f.call(tool, json!({"name":"T"}));
+    set("rom", 0, 60); // before loading: the RAM copy starts with it
+    f.s.connect("mock").unwrap();
+    let t0 = Instant::now();
+    while !f.s.worker.status.load().connected {
+        assert!(t0.elapsed() < Duration::from_secs(5), "mock connect");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    f.call("ramtune_load_table", json!({"name":"T"})).unwrap();
+    assert_eq!(f.ram_raw()[0], 120);
+    // repeated tune-and-copy rounds never ask
+    for value in [61, 62] {
+        set("ram", 0, value);
+        copy("copy_ram_table_to_rom").unwrap();
+        assert_eq!(f.rom_raw()[0], value as u16 * 2);
+    }
+    // edits made only in the ROM stop both tools before anything is copied
+    set("ram", 0, 70);
+    set("rom", 1, 80);
+    set("rom", 2, 90);
+    let before = f.rom_raw();
+    for tool in ["copy_ram_table_to_rom", "commit_live_tune_to_rom"] {
+        let error = copy(tool).unwrap_err();
+        assert_eq!(registry::rom_edits_at_risk(&error), Some("T (2 cells)"));
+        assert_eq!(f.rom_raw(), before, "{tool}");
+    }
+    // an undone edit and one RAM also holds are not at risk
+    f.edit("rom", json!({"op":"revert","cells":[[2,0]]})).unwrap();
+    set("ram", 1, 80);
+    copy("copy_ram_table_to_rom").unwrap();
+    // neither is one sent to RAM with a whole-table revert, then tuned
+    set("rom", 1, 85);
+    f.edit("ram", json!({"op":"revert","rect":{"x0":0,"y0":0,"x1":2,"y1":1}}))
+        .unwrap();
+    f.ram_raw();
+    set("ram", 1, 86);
+    copy("commit_live_tune_to_rom").unwrap();
+    assert_eq!(f.rom_raw()[1], 172);
+    // accepting the loss copies the RAM values
+    for tool in ["copy_ram_table_to_rom", "commit_live_tune_to_rom"] {
+        set("rom", 1, 99);
+        copy(tool).unwrap_err();
+        f.call(tool, json!({"name":"T","replace_rom_edits":true}))
+            .unwrap();
+        assert_eq!(f.rom_raw(), f.ram_raw());
+    }
+    assert_eq!(registry::rom_edits_at_risk("no ROM open"), None);
+}
+
+#[test]
 fn bad_requests_change_nothing() {
     let f = Fixture::new("bad");
     for args in [

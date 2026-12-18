@@ -191,9 +191,9 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "copy_ram_table_to_rom",
-            desc: "single-op RAM->ROM copy: pull the ECU window and bake ONE table's live bytes into the ROM model; save_rom to persist",
+            desc: "single-op RAM->ROM copy: pull the ECU window and bake ONE table's live bytes into the ROM model; save_rom to persist. Refuses when it would lose cells edited only in the ROM, unless replace_rom_edits is true (ask the user first)",
             action: true,
-            schema: json!({"type":"object","properties":{"name":{"type":"string"},"pull":{"type":"boolean"},"wait_ms":{"type":"integer"}},"required":["name"]}),
+            schema: json!({"type":"object","properties":{"name":{"type":"string"},"pull":{"type":"boolean"},"wait_ms":{"type":"integer"},"replace_rom_edits":{"type":"boolean"}},"required":["name"]}),
         },
         T {
             name: "save_rom",
@@ -275,9 +275,9 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "commit_live_tune_to_rom",
-            desc: "bake the ECU's live RAM table bytes into the open ROM image (the live-tune end step); then save_rom to a NEW file for flashing",
+            desc: "bake the ECU's live RAM table bytes into the open ROM image (the live-tune end step); then save_rom to a NEW file for flashing. Refuses when it would lose cells edited only in the ROM, unless replace_rom_edits is true (ask the user first)",
             action: true,
-            schema: json!({"type":"object","properties":{"pull":{"type":"boolean"},"wait_ms":{"type":"integer"}}}),
+            schema: json!({"type":"object","properties":{"pull":{"type":"boolean"},"wait_ms":{"type":"integer"},"replace_rom_edits":{"type":"boolean"}}}),
         },
         T {
             name: "get_marker_trigger",

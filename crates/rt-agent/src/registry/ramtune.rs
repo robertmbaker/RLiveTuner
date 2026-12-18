@@ -113,6 +113,27 @@ pub(super) fn ramtune_pull(s: &Session) -> Result<Value, String> {
               "note": "poll tune_state; pull_seq increments on success"}))
 }
 
+const EDITS_LOST: &str = "ROM edits would be lost: ";
+const ASK_FIRST: &str = ". Nothing was copied. Ask the user, then repeat with replace_rom_edits=true to replace them with the RAM values";
+
+/// Stop before RAM values replace cells edited only in the ROM, unless the
+/// caller has accepted that.
+fn check_rom_edits(args: &Value, lost: &[(String, usize)]) -> Result<(), String> {
+    if lost.is_empty() || args["replace_rom_edits"].as_bool() == Some(true) {
+        return Ok(());
+    }
+    let tables: Vec<_> = lost
+        .iter()
+        .map(|(name, n)| format!("{name} ({n} {})", if *n == 1 { "cell" } else { "cells" }))
+        .collect();
+    Err(format!("{EDITS_LOST}{}{ASK_FIRST}", tables.join(", ")))
+}
+
+/// The tables named by an error from `check_rom_edits`.
+pub fn rom_edits_at_risk(error: &str) -> Option<&str> {
+    error.strip_prefix(EDITS_LOST)?.strip_suffix(ASK_FIRST)
+}
+
 /// The end-state of a live tune: bake the ECU's current RAM table
 /// bytes into the open ROM image, then save_rom to a NEW file and
 /// review the saved image before flashing.
@@ -135,6 +156,7 @@ pub(super) fn commit_live_tune_to_rom(s: &Session, args: &Value) -> Result<Value
     let mut g = s.rom.lock().unwrap();
     let rs = g.as_mut().ok_or("no ROM open (use open_rom)")?;
     let mut updates = Vec::new();
+    let mut lost = Vec::new();
     let mut committed = Vec::new();
     let mut in_sync = Vec::new();
     let mut not_in_defs = Vec::new();
@@ -169,6 +191,10 @@ pub(super) fn commit_live_tune_to_rom(s: &Session, args: &Value) -> Result<Value
             }));
             continue;
         };
+        let n = rs.doc.edits_lost_to_ram(td, &live);
+        if n > 0 {
+            lost.push((td.name.trim().to_string(), n));
+        }
         updates.push((
             td.name.trim().to_string(),
             td.addr.unwrap(),
@@ -182,6 +208,7 @@ pub(super) fn commit_live_tune_to_rom(s: &Session, args: &Value) -> Result<Value
             not_in_defs.len()
         ));
     }
+    check_rom_edits(args, &lost)?;
     for (name, offset, rom_addr, live) in updates {
         let changed = rs.doc.set_bytes(offset, &live).map_err(|e| e.to_string())?;
         if changed == 0 {
@@ -236,6 +263,10 @@ pub(super) fn copy_ram_table_to_rom(s: &Session, args: &Value) -> Result<Value, 
         ));
     }
     let a = t.addr.ok_or("table has no ROM address to write back to")?;
+    let n = rs.doc.edits_lost_to_ram(t, &live);
+    if n > 0 {
+        check_rom_edits(args, &[(tname.clone(), n)])?;
+    }
     let changed = rs.doc.set_bytes(a, &live).map_err(|e| e.to_string())?;
     Ok(
         json!({"table": tname, "bytes_changed": changed, "edited_total": rs.doc.edited.len(),

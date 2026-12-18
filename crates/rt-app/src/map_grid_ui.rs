@@ -553,8 +553,11 @@ impl RtApp {
 
     fn copy_ram_to_rom(&mut self, gd: &Grid) {
         let args = json!({"name": gd.name});
-        self.editor_note = match registry::call(&self.session, "copy_ram_table_to_rom", &args, "ui")
-        {
+        self.editor_note = match self.copy_ram(
+            "copy_ram_table_to_rom",
+            args,
+            super::tuning_workflow::ask_replace_rom_edits,
+        ) {
             Ok(v) => format!(
                 "{}: {} byte(s) copied ECU RAM → ROM model — Save ROM to persist",
                 gd.name,

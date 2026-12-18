@@ -184,16 +184,20 @@ fn commit_live_tune_bakes_ecu_ram_into_rom() {
             .any(|t| t["name"] == name.as_str() && t["active"] == true)
     });
 
-    // live tune through the normal editor path (doc edit + RAM push)
+    // live tune the RAM copy; the ROM model stays as it is
     let r1 = registry::call(&s, "get_rom_table", &json!({"name": &name}), "ui").expect("get");
     let orig = r1["cells"][0][0].as_f64().unwrap();
     registry::call(
         &s,
-        "edit_map_cell",
-        &json!({"name": &name, "x": 0, "y": 0, "value": orig + 1.0}),
+        "edit_map_cells",
+        &json!({"name": &name, "op": "set", "target": "ram", "cells": [[0, 0]], "value": orig + 1.0}),
         "ui",
     )
-    .expect("edit_map_cell");
+    .expect("edit_map_cells");
+    let (reply, recv) = std::sync::mpsc::channel();
+    s.command(rt_comms::worker::WorkerCommand::RamTuneBarrier { reply });
+    recv.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("edit applied");
     wait(&|v| {
         v["ram_tune"]["tables"]
             .as_array()

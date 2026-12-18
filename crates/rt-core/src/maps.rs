@@ -137,6 +137,9 @@ pub struct RomDoc {
     pub orig: Vec<u8>,
     /// file offsets of bytes changed this session
     pub edited: HashSet<u32>,
+    /// cells and breakpoints edited here that the table's ECU RAM copy has
+    /// not held: copying RAM over them would lose the edit
+    rom_only: HashSet<u32>,
 }
 
 impl RomDoc {
@@ -166,6 +169,7 @@ impl RomDoc {
             image,
             orig,
             edited: HashSet::new(),
+            rom_only: HashSet::new(),
         })
     }
 
@@ -1775,6 +1779,7 @@ impl RomDoc {
             return Err(Error::Parse(format!("write at {off:#x} outside image")));
         }
         self.edited.insert(off);
+        self.rom_only.insert(off);
         Ok(())
     }
 
@@ -1800,7 +1805,9 @@ impl RomDoc {
                 let orig = self.orig.clone();
                 self.image[i..i + len].copy_from_slice(&orig[i..i + len]);
             }
-            self.edited.retain(|x| *x < a || *x >= a + len as u32);
+            let outside = |x: &u32| *x < a || *x >= a + len as u32;
+            self.edited.retain(outside);
+            self.rom_only.retain(outside);
         }
     }
 
@@ -1820,7 +1827,45 @@ impl RomDoc {
         }
         self.image[i..i + n].copy_from_slice(&self.orig[i..i + n]);
         self.edited.retain(|x| *x < off || *x >= off + n as u32);
+        self.rom_only.remove(&off);
         true
+    }
+
+    /// Offsets of edited cells the RAM copy has not held, split by whether
+    /// `ram` (the table's cell bytes in ECU RAM) holds the same value now.
+    fn rom_only_cells(&self, def: &TableDef, ram: &[u8], same: bool) -> Vec<u32> {
+        let (Some(a), n) = (def.addr, def.st.size()) else {
+            return Vec::new();
+        };
+        ram.chunks_exact(n)
+            .enumerate()
+            .map(|(i, bytes)| (a + (i * n) as u32, bytes))
+            .filter(|(off, bytes)| {
+                self.rom_only.contains(off) && (self.get(*off, n) == Some(*bytes)) == same
+            })
+            .map(|(off, _)| off)
+            .collect()
+    }
+
+    /// The table's RAM copy holds `ram`: edits it already carries are safe
+    /// to overwrite with later RAM values.
+    pub fn note_ram_copy(&mut self, def: &TableDef, ram: &[u8]) {
+        for off in self.rom_only_cells(def, ram, true) {
+            self.rom_only.remove(&off);
+        }
+    }
+
+    /// How many cells edited in the ROM would be lost by copying `ram` over
+    /// the table. Cells edited back to their original value do not count.
+    pub fn edits_lost_to_ram(&self, def: &TableDef, ram: &[u8]) -> usize {
+        let n = def.st.size();
+        self.rom_only_cells(def, ram, false)
+            .into_iter()
+            .filter(|off| {
+                let i = *off as usize;
+                self.orig.get(i..i + n) != self.get(*off, n)
+            })
+            .count()
     }
 
     /// Overwrite a raw byte range in the image (offsets are
@@ -1837,6 +1882,8 @@ impl RomDoc {
                 self.image.len()
             )));
         }
+        self.rom_only
+            .retain(|x| !(start..end).contains(&(*x as usize)));
         let mut changed = 0usize;
         for (i, b) in bytes.iter().enumerate() {
             let p = start + i;
@@ -1949,6 +1996,7 @@ mod tests {
             image: vec![7u8; 40],
             orig: vec![],
             edited: HashSet::new(),
+            rom_only: HashSet::new(),
         };
         let text = String::from_utf8(doc.to_ihex()).unwrap();
         let (origin, img, style) = parse_ihex(&text).unwrap();
@@ -2023,6 +2071,7 @@ mod tests {
             image: vec![0u8; 0x2100],
             orig: vec![],
             edited: HashSet::new(),
+            rom_only: HashSet::new(),
         };
         doc.image[0x2000..0x2008].copy_from_slice(b"MAINXBIN");
         for (i, v) in [100u8, 110, 120, 130].iter().enumerate() {

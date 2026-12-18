@@ -318,6 +318,12 @@ fn edit_ram(
         .as_ref()
         .or(entry.live.as_ref())
         .ok_or_else(|| format!("{tname} has no staged/live bytes on the ECU"))?;
+    if !entry.modified {
+        // remember which ROM edits this copy already carries, before it moves on
+        if let Some(rs) = s.rom.lock().unwrap().as_mut() {
+            rs.doc.note_ram_copy(&t, base);
+        }
+    }
     let cells = ram_cells(edit, sel, &t, scale, rom_bytes.as_deref(), base)?;
     if cells.is_empty() {
         return Err("op produced no writable cells (check value / scale conversion)".into());

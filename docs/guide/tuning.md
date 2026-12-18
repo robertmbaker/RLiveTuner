@@ -91,7 +91,7 @@ Finish pending edits and stop logging. Choose the action that matches what you w
 | **Capture RAM to file** below the RAM tree | Saves a separate revision without programming the ECU. |
 | **Capture RAM & review write** at the top of the Editor | Refreshes allocated tables, merges live cell bytes into the edited image and stages a numbered binary beside the source for review. |
 
-Copying or capturing RAM replaces the cells of those tables in the open ROM, including any changes you made in ROM view.
+Copying or capturing RAM replaces the cells of those tables in the open ROM, including any changes you made in ROM view. If that would lose ROM edits the RAM copy never had, the app lists the tables and asks first. Choose **No** to stop and keep them.
 
 A pending operation or unmatched live table blocks capture. Check the resulting file, including any ROM-only axis edits.
 
