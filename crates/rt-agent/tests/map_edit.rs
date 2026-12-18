@@ -97,6 +97,10 @@ fn raw(b: &[u8]) -> Vec<u16> {
         .collect()
 }
 
+fn changed(want: [u16; 6]) -> usize {
+    want.iter().zip(CELLS).filter(|(a, b)| **a != *b).count()
+}
+
 fn cases() -> Vec<(Value, [u16; 6])> {
     let row0 = json!({"x0":0,"y0":0,"x1":2,"y1":0});
     let low = json!({"x0":2,"y0":1,"x1":2,"y1":1});
@@ -104,9 +108,13 @@ fn cases() -> Vec<(Value, [u16; 6])> {
         // raw steps move the stored value by one, whatever the scaling
         (json!({"op":"increment_raw","rect":row0}), [101, 201, 301, 400, 60000, 1]),
         (json!({"op":"decrement_raw","rect":row0}), [99, 199, 299, 400, 60000, 1]),
+        (json!({"op":"increment_finest","rect":row0}), [101, 201, 301, 400, 60000, 1]),
+        (json!({"op":"decrement_finest","rect":row0}), [99, 199, 299, 400, 60000, 1]),
         // engineering steps go through the conversion
         (json!({"op":"increment","rect":row0}), [102, 202, 302, 400, 60000, 1]),
         (json!({"op":"decrement","rect":row0}), [98, 198, 298, 400, 60000, 1]),
+        // a step below the storage resolution rounds back to the same value
+        (json!({"op":"add","value":0.1,"rect":row0}), [100, 200, 300, 400, 60000, 1]),
         // out-of-range results stop at the storage limit
         (json!({"op":"multiply","value":1.2,"cells":[[1,1]]}), [100, 200, 300, 400, 65535, 1]),
         (json!({"op":"add","value":-5,"rect":low}), [100, 200, 300, 400, 60000, 0]),
@@ -125,6 +133,7 @@ fn rom_edits_store_expected_values_and_revert() {
     for (args, want) in cases() {
         let out = f.edit("rom", args.clone()).unwrap();
         assert_eq!(f.rom_raw(), want, "{args}");
+        assert_eq!(out["changed"], changed(want), "{args}");
         let first = &out["sample"][0];
         let i = (first["y"].as_u64().unwrap() * 3 + first["x"].as_u64().unwrap()) as usize;
         assert_eq!(first["new"], want[i] as f64 / 2.0, "{args}");
@@ -140,12 +149,53 @@ fn ram_edits_match_rom_edits_and_leave_the_rom_alone() {
     let f = Fixture::new("ram");
     f.load_ram();
     for (args, want) in cases() {
-        f.edit("ram", args.clone()).unwrap();
+        let out = f.edit("ram", args.clone()).unwrap();
         assert_eq!(f.ram_raw(), want, "{args}");
+        assert_eq!(out["changed"], changed(want), "{args}");
         f.edit("ram", json!({"op":"revert","rect":{"x0":0,"y0":0,"x1":2,"y1":1}}))
             .unwrap();
         assert_eq!(f.ram_raw(), CELLS);
     }
+    assert_eq!(f.rom_raw(), CELLS);
+}
+
+#[test]
+fn finest_follows_the_displayed_value_not_the_stored_one() {
+    let f = Fixture::new("finest");
+    let scale = |expr: &str, to_byte: &str| {
+        let mut g = f.s.rom.lock().unwrap();
+        let rs = g.as_mut().unwrap();
+        let sc = &mut rs.store.roms[rs.rom_def_idx].tables[0].scalings[0];
+        (sc.expr, sc.to_byte) = (expr.into(), to_byte.into());
+    };
+    let all = json!({"x0":0,"y0":0,"x1":2,"y1":1});
+    // displayed values fall as stored values rise: "up" must store less, and
+    // the last cell cannot go up because 1/0 has no value
+    scale("10000/x", "10000/x");
+    f.edit("rom", json!({"op":"increment_finest","rect":all})).unwrap();
+    assert_eq!(f.rom_raw(), [99, 199, 299, 399, 59999, 1]);
+    f.edit("rom", json!({"op":"revert","rect":all})).unwrap();
+    f.edit("rom", json!({"op":"decrement_finest","rect":all})).unwrap();
+    assert_eq!(f.rom_raw(), [101, 201, 301, 401, 60001, 2]);
+    // at the storage limit nothing wraps around
+    scale("x", "x");
+    f.edit("rom", json!({"op":"set","value":0,"rect":all})).unwrap();
+    let out = f.edit("rom", json!({"op":"decrement_finest","rect":all})).unwrap();
+    assert_eq!((f.rom_raw(), &out["changed"]), (vec![0; 6], &json!(0)));
+}
+
+#[test]
+fn quick_ram_edits_build_on_each_other() {
+    let f = Fixture::new("quick");
+    f.load_ram();
+    // queued without waiting for the worker to publish the previous result
+    for _ in 0..20 {
+        f.edit("ram", json!({"op":"increment_raw","cells":[[0,0]]}))
+            .unwrap();
+        f.edit("ram", json!({"op":"add","value":-1,"cells":[[1,0]]}))
+            .unwrap();
+    }
+    assert_eq!(f.ram_raw(), [120, 160, 300, 400, 60000, 1]);
     assert_eq!(f.rom_raw(), CELLS);
 }
 

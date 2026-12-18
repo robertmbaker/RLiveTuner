@@ -19,6 +19,7 @@ use rt_core::security::KEYMAT_A2TB000N_CAN;
 use rt_core::snapshot::{RamTableStatus, RamTuneSnapshot, WorkerStatus};
 use rt_core::ssm::{NAK_INVALID_KEY, NAK_SECURITY_DENIED};
 
+use super::CellEdit;
 use super::link::{probe_merpmod, record_identity};
 use crate::livatune::{
     ACTIVE_BIT, DEFAULT_END_ADDR, DEFAULT_START_ADDR, LiveTuneState, MerpModLiveTune, RamTable,
@@ -68,9 +69,9 @@ pub(super) enum RtOp {
         rom_addr: u32,
         bytes: Vec<u8>,
     },
-    PatchCells {
+    EditCells {
         rom_addr: u32,
-        patches: Vec<(usize, Vec<u8>)>,
+        edit: CellEdit,
     },
 }
 
@@ -315,20 +316,24 @@ pub(super) fn ramtune_handle(
                 st.security_unlocked = true;
             }
         }
-        RtOp::PatchCells { rom_addr, patches } => {
-            // splice into the CURRENT staged copy (not a stale caller
+        RtOp::EditCells { rom_addr, edit } => {
+            // computed from the CURRENT staged copy (not a stale caller
             // snapshot): read-modify-write on the bus thread
             let Some(mut base) = l.table_bytes(rom_addr).map(|b| b.to_vec()) else {
                 rt.last_error = Some(format!("table 0x{rom_addr:X} is not registered"));
                 ramtune_publish(l, names, rt);
                 return;
             };
-            for (off, bytes) in patches {
-                if off + bytes.len() <= base.len() {
-                    base[off..off + bytes.len()].copy_from_slice(&bytes);
+            let edited = edit(&base).map(|patches| {
+                for (off, bytes) in patches {
+                    if off + bytes.len() <= base.len() {
+                        base[off..off + bytes.len()].copy_from_slice(&bytes);
+                    }
                 }
-            }
-            if let Err(e) = l.set_table_bytes(rom_addr, &base) {
+            });
+            if let Err(e) = edited {
+                rt.last_error = Some(format!("edit cells: {e}"));
+            } else if let Err(e) = l.set_table_bytes(rom_addr, &base) {
                 rt.last_error = Some(format!("stage bytes: {e}"));
             } else if let Err(e) = ramtune_push(client, l) {
                 rt.last_error = Some(format!("push: {e}"));

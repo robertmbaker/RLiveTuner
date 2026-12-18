@@ -141,12 +141,16 @@ pub struct RtApp {
     /// per-table grid data source: false = ROM image, true = live ECU RAM
     grid_ram: std::collections::HashMap<usize, bool>,
     surfaces: std::collections::HashMap<usize, map_surface::View>,
-    /// tables currently loading into ECU RAM (keyed by 24-bit ECU table addr):
+    /// tables currently loading into ECU RAM (keyed by 24-bit ECU table addr,
+    /// with the table index to switch to RAM view when it arrives):
     /// holds the FIFO barrier receiver queued right after RamTuneAllocate so
     /// the spinner clears as soon as the worker finishes (success or error)
     ram_loading: std::collections::HashMap<
         u32,
-        std::sync::mpsc::Receiver<rt_core::snapshot::RamTuneSnapshot>,
+        (
+            usize,
+            std::sync::mpsc::Receiver<rt_core::snapshot::RamTuneSnapshot>,
+        ),
     >,
     /// Detect reconnects and adapter swaps even if no disconnected frame is drawn.
     ram_connection_epoch: Option<u64>,
@@ -156,13 +160,16 @@ pub struct RtApp {
     sel: std::collections::HashMap<usize, (usize, usize, usize, usize)>,
     /// anchor for shift-extend selection
     sel_anchor: std::collections::HashMap<usize, (usize, usize)>,
-    /// operand for the toolbar Set / Add / Multiply buttons
+    /// toolbar operation (set / add / multiply) and its operand
+    op: &'static str,
     op_value: String,
     /// map tracing: follow the live cell under the current RPM/load cursor
     tracing: bool,
-    trace_step: String,
-    /// last map-tracing cursor cell (highlighted while tracing)
-    trace_cell: Option<(usize, usize)>,
+    /// -/+ and trace step per (table, scale): engineering units or "Finest"
+    edit_step: std::collections::HashMap<(usize, usize), String>,
+    /// live map-tracing cursor (row, column) per table; no entry while its
+    /// axes have no current reading
+    trace_cells: std::collections::HashMap<usize, (usize, usize)>,
     /// tables popped open in their own OS windows (table indices)
     open_maps: Vec<usize>,
 
@@ -348,10 +355,11 @@ impl RtApp {
             ram_sync_rx: None,
             sel: Default::default(),
             sel_anchor: Default::default(),
+            op: "set",
             op_value: String::new(),
             tracing: false,
-            trace_step: "1".into(),
-            trace_cell: None,
+            edit_step: Default::default(),
+            trace_cells: Default::default(),
             open_maps: Vec::new(),
 
             main_placement: Default::default(),

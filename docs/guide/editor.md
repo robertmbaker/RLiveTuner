@@ -17,9 +17,9 @@ Select a table to open its own resizable window. You can keep several maps visib
 For tables with at least two rows and two columns, choose **3D Surface** to inspect the surface. Height and color use the current scaling and ROM or staged RAM values. Rows and columns are evenly spaced even when breakpoints vary. Drag to rotate, scroll to zoom and hover over a point to read its breakpoints and value. **Reset view** restores the camera. Choose **Grid** to edit or trace.
 
 1. For offline practice, disconnect hardware and work on a copy. Select a cell, enter a value and commit with Enter, Tab or a click outside the field.
-2. Shift-click a second cell to extend a rectangular selection. Inspect the coordinates and selected dimensions.
+2. Shift-click a second cell to extend a rectangular selection. Inspect the selected dimensions below the grid.
 
-   The blue outline spans four columns and three rows. Check that the selection reads `sel 4x3` before applying an operation to all 12 cells. This practice table uses synthetic raw values.
+   The blue outline spans four columns and three rows. Check that the line below the grid reads `12 cells selected (4x3)` before applying an operation to all 12 cells. This practice table uses synthetic raw values.
 
    ![Demo fuel table with a rectangular selection from coordinates (2,2) to (5,4).](images/editor-selection.png)
 3. Choose the operation in the table below. Review the resulting grid. Editable axis headers change the breakpoints used to interpret entire rows or columns.
@@ -27,19 +27,19 @@ For tables with at least two rows and two columns, choose **3D Surface** to insp
 
 | Control | Effect |
 | --- | --- |
-| **Inc / Dec** | Add or subtract one engineering unit |
-| **Inc raw / Dec raw** | Change the stored number by one least-significant step |
-| **Set / Add / Mul** | Use the entered value as a replacement, offset or multiplier |
-| **Interp ↔ / ↕** | Fill rows or columns from surrounding cells |
-| **Interp 2D** | Blend a selected area from its corners, or average orthogonal neighbors for one cell |
-| **Revert** | Restore selected ROM cells from the original image, or RAM-view cells from ROM values |
-| **Revert table** | Revert the table in the ROM model. Check live RAM separately |
+| **− / +** | Lower or raise the selected cells by the step between the buttons, in engineering units |
+| **Step ▼** | Choose a step, or type one in the box. **Finest** moves each cell by the smallest amount the table can store. Each table starts with a step that suits its values and keeps your choice until you open another ROM. Trace uses the same step |
+| **Set to / Add / Multiply by** | Choose the operation, enter a value, then choose **Apply** or press Enter |
+| **Blend ▼ → Row / Column** | Fill rows or columns from surrounding cells |
+| **Blend ▼ → Area** | Blend a selected area from its corners, or average orthogonal neighbors for one cell |
+| **Revert ▼ → Selected cells** | Restore selected ROM cells from the original image, or RAM-view cells from ROM values |
+| **Revert ▼ → Whole table** | Do the same for every cell. In ROM view this also restores the axes |
 
 **Save ROM** and Ctrl+S normally write the current source path. For an ECU backup ending in `.ecu-flash.bin`, the app asks for a new path. Keep an untouched baseline for other files too. **Close** removes the open model. Save any work you need first.
 
 ## Trace a table
 
-Log parameters that match the axis names and select **Trace**. The cursor follows the current operating cell. If there is no cursor, check both axis channels and live sampling. The step field, arrow keys and triangle controls can **edit** the traced cell. They are not just navigation. Avoid unintended changes by checking the ROM/RAM view and active status first.
+Log parameters that match the axis names and select **Trace**. The cursor follows the current operating cell. If there is no cursor, check both axis channels and live sampling. The arrow keys and triangle controls change the traced cell by the table’s **Step**. They **edit** the table, not just move the cursor. Avoid unintended changes by checking the ROM/RAM view and active status first.
 
 ![Trace enabled with a warning that neither axis matches a live logging parameter.](images/editor-trace.png)
 

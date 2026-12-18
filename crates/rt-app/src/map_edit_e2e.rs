@@ -115,7 +115,7 @@ fn single_click_opens_only_a_separate_map() {
     let labels = frame(&mut app, vec![]);
     assert_eq!(app.open_maps, vec![0]);
     assert!(popup.get());
-    assert!(!labels.iter().any(|(s, _)| s == "20" || s == "Revert table"));
+    assert!(!labels.iter().any(|(s, _)| s == "20" || s == "Revert ▼"));
     click(&mut app, pos, frame);
     assert_eq!(app.open_maps, vec![0]);
     std::fs::remove_dir_all(root).unwrap();
@@ -201,6 +201,331 @@ fn click_type_and_commit_map_cell_across_repaints() {
     std::fs::remove_dir_all(root).unwrap();
 }
 #[test]
+fn step_menu_sets_the_nudge_and_trace_step() {
+    let (mut app, root) = fixture("step");
+    let ctx = Context::default();
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let frame = |app: &mut RtApp, events| {
+        labels(&paint(&ctx, egui::vec2(1360., 960.), events, |ui| {
+            let grid = app.grid_snapshot(0).unwrap();
+            app.map_grid(ui, &grid);
+        }))
+    };
+    let press = |app: &mut RtApp, label: &str| {
+        frame(app, vec![]);
+        let labels = frame(app, vec![]);
+        let pos = labels.iter().find(|(s, _)| s == label).expect(label).1;
+        click(app, pos, frame);
+        frame(app, vec![]);
+    };
+    let cell = |app: &RtApp| app.grid_snapshot(0).unwrap().cell_txt[0].clone();
+    app.sel.insert(0, (0, 0, 0, 0));
+    for (place, button, expected) in [
+        (None, "+", "22"), // starts at Finest: this table stores steps of 2
+        (Some("10"), "+", "32"),
+        (None, "−", "22"),
+        (Some("Finest"), "−", "20"),
+        (Some("10"), "+", "30"),
+    ] {
+        if let Some(place) = place {
+            press(&mut app, "Step ▼");
+            press(&mut app, place);
+        }
+        press(&mut app, button);
+        assert_eq!(cell(&app), expected, "{place:?} {button}: {}", app.editor_note);
+    }
+    // a typed step below what the table stores says so
+    app.sel.insert(0, (0, 0, 0, 0));
+    let grid = app.grid_snapshot(0).unwrap();
+    app.edit_step.insert((0, 0), "0.1".into());
+    app.step_selection(&grid, 1.0);
+    assert_eq!(cell(&app), "30");
+    assert!(app.editor_note.contains("changed nothing"), "{}", app.editor_note);
+
+    app.trace_cells.insert(0, (0, 0));
+    let grid = app.grid_snapshot(0).unwrap();
+    for (step, expected) in [("4", "34"), ("", "34"), ("-4", "34"), ("inf", "34"), ("x", "34")] {
+        app.edit_step.insert((0, 0), step.into());
+        app.trace_bump(&grid, 1.0);
+        assert_eq!(cell(&app), expected, "trace step {step:?}");
+        if step != "4" {
+            app.step_selection(&grid, 1.0);
+            assert_eq!(cell(&app), expected, "+ step {step:?}");
+            assert!(app.editor_note.contains("above 0"), "{}", app.editor_note);
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn starting_step_fits_the_table() {
+    let (app, root) = fixture("default-step");
+    let mut grid = app.grid_snapshot(0).unwrap();
+    assert_eq!(grid.resolution, Some(2.0));
+    for (max, resolution, want) in [
+        (0.651, Some(0.0001), "0.01"), // VE
+        (20.0, Some(0.01), "0.1"),     // boost
+        (45.0, Some(0.35), "Finest"),  // timing stored in coarse steps
+        (100.0, Some(0.4), "1"),
+        (7000.0, Some(1.0), "100"),
+        (500_000.0, None, "100"),
+        (0.0004, None, "Finest"),
+        (0.0, Some(1.0), "Finest"),
+        (f64::NAN, Some(1.0), "Finest"),
+    ] {
+        grid.cell_eng = vec![-max / 2.0, max];
+        grid.resolution = resolution;
+        assert_eq!(super::map_grid_ui::default_step(&grid), want, "{max} {resolution:?}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn toolbar_applies_blends_and_reverts() {
+    let (mut app, root) = fixture("toolbar");
+    let ctx = Context::default();
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let frame = |app: &mut RtApp, events| {
+        labels(&paint(&ctx, egui::vec2(1360., 960.), events, |ui| {
+            let grid = app.grid_snapshot(1).unwrap();
+            app.map_grid(ui, &grid);
+        }))
+    };
+    let press = |app: &mut RtApp, label: &str| {
+        frame(app, vec![]);
+        let labels = frame(app, vec![]);
+        let pos = labels.iter().find(|(s, _)| s == label).expect(label).1;
+        click(app, pos, frame);
+        frame(app, vec![]);
+    };
+    let cells = |app: &RtApp| app.grid_snapshot(1).unwrap().cell_eng;
+    assert_eq!(cells(&app), [20., 40., 60., 80.]);
+    app.sel.insert(1, (0, 0, 0, 1));
+    app.op_value = "10".into();
+    press(&mut app, "Apply");
+    assert_eq!(cells(&app), [10., 10., 60., 80.]);
+    press(&mut app, "Set to");
+    press(&mut app, "Multiply by");
+    app.op_value = "2".into();
+    press(&mut app, "Apply");
+    assert_eq!(cells(&app), [20., 20., 60., 80.]);
+    press(&mut app, "Revert ▼");
+    press(&mut app, "Selected cells");
+    assert_eq!(cells(&app), [20., 40., 60., 80.]);
+    app.sel.insert(1, (0, 0, 0, 0));
+    press(&mut app, "Blend ▼");
+    press(&mut app, "Area"); // average of the right and lower neighbours
+    assert_eq!(cells(&app), [50., 40., 60., 80.]);
+    press(&mut app, "Revert ▼");
+    press(&mut app, "Whole table");
+    assert_eq!(cells(&app), [20., 40., 60., 80.]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Publish axis readings for "Test Surface" as if sampled `age` ago.
+fn publish_axes(app: &RtApp, load: f64, rpm: f64, age: std::time::Duration) {
+    *app.session.columns.lock().unwrap() =
+        vec![("Load".into(), String::new()), ("RPM".into(), String::new())];
+    let worker = &app.session.worker;
+    worker
+        .latest
+        .store(std::sync::Arc::new(rt_core::snapshot::ParamSnapshot {
+            t_micros: worker.markers.now_micros() - age.as_micros() as i64,
+            values: vec![load, rpm],
+            ..Default::default()
+        }));
+}
+
+#[test]
+fn trace_edits_only_the_live_cell_of_its_own_table() {
+    let (mut app, root) = fixture("trace");
+    let ctx = Context::default();
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let draw = |app: &mut RtApp, ti: usize, events| {
+        labels(&paint(&ctx, egui::vec2(1360., 960.), events, |ui| {
+            let grid = app.grid_snapshot(ti).unwrap();
+            app.map_grid(ui, &grid);
+        }))
+    };
+    let press_up = |app: &mut RtApp, ti: usize| {
+        draw(app, ti, vec![]);
+        let labels = draw(app, ti, vec![]);
+        let pos = labels.iter().find(|(s, _)| s == "▲").unwrap().1;
+        click(app, pos, |app, events| draw(app, ti, events));
+    };
+    let cells = |app: &RtApp, ti: usize| app.grid_snapshot(ti).unwrap().cell_txt;
+    let now = std::time::Duration::ZERO;
+    let grid = app.grid_snapshot(1).unwrap();
+    let (load, rpm) = (grid.x_eng[1], grid.y_eng[1]);
+    let (single, surface) = (cells(&app, 0), cells(&app, 1));
+    app.tracing = true;
+    app.edit_step.insert((0, 0), "2".into());
+    app.edit_step.insert((1, 0), "2".into());
+
+    // the live cell is [1,1]: only that cell moves
+    publish_axes(&app, load, rpm, now);
+    press_up(&mut app, 1);
+    let mut want = surface.clone();
+    want[3] = format!("{}", surface[3].parse::<i64>().unwrap() + 2);
+    assert_eq!(cells(&app, 1), want, "{}", app.editor_note);
+
+    // another open table has no live axes and must not borrow that cursor
+    publish_axes(&app, load, rpm, now);
+    press_up(&mut app, 0);
+    assert_eq!(cells(&app, 0), single);
+    let other = app.grid_snapshot(0).unwrap();
+    app.trace_bump(&other, 1.0);
+    assert_eq!(cells(&app, 0), single);
+
+    // unlogged (NaN) or old readings give no cursor and edit nothing
+    for (load, rpm, age) in [
+        (f64::NAN, rpm, now),
+        (load, f64::NAN, now),
+        (load, rpm, std::time::Duration::from_secs(5)),
+    ] {
+        publish_axes(&app, load, rpm, age);
+        press_up(&mut app, 1);
+        assert_eq!(cells(&app, 1), want, "{load} {rpm} {age:?}");
+        assert!(!app.trace_cells.contains_key(&1));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The 2x2 uint8 table "T" (all 100) open against a connected mock ECU.
+fn mock_ecu(tag: &str) -> (RtApp, std::path::PathBuf) {
+    use std::time::{Duration, Instant};
+
+    let root = std::env::temp_dir().join(format!("rt-map-ui-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (rom, defs) = (root.join("a.bin"), root.join("a.xml"));
+    let mut image = vec![0u8; 0x10000];
+    image[0x2000..0x2008].copy_from_slice(b"A2TBAM16");
+    image[0x3000..0x3004].fill(100);
+    std::fs::write(&rom, image).unwrap();
+    std::fs::write(&defs, r#"<rom><romid><xmlid>A2TBAM16</xmlid><internalidaddress>2000</internalidaddress><internalidstring>A2TBAM16</internalidstring></romid>
+<scaling name="raw" units="r" toexpr="x" frexpr="x" storagetype="uint8" endian="big"/>
+<table name="T" type="3D" address="3000" scaling="raw">
+<table name="X" type="X Axis" elements="2" address="2ff0" scaling="raw"/>
+<table name="Y" type="Y Axis" elements="2" address="2ff8" scaling="raw"/></table></rom>"#).unwrap();
+    let s = Session::start(30, None);
+    s.connect("mock").unwrap();
+    let t0 = Instant::now();
+    while !s.worker.status.load().connected {
+        assert!(t0.elapsed() < Duration::from_secs(5), "mock connect");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let args = json!({"rom_path":rom,"defs_path":defs});
+    registry::call(&s, "open_rom", &args, "ui").unwrap();
+    (RtApp::new(s, "mock", "editor", ""), root)
+}
+
+/// Table T's staged RAM bytes once every queued command has run.
+fn staged(app: &RtApp) -> Vec<u8> {
+    let (reply, recv) = std::sync::mpsc::channel();
+    app.session
+        .command(rt_comms::worker::WorkerCommand::RamTuneBarrier { reply });
+    let rt = recv.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let t = rt.tables.iter().find(|t| t.rom_addr == 0x3000).unwrap();
+    t.staged.clone().unwrap()
+}
+
+#[test]
+fn loading_to_ram_switches_the_view_and_marks_the_copy_in_use() {
+    let (mut app, root) = mock_ecu("load");
+    let ctx = Context::default();
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let frame = |app: &mut RtApp, events| {
+        app.poll_ram_loading();
+        labels(&paint(&ctx, egui::vec2(1360., 960.), events, |ui| {
+            let grid = app.grid_snapshot(0).unwrap();
+            app.map_grid(ui, &grid);
+        }))
+    };
+    let press = |app: &mut RtApp, label: &str| {
+        frame(app, vec![]);
+        let labels = frame(app, vec![]);
+        let pos = labels.iter().find(|(s, _)| s == label).expect(label).1;
+        click(app, pos, frame);
+        staged(app); // let the worker finish
+        frame(app, vec![]);
+    };
+    let shows = |app: &mut RtApp, want: &[&str]| {
+        let labels = frame(app, vec![]);
+        for want in want {
+            assert!(labels.iter().any(|(s, _)| s == want), "{want}: {labels:?}");
+        }
+    };
+    let from_ram = |app: &RtApp| app.grid_snapshot(0).unwrap().from_ram;
+
+    app.sel.insert(0, (0, 0, 0, 0));
+    assert!(!from_ram(&app));
+    press(&mut app, "Load to RAM");
+    assert!(app.ram_loading.is_empty(), "{}", app.editor_note);
+    assert!(from_ram(&app), "{}", app.editor_note);
+    assert!(app.sel.is_empty(), "a ROM selection must not carry over to the ECU");
+    // loaded, but the ECU still runs the ROM copy
+    shows(&mut app, &["▶ ROM", "ECU RAM", "▶ ECU is using ROM", "Run from RAM"]);
+    press(&mut app, "Run from RAM");
+    shows(&mut app, &["ROM", "▶ ECU RAM", "▶ ECU is using RAM", "Stop RAM run"]);
+
+    // edits and a whole-table revert stay in the copy on screen
+    app.sel.insert(0, (0, 0, 0, 0));
+    app.edit_step.insert((0, 0), "10".into());
+    press(&mut app, "+");
+    assert_eq!(staged(&app), [110, 100, 100, 100]);
+    press(&mut app, "Revert ▼");
+    press(&mut app, "Whole table");
+    assert_eq!(staged(&app), [100; 4]);
+    press(&mut app, "ROM");
+    assert!(!from_ram(&app));
+    assert_eq!(app.grid_snapshot(0).unwrap().cell_eng, [100.; 4]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_load_to_ram_stays_on_the_rom() {
+    let (mut app, root) = mock_ecu("load-fail");
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.track_ram_loading(0x3000, 0, rx);
+    tx.send(rt_core::snapshot::RamTuneSnapshot {
+        last_error: Some("window full".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    app.poll_ram_loading();
+    assert!(app.ram_loading.is_empty() && app.grid_ram.is_empty());
+    assert!(app.editor_note.contains("window full"), "{}", app.editor_note);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn typed_ram_values_use_the_selected_scale() {
+    let (mut app, root) = mock_ecu("scale");
+    {
+        // a second unit system: engineering = raw / 2
+        let mut g = app.session.rom.lock().unwrap();
+        let rs = g.as_mut().unwrap();
+        let t = &mut rs.store.roms[rs.rom_def_idx].tables[0];
+        let mut half = t.scalings[0].clone();
+        half.expr = "x/2".into();
+        half.to_byte = "x*2".into();
+        t.scalings.push(half);
+    }
+    let args = json!({"name":"T"});
+    registry::call(&app.session, "ramtune_load_table", &args, "ui").unwrap();
+    staged(&app);
+    app.grid_ram.insert(0, true);
+    for (scale, raw) in [(0, 60), (1, 120)] {
+        app.scale_sel.insert(0, scale);
+        let grid = app.grid_snapshot(0).unwrap();
+        assert!(grid.from_ram);
+        app.commit_cell(&grid, 0, 0, "60");
+        assert_eq!(staged(&app), [raw, 100, 100, 100], "scale {scale}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn both_scrollbars_reach_the_last_map_cell() {
     let (mut app, root) = fixture("scroll");
     let mut grid = app.grid_snapshot(0).unwrap();
@@ -226,8 +551,8 @@ fn both_scrollbars_reach_the_last_map_cell() {
         .filter_map(|cs| match &cs.shape {
             Shape::Rect(r)
                 if r.rect.width().min(r.rect.height()) < 12.
-                    && r.rect.right() > size.x - 15.
-                    && r.rect.bottom() > size.y - 15. =>
+                    && r.rect.right() > size.x - 30.
+                    && r.rect.bottom() > size.y - 45. =>
             {
                 Some(r.rect)
             }
@@ -283,7 +608,7 @@ fn surface_switch_commits_draft_and_displays_scaled_values() {
     assert_eq!(app.grid_snapshot(1).unwrap().cell_eng, [32., 40., 60., 80.]);
     let surface = frame(&mut app, vec![]);
     assert!(surface.iter().any(|(s, _)| s == "80 psi"));
-    assert!(!surface.iter().any(|(s, _)| s == "Revert table"));
+    assert!(!surface.iter().any(|(s, _)| s == "Revert ▼"));
     let center = Pos2::new(450., 350.);
     frame(&mut app, vec![Event::PointerMoved(center)]);
     frame(&mut app, vec![Event::Zoom(1.5)]);

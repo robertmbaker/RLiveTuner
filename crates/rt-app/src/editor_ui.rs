@@ -194,17 +194,51 @@ impl RtApp {
     }
 
     pub(super) fn poll_ram_loading(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let mut done = Vec::new();
         self.ram_loading
-            .retain(|_, rx| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+            .retain(|addr, (ti, rx)| match rx.try_recv() {
+                Err(TryRecvError::Empty) => true,
+                result => {
+                    done.push((*addr, *ti, result.ok()));
+                    false
+                }
+            });
+        for (addr, ti, rt) in done {
+            let Some(rt) = rt else {
+                self.editor_note = "load to RAM: the ECU link stopped before it finished".into();
+                continue;
+            };
+            let slot = rt.tables.iter().find(|t| t.rom_addr == addr && t.allocated);
+            self.editor_note = match slot {
+                Some(t) => {
+                    // show the copy that was just made; drop the selection so a
+                    // click meant for the ROM cannot change the ECU
+                    self.grid_ram.insert(ti, true);
+                    self.sel.remove(&ti);
+                    let name = &t.name;
+                    format!(
+                        "{name}: loaded. Now editing ECU RAM; Run from RAM makes the ECU use it"
+                    )
+                }
+                None => format!(
+                    "load to RAM failed: {}",
+                    rt.last_error
+                        .as_deref()
+                        .unwrap_or("the ECU did not allocate the table")
+                ),
+            };
+        }
     }
 
     #[doc(hidden)]
     pub fn track_ram_loading(
         &mut self,
         ecu_addr: u32,
+        table: usize,
         rx: std::sync::mpsc::Receiver<rt_core::snapshot::RamTuneSnapshot>,
     ) {
-        self.ram_loading.insert(ecu_addr, rx);
+        self.ram_loading.insert(ecu_addr, (table, rx));
     }
 
     pub(super) fn start_ram_sync(&mut self) {
@@ -446,6 +480,8 @@ impl RtApp {
                         self.table_sel = None;
                         self.close_map_windows();
                         self.scale_sel.clear();
+                        self.edit_step.clear();
+                        self.trace_cells.clear();
                         self.grid_ram.clear();
                         self.surfaces.clear();
                         self.ram_loading.clear();
@@ -586,6 +622,8 @@ impl RtApp {
                     self.table_sel = None;
                     self.close_map_windows();
                     self.scale_sel.clear();
+                    self.edit_step.clear();
+                    self.trace_cells.clear();
                     self.grid_ram.clear();
                     self.surfaces.clear();
                     self.ram_loading.clear();

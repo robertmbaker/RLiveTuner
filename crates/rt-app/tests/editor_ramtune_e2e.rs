@@ -255,50 +255,46 @@ fn editor_rom_load_enumerates_ecu_ram_tables_and_shows_correct_ui_states() {
         captured.take();
         let mut main = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
         main.textures_delta.clear();
-        assert!(!has_text(&main, "Revert table"));
+        assert!(!has_text(&main, "Revert ▼"));
         captured.take().expect("separate map window")
     };
     click_text(&mut app, "Fuel  (3)");
-    // Table In RAM: loaded in RAM, NOT running -> "■ in RAM (from ROM)",
-    // "Run from RAM", "Release", "view: ROM" (and NOT "Load to RAM")
+    // Table In RAM: loaded in RAM, NOT running -> "ECU is using ROM",
+    // "Run from RAM" and the ROM / ECU RAM switch (and NOT "Load to RAM")
     click_text(&mut app, "Table In RAM");
     let out0 = map_frame(&mut app);
     assert!(
-        has_text(&out0, "in RAM (from ROM)"),
-        "expected 'in RAM (from ROM)' chip"
+        has_text(&out0, "ECU is using ROM"),
+        "expected 'ECU is using ROM' status"
     );
     assert!(
         has_text(&out0, "Run from RAM"),
         "expected 'Run from RAM' button"
     );
-    assert!(has_text(&out0, "Release"), "expected 'Release' button");
-    assert!(has_text(&out0, "view: ROM"), "expected 'view: ROM' toggle");
+    assert!(has_text(&out0, "▶ ROM"), "ROM must be marked as in use");
+    assert!(has_text(&out0, "ECU RAM"), "expected the ECU RAM switch");
     assert!(
         !has_text(&out0, "Load to RAM"),
         "must NOT show 'Load to RAM' for table already in RAM"
     );
 
-    // Table Running RAM: running from RAM -> "▶ running from RAM",
-    // "Stop RAM run", "view: ROM" (and NOT "Load to RAM", NOT "Release")
+    // Table Running RAM: running from RAM -> "ECU is using RAM",
+    // "Stop RAM run" and the switch (and NOT "Load to RAM")
     click_text(&mut app, "Table Running RAM");
     let out1 = map_frame(&mut app);
     assert!(
-        has_text(&out1, "running from RAM"),
-        "expected 'running from RAM' chip; texts: {:?}",
+        has_text(&out1, "ECU is using RAM"),
+        "expected 'ECU is using RAM' status; texts: {:?}",
         texts(&out1).into_iter().map(|(t, _)| t).collect::<Vec<_>>()
     );
     assert!(
         has_text(&out1, "Stop RAM run"),
         "expected 'Stop RAM run' button"
     );
-    assert!(has_text(&out1, "view: ROM"), "expected 'view: ROM' toggle");
+    assert!(has_text(&out1, "▶ ECU RAM"), "RAM must be marked as in use");
     assert!(
         !has_text(&out1, "Load to RAM"),
         "must NOT show 'Load to RAM' for table running from RAM"
-    );
-    assert!(
-        !has_text(&out1, "Release"),
-        "must NOT show 'Release' while running from RAM"
     );
 
     // Table ROM Only: not in RAM -> "Load to RAM"
@@ -317,7 +313,7 @@ fn editor_rom_load_enumerates_ecu_ram_tables_and_shows_correct_ui_states() {
     // hold a barrier channel open to assert the in-flight spinner + disabled button,
     // then release it and assert the spinner clears.
     let (tx, rx) = std::sync::mpsc::channel();
-    app.track_ram_loading(0x3200, rx);
+    app.track_ram_loading(0x3200, 2, rx);
     let out_loading = map_frame(&mut app);
     assert!(
         has_text(&out_loading, "loading to RAM"),

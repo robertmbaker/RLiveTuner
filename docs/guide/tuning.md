@@ -67,19 +67,19 @@ Here, **1 allocated · 1 active · 0 pending** means one table occupies RAM and 
 
 ### Load and run a live table
 
-1. Open a supported map and choose **Load to RAM**. Wait for the transfer to finish.
+1. Open a supported map and choose **Load to RAM**. Wait for the transfer to finish. The map then switches to **ECU RAM**, with an amber frame around the grid.
 
    ![Demo fuel table before allocation with Load to RAM available.](images/tuning-load.png)
 
-2. Check for **in RAM (from ROM)**. The ECU still uses the ROM copy. Choose **Run from RAM** when you are ready to activate the RAM copy.
+2. Check for **ECU is using ROM**. The table is loaded, but the ECU still uses the ROM copy. Choose **Run from RAM** when you are ready to activate the RAM copy.
 
    ![Allocated table with the yellow in RAM from ROM status, Run from RAM and Release.](images/tuning-allocated.png)
 
-3. Verify **running from RAM**. The **view: ROM** or **view: RAM** button switches which copy you see and edit. Switching views alone leaves the running copy unchanged. **Edits in RAM view go to the controller and can take effect immediately.**
+3. Verify **ECU is using RAM**. The frame around the RAM view turns green. The **ROM / ECU RAM** switch chooses which copy you see and edit, and **▶** marks the one the ECU is using. Switching views alone leaves the running copy unchanged. **Edits in RAM view go to the controller and can take effect immediately.** Toolbar edits in ROM view also replace the loaded RAM copy.
 
    ![Active demo table in RAM view with Stop RAM run, Copy RAM to ROM and a warning that edits go to the ECU.](images/tuning-running.png)
 
-**Stop RAM run** returns execution to ROM. **Release** frees an inactive slot. Preserve its contents before releasing it. A table that survives a restart can still differ from flash.
+**Stop RAM run** returns execution to ROM. **RAM ▼ → Release** frees an inactive slot. Preserve its contents before releasing it. A table that survives a restart can still differ from flash.
 
 ### Preserve the live tune
 
@@ -87,7 +87,7 @@ Finish pending edits and stop logging. Choose the action that matches what you w
 
 | Action | Result |
 | --- | --- |
-| **Copy RAM → ROM** in a map | Copies one table into the editor model. Save the image separately to keep it on disk. |
+| **RAM ▼ → Copy RAM → ROM** in a map | Copies one table into the editor model. Save the image separately to keep it on disk. |
 | **Capture RAM to file** below the RAM tree | Saves a separate revision without programming the ECU. |
 | **Capture RAM & review write** at the top of the Editor | Refreshes allocated tables, merges live cell bytes into the edited image and stages a numbered binary beside the source for review. |
 

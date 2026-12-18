@@ -191,8 +191,8 @@ impl Worker {
             WorkerCommand::RamTuneUpdate { rom_addr, bytes } => {
                 self.ramtune(RtOp::Update { rom_addr, bytes });
             }
-            WorkerCommand::RamTunePatchCells { rom_addr, patches } => {
-                self.ramtune(RtOp::PatchCells { rom_addr, patches });
+            WorkerCommand::RamTuneEditCells { rom_addr, edit } => {
+                self.ramtune(RtOp::EditCells { rom_addr, edit });
             }
             WorkerCommand::Connect { phy, label } => self.connect(phy, label),
             WorkerCommand::Disconnect => self.disconnect(),

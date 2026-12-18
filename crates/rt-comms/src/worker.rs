@@ -45,6 +45,9 @@ mod run;
 
 pub use log_csv::{LogData, read_log_csv, write_csv, write_take_csv};
 
+/// Given a table's current cell block, return (byte offset, replacement bytes).
+pub type CellEdit = Box<dyn FnOnce(&[u8]) -> Result<Vec<(usize, Vec<u8>)>> + Send>;
+
 pub enum WorkerCommand {
     Start,
     Stop,
@@ -183,12 +186,12 @@ pub enum WorkerCommand {
         rom_addr: u32,
         bytes: Vec<u8>,
     },
-    /// read-modify-write of individual cells: (byte offset into the
-    /// table's cell block, replacement bytes) — spliced into the staged
-    /// copy on the bus thread, then pushed like RamTuneUpdate
-    RamTunePatchCells {
+    /// read-modify-write of individual cells: `edit` runs on the bus
+    /// thread against the current staged copy, so queued edits build on
+    /// each other, then the result is pushed like RamTuneUpdate
+    RamTuneEditCells {
         rom_addr: u32,
-        patches: Vec<(usize, Vec<u8>)>,
+        edit: CellEdit,
     },
     /// attach / hot-swap a physical adapter (user picked a driver and
     /// pressed Connect; only one adapter is ever attached) (user

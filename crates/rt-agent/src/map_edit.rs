@@ -9,18 +9,22 @@ use std::collections::HashSet;
 
 use rt_comms::worker::WorkerCommand;
 use rt_core::mapops::{self, Op, Rect};
-use rt_core::maps::{TableDef, eval_formula};
+use rt_core::maps::{ST, TableDef, eval_formula};
 use serde_json::{Value, json};
 
 use crate::args::req_str;
 use crate::hub::Session;
-use crate::registry::{ecu_cell_addr, find_table, maybe_live_push, round2};
+use crate::registry::{ecu_cell_addr, find_table, maybe_live_push};
 
+#[derive(Clone)]
 enum Edit {
     /// operation on engineering values
     Grid(Op, f64),
     /// step the raw stored value
     StepRaw(f64),
+    /// move the engineering value up (+1) or down (-1) by the smallest
+    /// amount the table can store
+    Finest(f64),
     Revert,
 }
 
@@ -43,6 +47,8 @@ impl Edit {
             "interp_2d" => Edit::Grid(Op::Interp2D, 0.0),
             "increment_raw" => Edit::StepRaw(1.0),
             "decrement_raw" => Edit::StepRaw(-1.0),
+            "increment_finest" => Edit::Finest(1.0),
+            "decrement_finest" => Edit::Finest(-1.0),
             "revert" => Edit::Revert,
             _ => return Err(format!("unknown op: {name}")),
         };
@@ -52,6 +58,7 @@ impl Edit {
 
 /// Explicit [[x,y],...] cells and/or a rect. A rect alone selects its whole
 /// area; cells alone use their bounding box for interpolation.
+#[derive(Clone)]
 struct Selection {
     rect: Rect,
     points: Option<Vec<(usize, usize)>>,
@@ -115,6 +122,32 @@ impl Selection {
     }
 }
 
+/// Raw value for cell `i` moved one finest step in direction `dir` of its
+/// engineering value, which can run opposite to the raw value. `None` when
+/// no neighbouring raw value moves it that way.
+fn finest(t: &TableDef, scale: usize, raws: &[f64], i: usize, dir: f64) -> Option<f64> {
+    let sc = t.scaling(scale);
+    let eng = |raw: f64| eval_formula(&sc.expr, raw).ok().filter(|v| v.is_finite());
+    let now = eng(raws[i])?;
+    if t.st == ST::F32 {
+        // a float's own resolution is far below anything visible: use the
+        // third decimal, or finer when the whole table holds tiny values
+        let max = raws
+            .iter()
+            .filter_map(|r| eng(*r))
+            .fold(0.0, |m: f64, v| m.max(v.abs()));
+        let step = if max > 0.0 {
+            10f64.powf(max.log10().floor() - 2.0).min(0.001)
+        } else {
+            0.001
+        };
+        return eval_formula(&sc.to_byte, now + step * dir).ok();
+    }
+    [raws[i] + 1.0, raws[i] - 1.0]
+        .into_iter()
+        .find(|raw| eng(*raw).is_some_and(|v| (v - now) * dir > 0.0))
+}
+
 /// New raw values as (cell index, raw) pairs, computed before anything is
 /// written so a bad conversion formula cannot leave a half-applied edit.
 /// Cells without a finite result are skipped. Revert has no new values:
@@ -130,6 +163,10 @@ fn new_raws(
     let mut out = match edit {
         Edit::Revert => Vec::new(),
         Edit::StepRaw(step) => cells.iter().map(|&i| (i, raws[i] + step)).collect(),
+        Edit::Finest(dir) => cells
+            .iter()
+            .filter_map(|&i| Some((i, finest(t, scale, raws, i, *dir)?)))
+            .collect(),
         Edit::Grid(op, value) => {
             let engs: Vec<f64> = raws
                 .iter()
@@ -154,7 +191,7 @@ fn sample(t: &TableDef, scale: usize, stored: impl Iterator<Item = (usize, f64)>
         .take(4)
         .map(|(i, raw)| {
             let eng = eval_formula(&t.scaling(scale).expr, raw).unwrap_or(f64::NAN);
-            json!({"x": i % t.sizex, "y": i / t.sizex, "new": round2(eng)})
+            json!({"x": i % t.sizex, "y": i / t.sizex, "new": (eng * 1e4).round() / 1e4})
         })
         .collect()
 }
@@ -202,14 +239,51 @@ fn edit_rom(
     }
     let live_pushed = maybe_live_push(s, &*rs, t);
     let after = rs.doc.decode(t).map_err(|e| e.to_string())?;
+    let changed = cells
+        .iter()
+        .filter(|&&i| before.cells[i] != after.cells[i])
+        .count();
     Ok(json!({"op": op, "target": "rom", "table": t.name.trim(),
-              "applied": applied, "live_pushed_to_ram": live_pushed,
+              "applied": applied, "changed": changed, "live_pushed_to_ram": live_pushed,
               "sample": sample(t, scale, cells.iter().map(|&i| (i, after.cells[i]))),
               "note": "in-memory; call save_rom to persist"}))
 }
 
-/// Patch the ECU's staged copy in place. The read-modify-write happens on
-/// the bus thread; this call queues the deltas.
+/// New bytes as (cell index, bytes) pairs for a table's RAM copy.
+fn ram_cells(
+    edit: &Edit,
+    sel: &Selection,
+    t: &TableDef,
+    scale: usize,
+    rom_bytes: Option<&[u8]>,
+    base: &[u8],
+) -> Result<Vec<(usize, Vec<u8>)>, String> {
+    let (sx, sy, n) = (t.sizex, t.sizey, t.st.size());
+    if base.len() != sx * sy * n {
+        return Err(format!("staged bytes {} != {sx}x{sy}x{n}", base.len()));
+    }
+    if matches!(edit, Edit::Revert) {
+        let rom = rom_bytes.ok_or("table not addressable in the ROM; cannot revert")?;
+        return Ok(sel
+            .cells(sx, sy)
+            .into_iter()
+            .map(|i| (i, rom[i * n..i * n + n].to_vec()))
+            .collect());
+    }
+    let raws: Vec<f64> = base
+        .chunks_exact(n)
+        .map(|b| t.st.decode(b, t.endian))
+        .collect();
+    Ok(new_raws(edit, sel, t, scale, &raws)?
+        .into_iter()
+        .map(|(i, raw)| (i, t.st.encode(raw, t.endian)))
+        .collect())
+}
+
+/// Edit the ECU's staged copy in place. The bus thread computes the new
+/// cells from the copy it holds when the command runs, so quick edits add
+/// up. The returned sample and counts are a preview from the last published
+/// copy: they can lag behind edits that are still queued.
 fn edit_ram(
     s: &Session,
     name: &str,
@@ -227,7 +301,7 @@ fn edit_ram(
         let rom_bytes = t.addr.and_then(|a| rs.doc.get(a, len)).map(|b| b.to_vec());
         (t.clone(), ecu_addr, rom_bytes)
     };
-    let tname = t.name.trim();
+    let tname = t.name.trim().to_string();
     let scale = scale.min(t.scalings.len().saturating_sub(1));
     let rt = s.worker.ramtune.load_full();
     let entry = rt
@@ -245,40 +319,31 @@ fn edit_ram(
         .as_ref()
         .or(entry.live.as_ref())
         .ok_or_else(|| format!("{tname} has no staged/live bytes on the ECU"))?;
-    let (sx, sy, n) = (t.sizex, t.sizey, t.st.size());
-    if base.len() != sx * sy * n {
-        return Err(format!("staged bytes {} != {sx}x{sy}x{n}", base.len()));
-    }
-    let cells: Vec<(usize, Vec<u8>)> = if matches!(edit, Edit::Revert) {
-        let rom = rom_bytes.ok_or("table not addressable in the ROM; cannot revert")?;
-        sel.cells(sx, sy)
-            .into_iter()
-            .map(|i| (i, rom[i * n..i * n + n].to_vec()))
-            .collect()
-    } else {
-        let raws: Vec<f64> = base
-            .chunks_exact(n)
-            .map(|b| t.st.decode(b, t.endian))
-            .collect();
-        new_raws(edit, sel, &t, scale, &raws)?
-            .into_iter()
-            .map(|(i, raw)| (i, t.st.encode(raw, t.endian)))
-            .collect()
-    };
+    let cells = ram_cells(edit, sel, &t, scale, rom_bytes.as_deref(), base)?;
     if cells.is_empty() {
         return Err("op produced no writable cells (check value / scale conversion)".into());
     }
+    let n = t.st.size();
     let applied = cells.len();
+    let changed = cells
+        .iter()
+        .filter(|(i, b)| base[i * n..i * n + n] != b[..])
+        .count();
     let sample = sample(
         &t,
         scale,
         cells.iter().map(|(i, b)| (*i, t.st.decode(b, t.endian))),
     );
-    s.command(WorkerCommand::RamTunePatchCells {
+    let (edit, sel) = (edit.clone(), sel.clone());
+    s.command(WorkerCommand::RamTuneEditCells {
         rom_addr: ecu_addr,
-        patches: cells.into_iter().map(|(i, b)| (i * n, b)).collect(),
+        edit: Box::new(move |base| {
+            let cells = ram_cells(&edit, &sel, &t, scale, rom_bytes.as_deref(), base)
+                .map_err(rt_core::Error::Other)?;
+            Ok(cells.into_iter().map(|(i, b)| (i * n, b)).collect())
+        }),
     });
     Ok(json!({"op": op, "target": "ram", "table": tname,
-              "applied": applied, "queued": true, "sample": sample,
+              "applied": applied, "changed": changed, "queued": true, "sample": sample,
               "note": "staged on the ECU next bus cycle; ROM not changed (copy_ram_table_to_rom to bring back)"}))
 }

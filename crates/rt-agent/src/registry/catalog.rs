@@ -180,7 +180,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "edit_map_cells",
-            desc: "batch op on selected cells: set/add/multiply/increment/decrement/increment_raw/decrement_raw/revert/interp_horizontal/interp_vertical/interp_2d; target rom (default) or ram",
+            desc: "batch op on selected cells: set/add/multiply/increment/decrement/increment_raw/decrement_raw/increment_finest/decrement_finest (smallest storable change of the engineering value)/revert/interp_horizontal/interp_vertical/interp_2d; target rom (default) or ram",
             action: true,
             schema: json!({"type":"object","properties":{
                 "name":{"type":"string"},"op":{"type":"string"},"value":{"type":"number"},
