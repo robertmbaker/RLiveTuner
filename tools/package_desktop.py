@@ -15,7 +15,7 @@ TARGET = "x86_64-pc-windows-msvc"
 KERNEL_DIR = "crates/rt-comms/kernels/fastecu"
 KERNEL_RS = "crates/rt-comms/src/kernels.rs"
 GUIDES = ("README", "start", "vehicles", "logging", "telemetry", "wideband",
-          "diagnostics", "editor", "tuning", "sd", "automation", "troubleshooting")
+          "diagnostics", "editor", "bench", "tuning", "sd", "automation", "troubleshooting")
 
 
 def kernel_inputs():
@@ -86,6 +86,7 @@ def package():
                     raise ValueError(f"Missing license files for {name}")
     files = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "THIRD_PARTY.md",
              ".gitignore", ".gitattributes", "tools/package_desktop.py",
+             "tools/Korad-Output.ps1", "tools/Relay-Output.ps1",
              "LICENSES/Apache-2.0.txt", "LICENSES/BSL-1.0.txt", "LICENSES/GPL-3.0.txt"]
     # Use only tracked source paths, never a recursive copy of the working directory.
     # Include only PNGs linked by a published guide, once per shared screenshot.

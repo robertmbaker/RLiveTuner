@@ -8,7 +8,7 @@ Free, open-source Subaru ECU logging, diagnostics and calibration software for 6
 
 ## [User guide](docs/guide/README.md)
 
-Start with a [simulated session](docs/guide/start.md), then [organize vehicle records](docs/guide/vehicles.md), [record data](docs/guide/logging.md) and [compare logs](docs/guide/telemetry.md). The guide also covers [wideband sensors](docs/guide/wideband.md), [diagnostics](docs/guide/diagnostics.md), [map editing](docs/guide/editor.md), [bench tuning](docs/guide/tuning.md), [microSD logging](docs/guide/sd.md), [copilot and MCP](docs/guide/automation.md) and [troubleshooting](docs/guide/troubleshooting.md).
+Start with a [simulated session](docs/guide/start.md), then [organize vehicle records](docs/guide/vehicles.md), [record data](docs/guide/logging.md) and [compare logs](docs/guide/telemetry.md). The guide also covers [wideband sensors](docs/guide/wideband.md), [diagnostics](docs/guide/diagnostics.md), [map editing](docs/guide/editor.md), [bench wiring](docs/guide/bench.md), [bench tuning](docs/guide/tuning.md), [microSD logging](docs/guide/sd.md), [copilot and MCP](docs/guide/automation.md) and [troubleshooting](docs/guide/troubleshooting.md).
 
 ## Safety and legal notice
 

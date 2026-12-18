@@ -1,6 +1,6 @@
 # Bench tuning workflow
 
-[User guide](README.md) · [Edit maps](editor.md) · [Troubleshooting](troubleshooting.md)
+[User guide](README.md) · [Bench wiring and power](bench.md) · [Edit maps](editor.md) · [Troubleshooting](troubleshooting.md)
 
 **Only the 2008 Legacy 2.5 GT Limited bench ECU, ID `52125A5007`, has physical test evidence.** The supported layout is a 1 MiB Denso SH7058 using ISO 15765. Use authorized bench equipment and independent recovery capability. A failed transfer can leave the ECU unable to run. Use a stable power supply and a secure adapter connection. Preserve a verified original image before making changes.
 
