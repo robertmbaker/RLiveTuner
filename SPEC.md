@@ -384,8 +384,8 @@ tables the ECU still holds from earlier sessions — RAM_PERSIST),
 `edit_map_cells(name, op, target, rect|cells, value?, scale_idx?)` —
 batch op over a selection (set/add/multiply/increment/decrement/
 increment_raw/decrement_raw/revert/interp_horizontal/interp_vertical/
-interp_2d); target "rom" (default; auto-syncs a RAM-loaded table via
-live push) or "ram" (patches only the ECU staged copy),
+interp_2d); target "rom" (default; a copy loaded in ECU RAM is not
+changed) or "ram" (patches only the ECU staged copy),
 `copy_ram_table_to_rom(name, pull?, wait_ms?)` — single-op per-table
 RAM→ROM bake (counterpart of `commit_live_tune_to_rom`), and
 `connect(driver)` — attach a comms adapter/PHY (mock | openport) and

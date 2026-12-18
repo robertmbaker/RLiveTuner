@@ -200,14 +200,26 @@ fn quick_ram_edits_build_on_each_other() {
 }
 
 #[test]
-fn raw_step_on_a_loaded_rom_table_pushes_the_stepped_value() {
-    let f = Fixture::new("push");
+fn rom_edits_leave_a_loaded_ram_copy_alone() {
+    let f = Fixture::new("separate");
     f.load_ram();
-    let out = f
-        .edit("rom", json!({"op":"increment_raw","cells":[[0,0]]}))
+    f.edit("ram", json!({"op":"set","value":7,"cells":[[2,1]]}))
         .unwrap();
-    assert_eq!(out["live_pushed_to_ram"], true);
-    assert_eq!(f.ram_raw(), [101, 200, 300, 400, 60000, 1]);
+    let ram = [100, 200, 300, 400, 60000, 14];
+    f.edit("rom", json!({"op":"increment_raw","cells":[[0,0]]}))
+        .unwrap();
+    assert_eq!(f.rom_raw(), [101, 200, 300, 400, 60000, 1]);
+    assert_eq!(f.ram_raw(), ram);
+    f.call(
+        "edit_map_cell",
+        json!({"name":"T","x":1,"y":0,"value":50}),
+    )
+    .unwrap();
+    assert_eq!(f.rom_raw(), [101, 100, 300, 400, 60000, 1]);
+    assert_eq!(f.ram_raw(), ram);
+    f.call("revert_map_table", json!({"name":"T"})).unwrap();
+    assert_eq!(f.rom_raw(), CELLS);
+    assert_eq!(f.ram_raw(), ram);
 }
 
 #[test]

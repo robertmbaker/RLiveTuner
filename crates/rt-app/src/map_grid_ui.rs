@@ -746,8 +746,8 @@ impl RtApp {
                 });
             } else if gd.ram_avail {
                 notes.push((
-                    theme::WARN,
-                    "Editing ROM: toolbar changes also replace the ECU RAM copy".to_owned(),
+                    theme::MUTED,
+                    "Editing ROM: the ECU RAM copy does not change".to_owned(),
                 ));
             }
             if self.tracing {
@@ -1120,13 +1120,8 @@ impl RtApp {
                             .join(", ")
                     })
                     .unwrap_or_default();
-                let live = v["live_pushed_to_ram"]
-                    .as_bool()
-                    .filter(|b| *b)
-                    .map(|_| " (also pushed to live RAM)")
-                    .unwrap_or("");
                 self.editor_note = format!(
-                    "{}: {op} applied to {n} cell(s) [{}]{}{}{}",
+                    "{}: {op} applied to {n} cell(s) [{}]{}{}",
                     gd.name,
                     if gd.from_ram { "ECU RAM" } else { "ROM" },
                     if samp.is_empty() {
@@ -1134,7 +1129,6 @@ impl RtApp {
                     } else {
                         format!(" → new: {samp}")
                     },
-                    live,
                     if gd.from_ram {
                         ""
                     } else {

@@ -188,9 +188,6 @@ impl Worker {
             WorkerCommand::RamTuneActivate { rom_addr } => {
                 self.ramtune(RtOp::Activate { rom_addr });
             }
-            WorkerCommand::RamTuneUpdate { rom_addr, bytes } => {
-                self.ramtune(RtOp::Update { rom_addr, bytes });
-            }
             WorkerCommand::RamTuneEditCells { rom_addr, edit } => {
                 self.ramtune(RtOp::EditCells { rom_addr, edit });
             }

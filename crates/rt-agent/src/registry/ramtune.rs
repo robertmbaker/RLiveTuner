@@ -475,35 +475,3 @@ fn resolve_table_addr(s: &Session, args: &Value) -> Result<(String, u32), String
     let (ecu_addr, _) = ecu_cell_addr(rs, t)?;
     Ok((t.name.trim().to_string(), ecu_addr))
 }
-
-/// If the table's RAM copy is live on the ECU, push the ROM doc's current
-/// cell bytes to it (edit_map_cell / revert_map_table stay in sync with a
-/// running table). Returns true when a live push was queued.
-pub(crate) fn maybe_live_push(
-    s: &Session,
-    rs: &crate::hub::RomState,
-    t: &rt_core::maps::TableDef,
-) -> bool {
-    let Ok((ecu_addr, len)) = ecu_cell_addr(rs, t) else {
-        return false;
-    };
-    let loaded = {
-        let rt = s.worker.ramtune.load_full();
-        rt.tables
-            .iter()
-            .any(|x| x.rom_addr == ecu_addr && x.allocated)
-    };
-    if !loaded {
-        return false;
-    }
-    match rs.doc.get(t.addr.unwrap(), len) {
-        Some(bytes) => {
-            s.command(WorkerCommand::RamTuneUpdate {
-                rom_addr: ecu_addr,
-                bytes: bytes.to_vec(),
-            });
-            true
-        }
-        None => false,
-    }
-}

@@ -54,4 +54,4 @@ Log parameters that match the axis names and select **Trace**. The cursor follow
 
   ![Byte span selected at offset 0x2000 with length 8 and Read and compare flash disabled while disconnected.](images/editor-span.png)
 
-Results are snapshots. Repeat a comparison after editing or reconnecting. For compatible firmware, an edit can also affect live RAM. Read [the live table controls](tuning.md#load-and-run-a-live-table) before editing with an ECU connected.
+Results are snapshots. Repeat a comparison after editing or reconnecting. For compatible firmware, edits in ECU RAM view affect the controller. Read [the live table controls](tuning.md#load-and-run-a-live-table) before editing with an ECU connected.

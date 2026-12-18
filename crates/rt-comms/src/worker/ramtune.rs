@@ -65,10 +65,6 @@ pub(super) enum RtOp {
     Activate {
         rom_addr: u32,
     },
-    Update {
-        rom_addr: u32,
-        bytes: Vec<u8>,
-    },
     EditCells {
         rom_addr: u32,
         edit: CellEdit,
@@ -299,17 +295,6 @@ pub(super) fn ramtune_handle(
                 ));
             } else if let Err(e) = l.stage_activation(rom_addr) {
                 rt.last_error = Some(format!("stage activation: {e}"));
-            } else if let Err(e) = ramtune_push(client, l) {
-                rt.last_error = Some(format!("push: {e}"));
-            } else {
-                st.security_unlocked = true;
-            }
-        }
-        RtOp::Update { rom_addr, bytes } => {
-            if l.table(rom_addr).is_none() {
-                rt.last_error = Some(format!("table 0x{rom_addr:X} is not registered"));
-            } else if let Err(e) = l.set_table_bytes(rom_addr, &bytes) {
-                rt.last_error = Some(format!("stage bytes: {e}"));
             } else if let Err(e) = ramtune_push(client, l) {
                 rt.last_error = Some(format!("push: {e}"));
             } else {

@@ -75,7 +75,7 @@ Here, **1 allocated · 1 active · 0 pending** means one table occupies RAM and 
 
    ![Allocated table with the yellow in RAM from ROM status, Run from RAM and Release.](images/tuning-allocated.png)
 
-3. Verify **ECU is using RAM**. The frame around the RAM view turns green. The **ROM / ECU RAM** switch chooses which copy you see and edit, and **▶** marks the one the ECU is using. Switching views alone leaves the running copy unchanged. **Edits in RAM view go to the controller and can take effect immediately.** Toolbar edits in ROM view also replace the loaded RAM copy.
+3. Verify **ECU is using RAM**. The frame around the RAM view turns green. The **ROM / ECU RAM** switch chooses which copy you see and edit, and **▶** marks the one the ECU is using. Switching views alone leaves the running copy unchanged. **Edits in RAM view go to the controller and can take effect immediately.** Edits in ROM view change only the open ROM. To load them into the RAM copy, switch to **ECU RAM** and choose **Revert ▼ → Whole table**. This replaces all of that table’s RAM changes.
 
    ![Active demo table in RAM view with Stop RAM run, Copy RAM to ROM and a warning that edits go to the ECU.](images/tuning-running.png)
 
@@ -90,6 +90,8 @@ Finish pending edits and stop logging. Choose the action that matches what you w
 | **RAM ▼ → Copy RAM → ROM** in a map | Copies one table into the editor model. Save the image separately to keep it on disk. |
 | **Capture RAM to file** below the RAM tree | Saves a separate revision without programming the ECU. |
 | **Capture RAM & review write** at the top of the Editor | Refreshes allocated tables, merges live cell bytes into the edited image and stages a numbered binary beside the source for review. |
+
+Copying or capturing RAM replaces the cells of those tables in the open ROM, including any changes you made in ROM view.
 
 A pending operation or unmatched live table blocks capture. Check the resulting file, including any ROM-only axis edits.
 

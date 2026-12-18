@@ -1,7 +1,7 @@
 //! Batch cell-grid operations over a selection (the map editor's toolbar).
 //!
-//! Target "rom" (default) edits the ROM model and auto-syncs a loaded RAM
-//! table. Target "ram" patches only the ECU's staged copy: the ROM is
+//! Target "rom" (default) edits only the ROM model, never a copy loaded in
+//! ECU RAM. Target "ram" patches only the ECU's staged copy: the ROM is
 //! untouched until copy_ram_table_to_rom / commit_live_tune_to_rom.
 //! New values come from `new_raws` for both targets, so they cannot differ.
 
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::args::req_str;
 use crate::hub::Session;
-use crate::registry::{ecu_cell_addr, find_table, maybe_live_push};
+use crate::registry::{ecu_cell_addr, find_table};
 
 #[derive(Clone)]
 enum Edit {
@@ -237,14 +237,13 @@ fn edit_rom(
             applied += 1;
         }
     }
-    let live_pushed = maybe_live_push(s, &*rs, t);
     let after = rs.doc.decode(t).map_err(|e| e.to_string())?;
     let changed = cells
         .iter()
         .filter(|&&i| before.cells[i] != after.cells[i])
         .count();
     Ok(json!({"op": op, "target": "rom", "table": t.name.trim(),
-              "applied": applied, "changed": changed, "live_pushed_to_ram": live_pushed,
+              "applied": applied, "changed": changed,
               "sample": sample(t, scale, cells.iter().map(|&i| (i, after.cells[i]))),
               "note": "in-memory; call save_rom to persist"}))
 }

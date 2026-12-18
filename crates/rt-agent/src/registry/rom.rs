@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 
 use rt_core::maps::{RomDoc, eval_formula, load_defs_for_rom};
 
-use super::ramtune::maybe_live_push;
 use super::round2;
 use crate::args::{req_f64, req_str, req_u64};
 use crate::hub::Session;
@@ -126,12 +125,9 @@ pub(super) fn edit_map_cell(s: &Session, args: &Value) -> Result<Value, String> 
         .map_err(|e| e.to_string())?;
     let d = rs.doc.decode(t).map_err(|e| e.to_string())?;
     let back = eval_formula(&t.scaling(si).expr, d.cells[y * t.sizex + x]).unwrap_or(f64::NAN);
-    // keep a live RAM copy in sync automatically
-    let live_pushed = maybe_live_push(s, &*rs, t);
     Ok(
         json!({"edited": true, "name": t.name.trim(), "x": x, "y": y,
               "written_back_as": round2(back), "units": t.scaling(si).units,
-              "live_pushed_to_ram": live_pushed,
               "note": "in-memory; call save_rom to persist"}),
     )
 }
@@ -142,8 +138,7 @@ pub(super) fn revert_map_table(s: &Session, args: &Value) -> Result<Value, Strin
     let ti = rom_table(rs, args)?;
     let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
     rs.doc.revert_table(t);
-    let live_pushed = maybe_live_push(s, &*rs, t);
-    Ok(json!({"reverted": t.name.trim(), "live_pushed_to_ram": live_pushed}))
+    Ok(json!({"reverted": t.name.trim()}))
 }
 
 pub(super) fn save_rom(s: &Session, args: &Value) -> Result<Value, String> {

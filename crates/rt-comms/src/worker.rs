@@ -181,14 +181,9 @@ pub enum WorkerCommand {
     RamTuneActivate {
         rom_addr: u32,
     },
-    /// stage new bytes for an allocated table and push them to the ECU
-    RamTuneUpdate {
-        rom_addr: u32,
-        bytes: Vec<u8>,
-    },
     /// read-modify-write of individual cells: `edit` runs on the bus
     /// thread against the current staged copy, so queued edits build on
-    /// each other, then the result is pushed like RamTuneUpdate
+    /// each other, then the result is staged and pushed to the ECU
     RamTuneEditCells {
         rom_addr: u32,
         edit: CellEdit,
@@ -1455,9 +1450,9 @@ mod tests {
 
         // live edit while running from RAM: new bytes must reach the ECU
         handle
-            .send(WorkerCommand::RamTuneUpdate {
+            .send(WorkerCommand::RamTuneEditCells {
                 rom_addr,
-                bytes: vec![0x5Au8; 512],
+                edit: Box::new(|_| Ok(vec![(0, vec![0x5Au8; 512])])),
             })
             .unwrap();
         let t0 = Instant::now();
@@ -1653,9 +1648,9 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         handle
-            .send(WorkerCommand::RamTuneUpdate {
+            .send(WorkerCommand::RamTuneEditCells {
                 rom_addr,
-                bytes: vec![0x5Au8; 512],
+                edit: Box::new(|_| Ok(vec![(0, vec![0x5Au8; 512])])),
             })
             .unwrap();
         let t0 = Instant::now();
