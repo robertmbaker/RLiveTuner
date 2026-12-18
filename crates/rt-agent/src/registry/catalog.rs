@@ -321,13 +321,13 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "get_gauge_dashboard",
-            desc: "Read the Logger gauge layout, currently logged channel and unit choices, and fresh readings (index-aligned with gauges; null when unavailable).",
+            desc: "Read the Logger gauge limits, currently logged channel and unit choices, and fresh readings (index-aligned with gauges; null when unavailable). The Logger always shows a gauge for every selected channel; an entry here only adds its limits.",
             action: false,
             schema: json!({"type":"object","properties":{}}),
         },
         T {
             name: "set_gauge_dashboard",
-            desc: "Replace the ordered Logger gauge layout and mute setting; use exact channel/unit pairs from get_gauge_dashboard. Thresholds are in those units and ordered low critical < low warning < high warning < high critical. Critical alerts are optional and one-shot.",
+            desc: "Replace all Logger gauge limits and the mute setting (to show other gauges, change the selected channels instead); use exact channel/unit pairs from get_gauge_dashboard. Thresholds are in those units and ordered low critical < low warning < high warning < high critical. Critical alerts are optional and one-shot.",
             action: true,
             schema: json!({"type":"object","additionalProperties":false,"required":["gauges"],"properties":{
                 "muted":{"type":"boolean","default":false},

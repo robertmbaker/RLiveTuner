@@ -56,11 +56,11 @@ fn telemetry_name_click_renders_graphs() {
     let mut out0 = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
     out0.textures_delta.clear();
     let hint0 = find_text(&out0, "No graphs").is_some();
-    let name = find_text(&out0, "CLT").expect("CLT name row visible");
+    let name = find_text(&out0, "RPM").expect("RPM name row visible");
     assert!(hint0, "expected 'No graphs' hint before selecting");
     // Telemetry lists ONLY logged params: CLT+RPM were selected, MapErr was not
     assert!(
-        find_text(&out0, "RPM").is_some(),
+        find_text(&out0, "CLT").is_some(),
         "logged param missing from Telemetry list"
     );
     assert!(
@@ -70,7 +70,7 @@ fn telemetry_name_click_renders_graphs() {
 
     // tick the graph CHECKBOX just left of the name: move, press, release
     if std::env::var("TELEM_DEBUG").is_ok() {
-        eprintln!("CLT text rect: {name:?}");
+        eprintln!("RPM text rect: {name:?}");
         for s in &out0.shapes {
             match &s.shape {
                 egui::Shape::Rect(r)
@@ -125,7 +125,7 @@ fn telemetry_name_click_renders_graphs() {
     }
     input.events.clear();
 
-    // the name click must have graphed CLT: hint gone + strip shapes present
+    // the name click must have graphed RPM: hint gone + strip shapes present
     let hint_after = find_text(&out, "No graphs");
     // graph lines must be drawn in the graph panel (x > 700), not just
     // anywhere on screen: PathShape carries its points, bound them
@@ -141,7 +141,7 @@ fn telemetry_name_click_renders_graphs() {
     });
     assert!(
         hint_after.is_none(),
-        "ticking the CLT checkbox did NOT graph it: hint text still present at {:?}",
+        "ticking the RPM checkbox did NOT graph it: hint text still present at {:?}",
         hint_after.map(|r| (r.min.x, r.min.y))
     );
     if std::env::var("TELEM_DEBUG").is_ok() {
@@ -380,11 +380,17 @@ fn telemetry_all_none_graphs_every_logged_param() {
         find_text(&out, "No graphs").is_none(),
         "All must start graphs"
     );
-    assert!(
-        series_count(&out) >= 3,
-        "All must graph every logged param (got {})",
-        series_count(&out)
+    // A channel that never changes is listed below the graphs instead.
+    let constant = texts(&out)
+        .iter()
+        .find_map(|(t, _)| t.strip_prefix("Not changing \u{b7} ")?.parse().ok())
+        .unwrap_or(0usize);
+    assert_eq!(
+        series_count(&out) + constant,
+        3,
+        "All must graph every logged param ({constant} constant)"
     );
+    assert!(series_count(&out) >= 1);
 
     // "None": graphs clear, hint returns
     let none = find_text(&out, "None").expect("None button on Telemetry sidebar");

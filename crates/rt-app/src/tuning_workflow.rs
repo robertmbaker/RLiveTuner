@@ -22,6 +22,8 @@ pub(super) struct Workflow {
     matched: Option<(u64, PathBuf, bool)>,
     /// vehicle whose Tunes should list the read in progress
     list_under: Option<String>,
+    /// the write page was opened from Vehicles and returns there
+    from_vehicles: bool,
 }
 
 impl Workflow {
@@ -437,6 +439,16 @@ impl RtApp {
         self.workflow.list_under = list_under;
         self.workflow.offered = Some(self.session.worker.status.load().connection_epoch);
         self.workflow.step = Step::Read;
+        self.workflow.from_vehicles = false;
+        self.tab = Tab::Editor;
+    }
+
+    /// Show the write page for a ROM file chosen on the Vehicles tab.
+    pub(super) fn start_file_write(&mut self, path: String) {
+        self.flash_backup.choose_image(path);
+        self.workflow.from_vehicles = true;
+        self.workflow.offered = Some(self.session.worker.status.load().connection_epoch);
+        self.workflow.step = Step::Review;
         self.tab = Tab::Editor;
     }
 
@@ -447,15 +459,24 @@ impl RtApp {
                 if ui
                     .add_enabled(
                         !self.flash_backup.busy(),
-                        egui::Button::new("← Back to editor"),
+                        egui::Button::new(if self.workflow.from_vehicles {
+                            "← Back to Vehicles"
+                        } else {
+                            "← Back to editor"
+                        }),
                     )
                     .clicked()
                 {
                     self.workflow.step = Step::Edit;
                     self.workflow.list_under = None;
+                    if std::mem::take(&mut self.workflow.from_vehicles) {
+                        self.tab = Tab::Manager;
+                    }
                 }
                 ui.heading(if reading {
                     "Read ECU into Editor"
+                } else if self.workflow.from_vehicles {
+                    "Write ROM file"
                 } else {
                     "Review and write ROM"
                 });
@@ -469,7 +490,11 @@ impl RtApp {
                         self.flash_backup.editor_read(ui, &self.session);
                     }
                 } else {
-                    ui.label(&self.editor_note);
+                    if self.workflow.from_vehicles {
+                        ui.label("Writes the chosen file as it is, without opening it in the Editor. Make sure that it belongs to this ECU.");
+                    } else {
+                        ui.label(&self.editor_note);
+                    }
                     self.flash_backup.editor_write(ui, &self.session);
                 }
             });
@@ -530,6 +555,7 @@ impl RtApp {
                 if review {
                     self.flash_backup.stage_editor_image(path, sha, epoch, live);
                     self.workflow.step = Step::Review;
+                    self.workflow.from_vehicles = false;
                 }
             }
             Err(err) => self.editor_note = format!("ROM preparation stopped. {err}"),

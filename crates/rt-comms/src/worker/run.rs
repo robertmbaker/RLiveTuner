@@ -638,7 +638,12 @@ impl Worker {
         if self.running != self.st.running {
             self.st.running = self.running;
             self.hz_ema = 0.0; // seed the rate estimate fresh on transition
-            if !self.running {
+            if self.running {
+                // Connect leaves the link up, so nothing else reports the start.
+                if self.st.connected {
+                    self.st.state = "LOGGING";
+                }
+            } else {
                 self.push_rate_start = None;
                 self.st.state = "STOPPED";
                 self.st.actual_sample_hz = 0.0;

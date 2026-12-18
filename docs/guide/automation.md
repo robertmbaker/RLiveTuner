@@ -17,7 +17,7 @@ The **AI** button at the left of the tab bar hides or shows the copilot pane, an
    ![An unsent question asking which channels have samples.](images/automation-question.png)
 4. In **Logger → Setup**, describe a task and click **Ask AI** to put a proposed profile request into chat. Review it before pressing **Send**. Saving or applying a profile needs action permission. **Draft copilot narration** in log comparison can summarize the report. Validate interpretations yourself before taking action.
 
-   ![Logger task field with Monitor a cold start beside Ask copilot.](images/logging-profile.png)
+   ![Logger task field with Monitor a cold start beside Ask AI.](images/automation-profile.png)
 
 Provider requests can include prompts, session context and tool results such as sample data, paths and vehicle details. Confirm the endpoint and data-handling terms first. Keep credentials out of prompts, reports, screenshots and the repository.
 

@@ -351,6 +351,20 @@ impl Store {
         Ok(reports)
     }
 
+    pub fn delete_dtc_report(&self, vid: &str, id: &str) -> Result<()> {
+        // Only an id that the history lists can name a file.
+        if !self.dtc_reports(vid)?.iter().any(|r| r.id == id) {
+            return Err(Error::Config("report not found".into()));
+        }
+        let name = format!("{id}.json");
+        if Path::new(&name).components().count() != 1 {
+            return Err(Error::Config("invalid report id".into()));
+        }
+        Ok(fs::remove_file(
+            self.vdir(vid).join("dtc-reports").join(name),
+        )?)
+    }
+
     pub fn file_dtc_report(
         &self,
         vid: &str,

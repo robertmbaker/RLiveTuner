@@ -1,9 +1,9 @@
-//! Logger session strip: logging profiles, Start, Record and markers.
+//! Logging profiles, at the top of the Logger tab.
 
 use std::collections::BTreeMap;
 
 use crossbeam_channel::bounded;
-use egui::{Align, Button, Layout, Ui};
+use egui::{Button, Ui};
 use serde_json::{Value, json};
 
 use rt_agent::registry;
@@ -19,7 +19,7 @@ impl RtApp {
         self.profiles.iter().find(|p| p.name == *name)
     }
 
-    pub(super) fn session_strip(&mut self, ui: &mut Ui) {
+    pub(super) fn profile_strip(&mut self, ui: &mut Ui) {
         if let Some(s) = self.mgr_store.as_ref() {
             self.profiles = s.list_profiles();
         }
@@ -34,24 +34,7 @@ impl RtApp {
             };
         }
         ui.add_space(4.0);
-        // Two rows when the window is too narrow for one.
-        if ui.available_width() > 640.0 {
-            ui.horizontal(|ui| {
-                self.profile_controls(ui);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.add_marker_button(ui, self.session.recording());
-                    self.record_button(ui);
-                    self.run_button(ui);
-                });
-            });
-        } else {
-            ui.horizontal_wrapped(|ui| self.profile_controls(ui));
-            ui.horizontal_wrapped(|ui| {
-                self.run_button(ui);
-                self.record_button(ui);
-                self.add_marker_button(ui, self.session.recording());
-            });
-        }
+        ui.horizontal_wrapped(|ui| self.profile_controls(ui));
         if !self.prof_msg.is_empty() {
             let bad = self.prof_msg.contains("failed");
             ui.colored_label(if bad { theme::BAD } else { theme::MUTED }, &self.prof_msg);

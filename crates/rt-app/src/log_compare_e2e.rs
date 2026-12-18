@@ -9,7 +9,7 @@ fn find(out: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
 }
 
 #[test]
-fn offline_overlay_renders_three_traces_and_switches_to_signed_delta() {
+fn offline_overlay_draws_b_dashed_and_switches_to_signed_delta() {
     let dir = std::env::temp_dir().join(format!("rlt-compare-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let paths: Vec<_> = ["one.csv", "two.csv", "three.csv"]
@@ -66,10 +66,19 @@ fn offline_overlay_renders_three_traces_and_switches_to_signed_delta() {
     let paths = |out: &egui::FullOutput| {
         out.shapes
             .iter()
-            .filter(|s| matches!(&s.shape, Shape::Path(p) if !p.closed && p.points.len() == 3))
+            .filter(|s| matches!(&s.shape, Shape::Path(p) if !p.closed && p.points.len() == 3 && p.points[0].x > 700.0))
             .count()
     };
-    assert_eq!(paths(&out), 3);
+    // A and the third recording are solid lines. B is dashed.
+    assert_eq!(paths(&out), 2);
+    let dashes = |out: &egui::FullOutput| {
+        let long = |p: &[egui::Pos2; 2]| p[0].x > 700.0 && p[0].x != p[1].x && p[0].y != p[1].y;
+        out.shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, Shape::LineSegment { points, .. } if long(points)))
+            .count()
+    };
+    assert!(dashes(&out) > 10, "B is missing: {}", dashes(&out));
     let click = |app: &mut RtApp, pos| {
         for pressed in [true, false] {
             frame(
@@ -90,6 +99,7 @@ fn offline_overlay_renders_three_traces_and_switches_to_signed_delta() {
     let out = frame(&mut app, vec![]);
     assert!(find(&out, "A − B: boost [psi]").is_some());
     assert_eq!(paths(&out), 1);
+    assert_eq!(dashes(&out), 0);
     click(
         &mut app,
         find(&out, "Session delta report").expect("report expander"),

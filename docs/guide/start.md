@@ -23,10 +23,10 @@ On startup, **Vehicles** opens with the previously selected vehicle remembered. 
    ![Attached mock ECU with ID 52125A5007 and zero samples before starting Logger.](images/start-attached.png)
 3. Open **Logger**, click **Poll** on a few channels and choose **Start**. The sample count should increase. **Record** starts a separate file. See [recording a session](logging.md).
 
-   ![Active recording with a CSV filename, Add Marker and REC highlighted.](images/logging-record.png)
+   ![Active recording with a CSV filename, Add marker and Stop recording.](images/logging-record.png)
 4. End the recording, wait for the save message, then **Stop** and **Disconnect**. The adapter can remain selected while disconnected.
 
-The simulated ECU supports test data, diagnostics and RAM tuning with matching test definitions. A mock flash backup is synthetic and cannot recover a vehicle.
+The simulated ECU supports test data, diagnostics and RAM tuning with matching test definitions.
 
 The **27** padlock in the status bar shows ECU security access for the current session. Clicking it requests access on the controller. Leave it alone during ordinary logging and offline practice. Its state does not certify ROM compatibility or authorize a flash.
 

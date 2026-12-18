@@ -7,17 +7,17 @@
 1. Open the intended vehicle and connect an adapter. On **Logger**, use **Find a channel** to find a small group of related channels. For a first log, try engine speed, throttle position and coolant temperature where available.
 2. Click **Poll** on each channel you want. Click it again to stop logging that channel. The search matches words in names and units in any order. In the **Poll ▾** menu, **Poll all shown** and **Poll none shown** leave channels hidden by the search alone. Choose **Selected** to see only what is being logged, grouped by source.
 
-   ![Poll list with six checked channels and Speed unchecked.](images/logging-poll.png)
+   ![Channel list with Poll switched on for six channels and off for Speed and MapErr.](images/logging-poll.png)
 3. To keep the selection, open **More ▾**, enter a name and choose **Save as new profile**. Picking a profile from the **Profile** list loads it. **Save** updates the profile that is open. **More** also renames and deletes profiles. Notes are under **Setup**. Check missing channels after changing definitions or ECUs.
 
-   ![Warm-up profile name and notes entered beside Save current selection.](images/logging-profile.png)
+   ![More menu with Warm-up entered as the name above Save as new profile.](images/logging-profile.png)
 4. Click **Start**. Check the sample counter, observed rate, errors and units. If polling slows, remove unnecessary parameters. A requested rate is a target.
 5. Choose **Record** to start a new CSV. Add a marker while recording. Choose **Stop recording** and wait for the writer to finish.
 
-   ![Bottom bar while recording with the CSV filename beside Add Marker and REC.](images/logging-record.png)
+   ![Bottom bar while recording with the CSV filename beside Add marker and Stop recording.](images/logging-record.png)
 6. Choose **Stop** to end sampling. Review the take in [Telemetry](telemetry.md) before changing the setup.
 
-**Connect** opens a link. **Start** acquires data. **Record** saves a take. On Logger these buttons are at the top right. On other tabs they are in the bottom bar. A moving gauge alone does not mean a recording is being saved.
+**Connect** opens a link. **Start** acquires data. **Record** saves a take. These buttons are in the bottom bar on every tab. A moving gauge alone does not mean a recording is being saved.
 
 ## Poll and Push
 
@@ -27,7 +27,7 @@ Each channel uses one source at a time, and each source has its own color in the
 
 A profile saves the Push rates too. On an ECU without Push, those channels are polled instead.
 
-![Push rows with separate 20 Hz and 100 Hz checkboxes and no slots used.](images/logging-push.png)
+![Coolant at Push 100 Hz and engine speed at Push 20 Hz, with two changes waiting for Apply and a Push load of 120 messages per second.](images/logging-push.png)
 
 ## Mark an event
 
@@ -37,12 +37,18 @@ Use **Add marker** while recording. Set an optional label under **Setup → Mark
 
 For repeat use, choose a keyboard key or a supported ECU switch in the same place. The choice is saved for the vehicle. **Off** leaves manual markers available. Test the trigger while stationary, then **End test** before recording. Testing shows the current level without adding events. A focused app accepts a fresh key press outside text fields. A held switch must be released before it can mark a new event. The defogger signal can represent a latched state. Unavailable switch bindings need matching definitions or a different trigger.
 
-## Set up the dashboard
+## Gauges and warning limits
 
-On **Live**, choose **Arrange gauges** and add or drag selected channels into the dashboard. Reorder with drag or **Up** and **Down**. Set each bar's range and optional low/high warnings and critical limits in the displayed units. Check that the thresholds make sense for your sensor and calibration before choosing **Save dashboard**.
+**Live** shows one gauge for each selected channel. To change the gauges, change the selection in the list.
 
-![Configure gauge dashboard showing RPM scale, warning levels, audible critical alert, hysteresis and debounce.](images/logging-dashboard.png)
+![Live view with six equal gauges in rows for the selected channels.](images/logging-gauges.png)
 
-Critical alarms can sound once per sustained excursion. Hysteresis controls how far the value must return before another alarm can sound. Muting suppresses audio across the dashboard while leaving colors visible. Stopped, unavailable or stale channels go blank after their freshness limit. A blank reading is unknown. Dashboard settings are shared under the active Manager root. Alarms are advisory and cannot protect the engine.
+Click a gauge to set warning and critical limits in the displayed unit, then choose **Save limits**. The gauge then changes color at each limit and shows a bar. Check that the limits make sense for your sensor and calibration. To remove them, clear every limit and save.
 
-![Four fresh mock readings with colored bars and Normal status.](images/logging-gauges.png)
+![Warning limits for engine speed with Critical above 5000 and Warning above 3000.](images/logging-limits.png)
+
+With those limits, the simulated engine speed below is critical.
+
+![Engine speed gauge at 6286 rpm in red, marked Critical, with a bar showing the normal, warning and critical ranges.](images/logging-critical.png)
+
+With **Play a sound when critical**, an alarm sounds once when a value stays critical for the set time. It can sound again after the value has moved back by the set amount. **Mute alerts** stops the sound and leaves the colors. A gauge goes blank when logging stops or no value has arrived for two seconds. A blank reading is unknown. Limits are shared under the active Manager root. Alarms are advisory and cannot protect the engine.

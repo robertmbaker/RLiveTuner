@@ -58,8 +58,9 @@ fn wait_for_label(ctx: &Context, app: &mut RtApp, text: &str) {
 fn diagnostics_ui_reads_and_requires_explicit_clear() {
     let s = Session::start(30, None);
     let mut app = RtApp::new(s.clone(), "mock".into(), "diagnostics".into(), "");
+    app.mgr_vehicle = None; // not the one saved on this computer
     let ctx = Context::default();
-    wait_for_label(&ctx, &mut app, "Diagnostic trouble codes");
+    wait_for_label(&ctx, &mut app, "Open a saved vehicle in Vehicles first.");
     s.connect("mock").unwrap();
     wait_for_label(&ctx, &mut app, "Simulation only — not vehicle data.");
     let main = frame(&ctx, &mut app, vec![]);
@@ -72,7 +73,7 @@ fn diagnostics_ui_reads_and_requires_explicit_clear() {
     ] {
         assert!(label(&main, hidden).is_none());
     }
-    click(&ctx, &mut app, "Clear stored DTCs…");
+    click(&ctx, &mut app, "Clear stored codes…");
     wait_for_label(&ctx, &mut app, "Confirm clear");
     let st = s.worker.status.load_full();
     let args = json!({"expected_ecu_id":st.ecu_id,"connection_epoch":st.connection_epoch});
@@ -81,7 +82,7 @@ fn diagnostics_ui_reads_and_requires_explicit_clear() {
     assert_eq!(dtcs(), json!(["P0301", "P0171"]));
     click(&ctx, &mut app, "Cancel");
     assert_eq!(dtcs(), json!(["P0301", "P0171"]));
-    click(&ctx, &mut app, "Clear stored DTCs…");
+    click(&ctx, &mut app, "Clear stored codes…");
     click(&ctx, &mut app, "Confirm clear");
     wait_for_label(&ctx, &mut app, "Cleared 2 stored DTCs and 1 freeze frame.");
     assert_eq!(dtcs(), json!([]));
@@ -89,7 +90,7 @@ fn diagnostics_ui_reads_and_requires_explicit_clear() {
     click(&ctx, &mut app, "Confirm reset");
     wait_for_label(&ctx, &mut app, "Simulated learned values reset.");
 
-    click(&ctx, &mut app, "Clear stored DTCs…");
+    click(&ctx, &mut app, "Clear stored codes…");
     wait_for_label(&ctx, &mut app, "Confirm clear");
     s.connect("mock").unwrap();
     let end = Instant::now() + Duration::from_secs(3);
@@ -97,7 +98,7 @@ fn diagnostics_ui_reads_and_requires_explicit_clear() {
         assert!(Instant::now() < end, "replacement link did not connect");
         std::thread::sleep(Duration::from_millis(5));
     }
-    wait_for_label(&ctx, &mut app, "Clear stored DTCs…");
+    wait_for_label(&ctx, &mut app, "Clear stored codes…");
     assert!(label(&frame(&ctx, &mut app, vec![]), "Confirm clear").is_none());
 }
 
@@ -127,45 +128,72 @@ fn diagnostics_ui_captures_and_displays_vehicle_history_with_and_without_mileage
         label: "mock".into(),
     });
     wait_for_label(&ctx, &mut app, "Simulation only — not vehicle data.");
-    click(&ctx, &mut app, "Read DTCs");
-    wait_for_label(&ctx, &mut app, "Mileage (US miles, optional)");
+    click(&ctx, &mut app, "Scan DTCs…");
+    wait_for_label(&ctx, &mut app, "Mileage (optional)");
     click(&ctx, &mut app, "e.g. 123456");
     frame(&ctx, &mut app, vec![Event::Text("12345".into())]);
     click(&ctx, &mut app, "Scan and save");
-    let row = |report: &rt_core::tunestore::DtcReport, count: &str| {
+    let row = |report: &rt_core::tunestore::DtcReport| {
         let time = chrono::DateTime::from_timestamp(report.captured_at, 0).unwrap();
-        format!(
-            "{}  ·  {count}",
-            time.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-        )
+        let time = time.with_timezone(&chrono::Local);
+        time.format("%b %-d, %-I:%M %p").to_string()
     };
-    wait_for_label(&ctx, &mut app, "DTC report saved.");
-    let first = row(&store.dtc_reports(&car.id).unwrap()[0], "2 DTCs");
-    let list = frame(&ctx, &mut app, vec![]);
-    assert!(label(&list, "12345 mi").is_none());
-    assert!(label(&list, "No active DTCs detected").is_none());
-    click(&ctx, &mut app, &first);
-    wait_for_label(&ctx, &mut app, "Active + stored");
-    wait_for_label(&ctx, &mut app, "P0301");
-    wait_for_label(&ctx, &mut app, "Stored");
-    wait_for_label(&ctx, &mut app, "P0301 — 2240 rpm, 88 °C, 54 km/h");
-    wait_for_label(&ctx, &mut app, "12345 mi");
-    assert!(label(&frame(&ctx, &mut app, vec![]), "Read DTCs").is_none());
-    click(&ctx, &mut app, "Back to Diagnostics");
-    click(&ctx, &mut app, "Clear stored DTCs…");
+    // The new report opens beside the list.
+    wait_for_label(&ctx, &mut app, "Report saved.");
+    let first = store.dtc_reports(&car.id).unwrap().remove(0);
+    for text in [
+        "2 codes",
+        "12345 mi · 1 active, 2 stored",
+        "12345 mi",
+        "Simulated scan",
+        "Active + stored",
+        "P0301",
+        "Stored",
+        "Freeze frame: 2240 rpm, 88 °C, 54 km/h",
+        "All 2",
+        "Active 1",
+        "Stored 2",
+    ] {
+        wait_for_label(&ctx, &mut app, text);
+    }
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, "New since last scan").is_none(), "first scan");
+    click(&ctx, &mut app, "Active 1");
+    assert!(label(&frame(&ctx, &mut app, vec![]), "P0301").is_none());
+    click(&ctx, &mut app, "All 2");
+    click(&ctx, &mut app, "Find a code or description");
+    frame(&ctx, &mut app, vec![Event::Text("p0301".into())]);
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, "P0301").is_some() && label(&out, "P0171").is_none());
+
+    click(&ctx, &mut app, "Clear stored codes…");
     click(&ctx, &mut app, "Confirm clear");
     wait_for_label(&ctx, &mut app, "Cleared 2 stored DTCs and 1 freeze frame.");
-    click(&ctx, &mut app, "Read DTCs");
+    // Scans are ordered by the second.
+    std::thread::sleep(Duration::from_millis(1100));
+    click(&ctx, &mut app, "Scan DTCs…");
     click(&ctx, &mut app, "Scan and save");
-    wait_for_label(&ctx, &mut app, "DTC report saved.");
+    wait_for_label(&ctx, &mut app, "Report saved.");
     let reports = store.dtc_reports(&car.id).unwrap();
     assert_eq!(reports.len(), 2);
-    wait_for_label(&ctx, &mut app, &first);
-    click(&ctx, &mut app, &first);
-    wait_for_label(&ctx, &mut app, "P0301");
-    click(&ctx, &mut app, "Back to Diagnostics");
-    assert!(reports.iter().any(|r| r.mileage_mi.is_none()));
+    assert!(reports[0].mileage_mi.is_none());
+
+    // Compared with the scan before: P0171 is still active, P0301 is gone.
+    app.active_dtcs = Default::default();
+    wait_for_label(&ctx, &mut app, "1 code");
+    let out = frame(&ctx, &mut app, vec![]);
+    for text in ["New 0", "Same", "Gone since last scan", "P0171", "P0301"] {
+        assert!(label(&out, text).is_some(), "{text}");
+    }
+
+    // Deleting takes two clicks and keeps the other report.
+    click(&ctx, &mut app, "Delete");
+    assert_eq!(store.dtc_reports(&car.id).unwrap().len(), 2);
+    click(&ctx, &mut app, "Click again to delete");
+    let left = store.dtc_reports(&car.id).unwrap();
+    assert!(left.len() == 1 && left[0].id == first.id);
+    wait_for_label(&ctx, &mut app, "Freeze frame: 2240 rpm, 88 °C, 54 km/h");
+    std::thread::sleep(Duration::from_millis(1100));
 
     // A legacy scan without a descriptions field must still open offline.
     let old = store
@@ -190,10 +218,8 @@ fn diagnostics_ui_captures_and_displays_vehicle_history_with_and_without_mileage
     std::fs::write(path, legacy.to_string()).unwrap();
     s.disconnect().unwrap();
     wait_for_label(&ctx, &mut app, "Connect to an identified ECU to read DTCs.");
-    let trigger = row(&old, "3 DTCs");
-    wait_for_label(&ctx, &mut app, &trigger);
-    assert!(label(&frame(&ctx, &mut app, vec![]), "P0171").is_none());
-    click(&ctx, &mut app, &trigger);
+    app.active_dtcs = Default::default();
+    wait_for_label(&ctx, &mut app, "3 codes");
     wait_for_label(&ctx, &mut app, "Mileage not recorded");
     wait_for_label(
         &ctx,
@@ -210,16 +236,33 @@ fn diagnostics_ui_captures_and_displays_vehicle_history_with_and_without_mileage
     assert!(label(&switched, "No saved DTC reports.").is_some());
     assert!(label(&switched, "P0171").is_none());
     app.mgr_vehicle = Some(car.id.clone());
-    wait_for_label(&ctx, &mut app, &trigger);
+    wait_for_label(&ctx, &mut app, "3 codes");
+    // An older report opens from the list.
+    let older = format!("{} mi", first.mileage_mi.unwrap());
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, &older).is_none());
+    let detail = label(&out, "12345 mi · 1 active, 2 stored").unwrap();
+    assert!(label(&out, &row(&first)).is_some());
+    for pressed in [true, false] {
+        let button = Event::PointerButton {
+            pos: detail,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &mut app, vec![Event::PointerMoved(detail), button]);
+    }
+    wait_for_label(&ctx, &mut app, &older);
     assert!(app.tab == Tab::Diagnostics);
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn diagnostics_kernel_browser_resets_on_mock_connect() {
+fn kernel_browser_resets_on_mock_connect() {
     let s = Session::start(30, None);
-    let mut app = RtApp::new(s.clone(), "mock".into(), "diagnostics".into(), "");
+    let mut app = RtApp::new(s.clone(), "mock".into(), "vehicles".into(), "");
     let ctx = Context::default();
+    app.start_ecu_read(None);
     wait_for_label(&ctx, &mut app, "Choose a kernel…");
     click(&ctx, &mut app, "Choose a kernel…");
     wait_for_label(&ctx, &mut app, "SH7058 · K-Line · Reference");
@@ -295,7 +338,6 @@ fn legacy_bench_prefers_verified_local_writes_and_keeps_bundled_reads() {
     assert_eq!(label(&out, "Dry run (flash untouched)").is_some(), verified);
     assert_eq!(label(&out, "WRITE ECU FLASH (real)").is_some(), verified);
     let pos = label(&out, selected).unwrap();
-    assert!(label(&out, "Full flash backup (mock only)").is_none());
     draw(vec![Event::PointerMoved(pos)]);
     for pressed in [true, false] {
         draw(vec![Event::PointerButton {
@@ -311,36 +353,25 @@ fn legacy_bench_prefers_verified_local_writes_and_keeps_bundled_reads() {
 }
 
 #[test]
-fn diagnostics_ui_mock_flash_backup() {
+fn rom_file_write_is_reviewed_and_returns_to_vehicles() {
     let s = Session::start(30, None);
-    let mut app = RtApp::new(s.clone(), "mock".into(), "diagnostics".into(), "");
+    let mut app = RtApp::new(s.clone(), "mock".into(), "vehicles".into(), "");
     let ctx = Context::default();
-    let output = std::env::temp_dir().join(format!("rt-ui-{}.mock-flash.bin", std::process::id()));
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
+    app.start_file_write("C:/no/such/image.bin".into());
+    assert!(app.tab == super::Tab::Editor);
+    wait_for_label(&ctx, &mut app, "Write ROM file");
+    // Nothing can be written without a matching ECU.
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, "WRITE ECU FLASH (real)").is_none());
+    click(&ctx, &mut app, "← Back to Vehicles");
+    assert!(app.tab == super::Tab::Manager);
+
+    app.tab = super::Tab::Diagnostics;
+    let out = frame(&ctx, &mut app, vec![]);
+    for moved in [
+        "Subaru ECU flash kernel",
+        "ECU flash write (physical, gated)",
+    ] {
+        assert!(label(&out, moved).is_none(), "{moved}");
     }
-    assert!(!output.exists());
-    let _cleanup = Cleanup(output.clone());
-    wait_for_label(
-        &ctx,
-        &mut app,
-        "Connect the mock driver to save a simulated backup.",
-    );
-    s.connect("mock").unwrap();
-    wait_for_label(&ctx, &mut app, "Select mock-denso-1m-v1 (1 MiB)");
-    click(&ctx, &mut app, "Absolute path ending in .mock-flash.bin");
-    frame(
-        &ctx,
-        &mut app,
-        vec![Event::Text(output.to_str().unwrap().into())],
-    );
-    click(&ctx, &mut app, "Save mock backup");
-    assert!(!output.exists(), "no profile was selected");
-    click(&ctx, &mut app, "Select mock-denso-1m-v1 (1 MiB)");
-    click(&ctx, &mut app, "Save mock backup");
-    wait_for_label(&ctx, &mut app, "Saved mock CAN backup (1048576 bytes).");
-    assert_eq!(std::fs::metadata(&output).unwrap().len(), 1_048_576);
 }

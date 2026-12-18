@@ -37,15 +37,8 @@ pub use dtc_session::{DtcHistory, DtcTarget};
 pub use gauge_session::GaugeDashboardView;
 use rt_core::translator::Translator;
 
+use crate::history::History;
 use crate::policy::{Confirmation, Policy, audit};
-
-/// Rolling chart history: ~2 min at 30 Hz.
-// live history holds ~2 minutes of wall clock (graph window), with a
-// hard count cap for memory: at 30 Hz the span wins, on an unpaced
-// adapter (hundreds of Hz) the cap keeps ~40 s of ~400-column frames
-// (~37 MB worst case)
-const HISTORY_CAP: usize = 12_000;
-const HISTORY_SPAN_MS: i64 = 120_000;
 
 /// An opened ROM image plus the definition set it matched against.
 /// One lock so decode (immutable) and edits (&mut) never race.
@@ -142,7 +135,7 @@ pub struct Session {
     /// with the worker, which republishes it when the parameter list is
     /// rebuilt from the ECU's logger definitions at connect time.
     pub columns: Arc<Mutex<Vec<(String, String)>>>,
-    pub history: Arc<Mutex<VecDeque<SampleFrame>>>,
+    pub history: Arc<Mutex<History>>,
 
     /// opened ROM + defs (map editor); None until a ROM is opened
     pub rom: Mutex<Option<RomState>>,
@@ -235,7 +228,7 @@ impl Session {
         // no PHY open and logging user-controlled: nothing touches any
         // bus until the user connects an adapter and presses Start
 
-        let history = Arc::new(Mutex::new(VecDeque::with_capacity(HISTORY_CAP)));
+        let history = Arc::new(Mutex::new(History::default()));
         let csv_tx = Arc::new(Mutex::new(None::<CsvTake>));
 
         // fan-out: the single consumer of the worker's sample stream
@@ -256,15 +249,7 @@ impl Session {
                                 h.clear();
                             }
                             last_layout = Some(columns.clone());
-                            h.push_back(frame.clone());
-                            // evict by age first, count as the memory backstop
-                            while h.len() > HISTORY_CAP
-                                || (h.len() > 1
-                                    && h.back().unwrap().t_micros - h.front().unwrap().t_micros
-                                        > HISTORY_SPAN_MS * 1000)
-                            {
-                                h.pop_front();
-                            }
+                            h.push(&frame);
                         }
                         if let Some(take) = c.lock().unwrap().as_mut() {
                             take.write(frame, &columns);

@@ -83,7 +83,7 @@ impl Provider {
                  queued for user confirmation. You can assist across all \
                  RLiveTuner tabs: Vehicles (list/get/create/update vehicles, \
                  file logs), Logger (list_logging_params, get_dynamic_push_v2/set_dynamic_push_v2 for Push on catalog-matched ordinary channels at nominal 100/20 Hz; otherwise use Poll. Save/apply named \
-                 profiles, start/stop/record; get_gauge_dashboard/set_gauge_dashboard for gauge order, exact logged channels and units, color thresholds and audible settings), Telemetry (read_log_window \
+                 profiles, start/stop/record; get_gauge_dashboard/set_gauge_dashboard for gauge limits, exact logged channels and units, color thresholds and audible settings), Telemetry (read_log_window \
                  live, get_marker_trigger/set_marker_trigger for per-vehicle keys or allowlisted driver switches, set_marker_test only while stationary, \
                  and add_log_marker during a take. Log readers include event labels and times. Use read_csv_log on saved OpenPort 2.0 CSV files, or compare_csv_logs \
                  for overlays, signed A minus B and session delta reports; distinguish \

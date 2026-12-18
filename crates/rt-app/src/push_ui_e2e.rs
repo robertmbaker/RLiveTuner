@@ -69,12 +69,12 @@ fn historical_fixed_and_v1_columns_remain_visible_in_file_telemetry() {
     app.start_log_load(path);
     until(|| {
         frame(&ctx, &mut app, vec![]);
-        app.telem_source_file
+        app.log_data.is_some()
     });
     let out = frame(&ctx, &mut app, vec![]);
     std::fs::remove_dir_all(dir).unwrap();
-    assert!(texts(&out, "BC Ethanol [%]").next().is_some());
-    assert!(texts(&out, "Push RPM [rpm]").next().is_some());
+    assert!(texts(&out, "BC Ethanol").next().is_some());
+    assert!(texts(&out, "Push RPM").next().is_some());
     assert!(!has_push_footer(&out));
 }
 

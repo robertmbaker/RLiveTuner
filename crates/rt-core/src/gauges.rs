@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const MAX_GAUGES: usize = 24;
+pub const MAX_GAUGES: usize = 64;
 pub const STALE_AFTER: Duration = Duration::from_millis(500);
 const ALERT_LIFETIME: Duration = Duration::from_millis(150);
 
@@ -141,6 +141,17 @@ enum Side {
 }
 
 impl Gauge {
+    pub fn has_limits(&self) -> bool {
+        [
+            self.low_critical,
+            self.low_warning,
+            self.high_warning,
+            self.high_critical,
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
+
     fn critical(&self, value: f64) -> Option<Side> {
         if self.low_critical.is_some_and(|b| value <= b) {
             Some(Side::Low)

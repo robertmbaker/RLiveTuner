@@ -476,7 +476,8 @@ Logger | Telemetry | Editor | Diagnostics | SD LogCfg; Logger tab carries the pa
 list as its own nested left panel, not a global sidebar; live RAM
 tuning surfaces **inside the Editor tab** — per-table RAM-view toggle,
 load/enable/pull status in the map headers — there is no standalone
-Tune tab) · status bar (connection,
+Tune tab) · status bar (Connect, Start, Record and Add marker at the same
+place on every tab, connection,
 protocol, poll Hz, drops, sample-rate, model name). Theme = VSCode Dark+ palette
 (`#1e1e1e` bg, `#252526` side, `#333333` tabs, `#007acc` accent,
 `#cccccc` fg). "Opening maps opens new windows" → egui multi-viewport:
@@ -484,23 +485,27 @@ each ROM table opens a native OS window (editable grid + scale/offset
 preview). On Windows, the main window and map windows center on their
 monitor’s usable desktop at launch, accounting for borders, DPI, the taskbar
 and the initial map auto-fit. Moving a window later does not re-center it.
-Logger tab: one channel list on the left and **Live** (gauges, or plain
-tiles until a dashboard is saved) and **Setup** (marker button, external
+Logger tab: one channel list on the left and **Live** (one gauge
+for each selected channel) and **Setup** (marker button, external
 wideband, AI profile request, profile notes) on the right. The profile
-picker, Start, Record and Add marker sit above both. Each row offers Poll
+picker sits above both. Each row offers Poll
 and, where the connected ECU supports it, Push at 20 or 100 Hz; each source
 has one color everywhere. Choosing a source means collect+record, never
 graph. Named logging profiles keep both the channels and their Push rates.
-**Telemetry tab (implemented)** owns all graphing: its sidebar lists
-only logged params (checkbox or name toggles that param's graph;
-All/None toggles graphing only); stacked per-param lanes on relative
-scales. The graph window is capped at 30 s — live view follows the
-history tail while recording; **Open log…** loads a saved CSV and plots
-it from the file buffer in the same window. Below the strips a scrub
-strip renders a bucketed activity overview of the whole log (combined
-min/max-normalized signal per bucket; knock-event buckets pinned red —
-knock *correction* never forces red; brighter = more activity), with
-click/drag to move the ≤30 s window anywhere along the timeline. Editor tab (implemented): ROM path + defs path (repo
+**Telemetry tab (implemented)** owns all graphing, in three views that share
+one set of graphs: **Live**, **Log file** and **Compare**. The list shows
+only logged channels (or the file's non-empty columns); clicking a row
+toggles its graph and All/None act on the list. A graph holds up to three
+channels of the same unit on one axis. Channels with a single value are
+listed as "Not changing" instead of graphed. Pointing at a graph reads every
+channel at that time. The visible window is 5 to 60 s. Live keeps the last
+two minutes per channel at any rate; **Pause** shows a copy of it while
+logging continues. Reducing samples for the screen keeps each step's lowest
+and highest value, so short spikes stay visible, and lines break at gaps
+over 1 s. The timeline above the graphs shows a bucketed activity overview
+(combined min/max-normalized signal per bucket; knock-event buckets red —
+knock *correction* never forces red) and moves the window on click or drag.
+Named graph sets are saved in `graph_layouts.json` in the store. Editor tab (implemented): ROM path + defs path (repo
 folder or single XML; file & folder pickers) → Open ROM → filterable
 table list. A single click opens or focuses the table’s own window. The
 main Editor never renders table cells. Maps of at least 2×2 cells offer a
@@ -703,7 +708,7 @@ that every firmware variant or physical configuration has been tested.
 ideas (§13.3) are not counted twice. See §13.4 for proposed sequencing.
 
 1. **Vehicle active DTC scans; stored diagnostics (simulated and experimental OBD).**
-   Diagnostics → **Read DTCs** requires an open saved vehicle and a connected,
+   Diagnostics → **Scan DTCs** requires an open saved vehicle and a connected,
    identified ECU matching its saved ECU ID. The optional odometer entry is
    whole US miles. The worker reads fresh temporary SSM DTC bits via A8 using
    the ECU-matched SSM logger catalog; there is no dependency on Logger samples.
@@ -714,9 +719,12 @@ ideas (§13.3) are not counted twice. See §13.4 for proposed sequencing.
    Each code appears once, marked Active, Stored or Active + stored; the
    history count uses that same union. Clearing stored faults is a separate
    confirmed action that never modifies archived reports.
-   History shows only the selected vehicle’s local scan dates/times and counts.
-   Select a row to open a separate report page with mileage, ECU, scan source
-   (including simulation), and codes with their descriptions. New reports retain
+   The tab lists only the selected vehicle’s reports by month, newest first,
+   beside the open report with mileage, ECU, scan source (including
+   simulation), and codes with their descriptions. Each report is compared
+   with the scan before it in time: New, Same and Gone. A scan without stored
+   codes never proves that a code was absent. A report can be deleted in the
+   UI after a second click; agents cannot delete reports. New reports retain
    the matched definitions offline; older reports use matching definitions when
    available. Changing vehicles closes the previous report.
    `get_dtc_history` reads reports and supplies the capture target;
@@ -851,23 +859,23 @@ ideas (§13.3) are not counted twice. See §13.4 for proposed sequencing.
    SIM columns are separate from real measurements. Open-ROM TGV assignments
    are file evidence only. No automatic mixture corrections or new ECU reads.
    CAN pods and physical controller/voltage tests remain future work.
-8. **Configurable gauge dashboard + audible alarms (implemented).** In
-   Logger → Live → Arrange gauges, add or drag currently selected channels
-   (e.g. boost, AFR, coolant, knock retard or gear where the active
-   definitions provide them). Reorder by dragging or with Up/Down.
-   Each tile shows its exact logger engineering unit and current zone.
-   The range sets the bar scale; optional low/high warning and critical
-   thresholds use those same units. Windows can play one system warning
+8. **Gauges with warning limits + audible alarms (implemented).** Logger →
+   Live shows one gauge for every selected channel, in an even grid and in
+   the order of the Selected list. There is no separate gauge layout.
+   Clicking a gauge sets optional low/high warning and critical limits in
+   its exact logger engineering unit. A gauge with limits also shows its
+   zone and a bar; the range sets the bar scale. Windows can play one system warning
    sound per debounced critical excursion, re-armed after clearing the
    threshold by the configured hysteresis. Mute persists globally for the
    dashboard; the colors remain visible. Alarms work across desktop tabs
    but do not replay after mute, expiry, stop, or loss of the connection.
    Poll and Push v2 use actual per-channel observations, not cached
-   display values. Values older than 500 ms and disabled or unavailable
-   channels are blank. Only ordered settings are saved in the active
+   display values. Alarms ignore values older than 500 ms. A gauge goes
+   blank after two seconds without a value, and when logging stops. Only
+   the limits are saved in the active
    manager root's `gauge-dashboard.json`, not live values or alarms.
    MCP/copilot: `get_gauge_dashboard` reads choices/settings/readings;
-   `set_gauge_dashboard` replaces the ordered settings and is policy-gated.
+   `set_gauge_dashboard` replaces the limits and is policy-gated.
    Offline coverage: `-p rt-core --test gauges`, `-p rt-agent --test gauges`,
    and `-p rt-app --lib gauge_ui`.
 9. **Patch catalog + live-tune manager surface.** The ECU patch set (our
@@ -1124,7 +1132,8 @@ verifying.
   `dry_run` (**default `true`**; real write requires explicit `false`).
   Agent calls always require human confirmation, including restore.
   `restore_ecu_flash` uses the recorded backup, not an arbitrary image.
-- Diagnostics: image selection, SHA-256, dry run, explicit confirmation
+- Vehicles → Tunes → **Write ROM file…**, and the Editor's review page:
+  image selection, SHA-256, dry run, explicit confirmation
   for a real write, phase/block progress and a persistent result banner.
 - SSM quiesce: identical to backup — no logging/polling may run; worker
   suspends the app link and restores after (kernel stays resident until

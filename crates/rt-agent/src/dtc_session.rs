@@ -165,6 +165,22 @@ impl Session {
         })
     }
 
+    /// Delete one report of the open vehicle, on the user's own request.
+    pub fn delete_dtc_report(&self, vehicle_id: &str, id: &str) -> Result<(), String> {
+        let root = {
+            let scope = self.dtc_scope.lock().unwrap();
+            let open = scope.selected.as_ref().filter(|(_, v)| v == vehicle_id);
+            open.ok_or("The open vehicle changed.")?.0.clone()
+        };
+        let store = Store::open_existing(&root).map_err(|e| e.to_string())?;
+        store
+            .delete_dtc_report(vehicle_id, id)
+            .map_err(|e| e.to_string())?;
+        let args = serde_json::json!({"vehicle_id": vehicle_id, "report_id": id});
+        self.audit("ui", "delete_dtc_report", &args, "ok");
+        Ok(())
+    }
+
     pub(crate) fn capture_active_dtcs(&self, args: &Value) -> Result<DtcReport, String> {
         let (root, id, epoch) = {
             let scope = self.dtc_scope.lock().unwrap();

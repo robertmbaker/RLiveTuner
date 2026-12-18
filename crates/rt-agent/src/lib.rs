@@ -6,6 +6,7 @@ mod args;
 mod diagnostics;
 mod flash_backup;
 mod flash_write;
+pub mod history;
 pub mod hub;
 mod log_tools;
 mod map_edit;

@@ -1,7 +1,9 @@
+//! Diagnostics tab: scan for trouble codes, and the open vehicle's reports.
+use std::collections::BTreeSet;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use egui::Ui;
+use egui::{Align, Color32, Label, Layout, RichText, Sense, Ui, UiBuilder, vec2};
 use rt_agent::{
     hub::{DtcHistory, DtcTarget, Session},
     registry,
@@ -9,143 +11,86 @@ use rt_agent::{
 use rt_core::tunestore::{DtcReport, DtcSource, StoredScan};
 use serde_json::Value;
 
+use super::diagnostics_ui::DiagnosticsPanel;
+use super::theme;
+
+const ROW_H: f32 = 44.0;
+const CODE_W: f32 = 76.0;
+const STATE_W: f32 = 120.0;
+const SINCE_W: f32 = 100.0;
+const NEW: Color32 = Color32::from_rgb(0x8C, 0xC8, 0xFF);
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Filter {
+    #[default]
+    All,
+    Active,
+    Stored,
+    New,
+}
+
 #[derive(Default)]
 pub(super) struct ActiveDtcPanel {
     key: Option<(u64, u64, bool)>,
     refresh_at: Option<Instant>,
     history: Option<Result<DtcHistory, String>>,
+    /// Report being read. The newest one when unset.
     selected: Option<String>,
+    filter: Filter,
+    find: String,
+    confirm_delete: Option<String>,
     prompt: Option<DtcTarget>,
     mileage: String,
     running: Option<mpsc::Receiver<Result<Value, String>>>,
     note: Option<Result<String, String>>,
 }
 
-fn unique_codes(report: &DtcReport) -> std::collections::BTreeSet<&String> {
-    report.codes.iter().chain(report.stored.codes()).collect()
+fn codes(report: &DtcReport) -> BTreeSet<&str> {
+    let all = report.codes.iter().chain(report.stored.codes());
+    all.map(String::as_str).collect()
 }
 
-fn summary(report: &DtcReport) -> String {
-    let timestamp = chrono::DateTime::from_timestamp(report.captured_at, 0)
-        .map(|t| {
-            t.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_else(|| format!("Unix timestamp {}", report.captured_at));
-    let count = unique_codes(report).len();
-    let unit = if count == 1 { "DTC" } else { "DTCs" };
-    format!("{timestamp}  ·  {count} {unit}")
+/// Whether the ECU had this code, or `None` when the scan cannot tell because
+/// its stored codes were not read.
+fn had(report: &DtcReport, code: &str) -> Option<bool> {
+    if codes(report).contains(code) {
+        return Some(true);
+    }
+    matches!(report.stored, StoredScan::Read { .. }).then_some(false)
+}
+
+/// Codes of `before` that `report` shows are no longer there.
+fn gone<'a>(report: &DtcReport, before: &'a DtcReport) -> Vec<&'a str> {
+    let mut all: Vec<_> = codes(before).into_iter().collect();
+    all.retain(|code| had(report, code) == Some(false));
+    all
+}
+
+fn local(report: &DtcReport, format: &str) -> String {
+    chrono::DateTime::from_timestamp(report.captured_at, 0).map_or_else(
+        || format!("Unix time {}", report.captured_at),
+        |t| t.with_timezone(&chrono::Local).format(format).to_string(),
+    )
+}
+
+fn count(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+fn miles(report: &DtcReport) -> String {
+    let miles = report.mileage_mi;
+    miles.map_or_else(|| "Mileage not recorded".into(), |mi| format!("{mi} mi"))
+}
+
+fn description<'a>(report: &'a DtcReport, code: &str) -> &'a str {
+    let text = report.descriptions.get(code).map(String::as_str);
+    text.unwrap_or("Description unavailable for this ECU.")
 }
 
 impl ActiveDtcPanel {
-    pub(super) fn show_report(&mut self, ui: &mut Ui, epoch: u64) -> bool {
-        let Some(id) = &self.selected else {
-            return false;
-        };
-        // Resolve by immutable scan ID, never by list position or timestamp.
-        let selected = self
-            .history
-            .as_ref()
-            .and_then(|h| h.as_ref().ok())
-            .filter(|h| h.vehicle_epoch == epoch)
-            .and_then(|h| {
-                h.reports
-                    .iter()
-                    .find(|r| &r.id == id)
-                    .map(|r| (&h.vehicle_name, r))
-            });
-        let Some((vehicle, report)) = selected else {
-            self.selected = None;
-            return false;
-        };
-        let back = ui.button("Back to Diagnostics").clicked();
-        ui.heading("DTC report");
-        ui.strong(vehicle);
-        ui.label(summary(report));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                report
-                    .mileage_mi
-                    .map_or_else(|| "Mileage not recorded".into(), |mi| format!("{mi} mi")),
-            );
-            ui.label(format!("ECU {}", report.ecu_id));
-            ui.label(match report.source {
-                DtcSource::SsmActive => "SSM / OBD",
-                DtcSource::Mock => "Simulated scan",
-            });
-        });
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .id_salt(("report", id))
-            .show(ui, |ui| {
-                if report.codes.is_empty() {
-                    ui.label("No active DTCs detected");
-                }
-                match &report.stored {
-                    StoredScan::NotScanned => {
-                        ui.label("Stored codes were not recorded in this older report.");
-                    }
-                    StoredScan::Unavailable { reason } => {
-                        ui.colored_label(
-                            super::theme::BAD,
-                            format!("Stored codes unavailable: {reason}"),
-                        );
-                    }
-                    StoredScan::Read { codes, .. } if codes.is_empty() => {
-                        ui.label("No stored DTCs detected");
-                    }
-                    _ => {}
-                }
-                for code in unique_codes(report) {
-                    ui.horizontal(|ui| {
-                        ui.monospace(code);
-                        ui.strong(
-                            match (
-                                report.codes.contains(code),
-                                report.stored.codes().contains(code),
-                            ) {
-                                (true, true) => "Active + stored",
-                                (true, false) => "Active",
-                                _ => "Stored",
-                            },
-                        );
-                    });
-                    ui.label(
-                        report
-                            .descriptions
-                            .get(code)
-                            .map(String::as_str)
-                            .unwrap_or("Description unavailable for this ECU."),
-                    );
-                    ui.separator();
-                }
-                if let StoredScan::Read {
-                    frames,
-                    frame_error,
-                    ..
-                } = &report.stored
-                {
-                    if let Some(error) = frame_error {
-                        ui.label(format!("Freeze frame unavailable: {error}"));
-                    }
-                    for f in frames {
-                        ui.label(format!(
-                            "{} — {} rpm, {} °C, {} km/h",
-                            f.code, f.rpm, f.coolant_c, f.vehicle_speed_kph
-                        ));
-                    }
-                }
-            });
-        if back {
-            self.selected = None;
-            self.refresh_at = None;
-        }
-        true
-    }
-
     pub(super) fn cancel_prompt(&mut self) {
         self.prompt = None;
+        self.confirm_delete = None;
     }
 
     pub(super) fn show(
@@ -153,11 +98,64 @@ impl ActiveDtcPanel {
         ui: &mut Ui,
         session: &Arc<Session>,
         vehicle_epoch: u64,
-        controls: &mut super::diagnostics_ui::DiagnosticsPanel,
+        controls: &mut DiagnosticsPanel,
     ) {
+        self.update(session, vehicle_epoch);
+        egui::Panel::top("diagnostics_tools").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.tools(ui, session, vehicle_epoch, controls);
+            ui.add_space(4.0);
+        });
+        let history = match self.history.take() {
+            Some(Ok(history)) => history,
+            other => {
+                theme::main_area(ui, |ui| {
+                    if let Some(Err(error)) = &other {
+                        ui.weak(error);
+                    }
+                });
+                self.history = other;
+                return;
+            }
+        };
+        egui::Panel::left("diagnostics_reports")
+            .resizable(true)
+            .default_size(290.0)
+            .size_range(230.0..=460.0)
+            .show(ui, |ui| self.report_list(ui, &history.reports));
+        theme::main_area(ui, |ui| {
+            let reports = &history.reports;
+            let at = self.open_report(reports);
+            match reports.get(at) {
+                Some(report) => self.report(
+                    ui,
+                    session,
+                    &history.vehicle_id,
+                    report,
+                    reports.get(at + 1),
+                ),
+                None => {
+                    ui.weak("Scan the vehicle to save its first report.");
+                }
+            }
+        });
+        self.history = Some(Ok(history));
+    }
+
+    /// Index of the report being read. Reports are newest first.
+    fn open_report(&self, reports: &[DtcReport]) -> usize {
+        let id = self.selected.as_ref();
+        id.and_then(|id| reports.iter().position(|r| r.id == *id))
+            .unwrap_or(0)
+    }
+
+    fn update(&mut self, session: &Arc<Session>, vehicle_epoch: u64) {
         let st = session.worker.status.load_full();
         let key = (vehicle_epoch, st.connection_epoch, st.connected);
         if self.key != Some(key) {
+            if self.key.is_none_or(|old| old.0 != vehicle_epoch) {
+                self.selected = None;
+            }
             self.key = Some(key);
             self.cancel_prompt();
             self.note = None;
@@ -165,23 +163,27 @@ impl ActiveDtcPanel {
             self.running = None;
         }
         if let Some(rx) = &self.running {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.running = None;
-                    self.note = Some(result.map(|report| {
-                        if report["stored"]["status"] == "unavailable" {
-                            "Partial report saved. Stored codes unavailable; open the report for details.".into()
-                        } else {
-                            "DTC report saved.".into()
-                        }
-                    }));
-                    self.refresh_at = None;
-                }
+            let result = match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => None,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.running = None;
-                    self.note = Some(Err("Scan result unavailable".into()));
+                    Some(Err("Scan result unavailable".into()))
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Ok(result) => Some(result),
+            };
+            if let Some(result) = result {
+                self.running = None;
+                self.refresh_at = None;
+                if result.is_ok() {
+                    self.selected = None;
+                }
+                let saved = result.map(|report| {
+                    if report["stored"]["status"] == "unavailable" {
+                        "Report saved, but the stored codes could not be read.".into()
+                    } else {
+                        "Report saved.".into()
+                    }
+                });
+                self.note = Some(saved.map_err(|e| format!("Scan not saved: {e}")));
             }
         }
         let now = Instant::now();
@@ -190,118 +192,391 @@ impl ActiveDtcPanel {
             self.history = Some(session.dtc_history());
             self.refresh_at = Some(now + Duration::from_secs(1));
         }
-        ui.heading("Diagnostic trouble codes");
-        ui.label("Scan active and stored codes together and save one vehicle report.");
-        let target = match self.history.as_ref() {
-            Some(Ok(history)) => {
-                ui.label(&history.vehicle_name);
-                if let Some(reason) = history.capture_unavailable {
-                    ui.label(reason);
-                }
-                history.capture_target.clone()
-            }
-            Some(Err(error)) => {
-                ui.label(error);
-                None
-            }
-            None => None,
-        };
-        if self.prompt.is_some() && self.prompt != target {
-            self.cancel_prompt();
-        }
-        let open_prompt = self.prompt.is_none()
-            && ui
-                .add_enabled(
-                    target.is_some() && self.running.is_none(),
-                    egui::Button::new("Read DTCs"),
-                )
-                .clicked();
-        if open_prompt {
-            self.prompt = target;
-            self.mileage.clear();
-            self.note = None;
+    }
+
+    fn tools(
+        &mut self,
+        ui: &mut Ui,
+        session: &Arc<Session>,
+        vehicle_epoch: u64,
+        controls: &mut DiagnosticsPanel,
+    ) {
+        let history = self.history.as_ref().and_then(|h| h.as_ref().ok());
+        let target = history.and_then(|h| h.capture_target.clone());
+        let name = history.map(|h| h.vehicle_name.clone()).unwrap_or_default();
+        let blocked = history.and_then(|h| h.capture_unavailable);
+        if self.prompt != target {
+            self.prompt = None;
         }
         if let Some(target) = self.prompt.clone() {
-            let input_id = ui.make_persistent_id("dtc_mileage");
-            ui.label("Mileage (US miles, optional)");
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.mileage)
-                    .hint_text("e.g. 123456")
-                    .id(input_id)
-                    .desired_width(144.0),
-            );
-            if open_prompt {
-                field.request_focus();
-            }
-            let mileage = match self.mileage.trim() {
-                "" => Ok(None),
-                value => value.parse::<u64>().map(Some),
-            };
-            if mileage.is_err() {
-                ui.colored_label(super::theme::BAD, "Enter whole US miles or leave blank.");
-            }
+            self.scan_prompt(ui, session, target);
+        } else {
+            let idle = self.running.is_none() && !controls.busy();
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(mileage.is_ok(), egui::Button::new("Scan and save"))
-                    .clicked()
-                {
-                    let mut args = serde_json::json!(target);
-                    if let Ok(Some(miles)) = mileage {
-                        args["mileage_mi"] = serde_json::json!(miles);
-                    }
-                    let (tx, rx) = mpsc::channel();
-                    let session = session.clone();
-                    std::thread::spawn(move || {
-                        let _ =
-                            tx.send(registry::call(&session, "capture_active_dtcs", &args, "ui"));
+                let scan = theme::primary_button("Scan DTCs…");
+                if ui.add_enabled(target.is_some() && idle, scan).clicked() {
+                    self.prompt = target;
+                    self.mileage.clear();
+                    self.note = None;
+                }
+                ui.colored_label(theme::GOOD, name);
+                if let Some(reason) = blocked {
+                    ui.weak(reason);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(self.running.is_none(), |ui| {
+                        controls.buttons(ui, session, vehicle_epoch);
                     });
-                    self.running = Some(rx);
-                    self.cancel_prompt();
-                }
-                if ui.button("Cancel scan").clicked() {
-                    self.cancel_prompt();
-                }
+                });
             });
         }
         if self.running.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Reading active and stored DTCs…");
+                ui.label("Reading active and stored codes…");
             });
         }
-        if let Some(note) = &self.note {
-            match note {
-                Ok(message) => ui.label(message),
-                Err(error) => {
-                    ui.colored_label(super::theme::BAD, format!("Scan not saved: {error}"))
-                }
-            };
-        }
-        ui.add_enabled_ui(self.running.is_none() && self.prompt.is_none(), |ui| {
-            controls.show(ui, session, vehicle_epoch)
-        });
-        if let Some(Ok(history)) = &self.history {
-            ui.separator();
-            ui.heading("DTC history");
-            if history.reports.is_empty() {
-                ui.label("No saved DTC reports.");
-            } else {
-                egui::ScrollArea::vertical()
-                    .id_salt(("dtc_reports", vehicle_epoch))
-                    .max_height(230.0)
-                    .show(ui, |ui| {
-                        for report in &history.reports {
-                            if ui
-                                .push_id(&report.id, |ui| ui.button(summary(report)))
-                                .inner
-                                .clicked()
-                            {
-                                self.selected = Some(report.id.clone());
-                                self.prompt = None;
-                            }
-                        }
-                    });
+        match &self.note {
+            Some(Ok(text)) => {
+                ui.label(text);
             }
+            Some(Err(error)) => {
+                ui.colored_label(theme::BAD, error);
+            }
+            None => {}
         }
+        controls.messages(ui, session);
+    }
+
+    fn scan_prompt(&mut self, ui: &mut Ui, session: &Arc<Session>, target: DtcTarget) {
+        let mileage = match self.mileage.trim() {
+            "" => Ok(None),
+            text => text.replace(',', "").parse::<u64>().map(Some),
+        };
+        ui.horizontal(|ui| {
+            ui.label("Mileage (optional)");
+            let field = egui::TextEdit::singleline(&mut self.mileage)
+                .hint_text("e.g. 123456")
+                .desired_width(100.0);
+            theme::text_field(ui, field);
+            ui.weak("miles");
+            let scan = theme::primary_button("Scan and save");
+            if ui.add_enabled(mileage.is_ok(), scan).clicked() {
+                let mut args = serde_json::json!(target);
+                if let Ok(Some(miles)) = mileage {
+                    args["mileage_mi"] = serde_json::json!(miles);
+                }
+                let (tx, rx) = mpsc::channel();
+                let session = session.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(registry::call(&session, "capture_active_dtcs", &args, "ui"));
+                });
+                self.running = Some(rx);
+                self.prompt = None;
+            }
+            if ui.button("Cancel scan").clicked() {
+                self.prompt = None;
+            }
+            if mileage.is_err() {
+                ui.colored_label(theme::BAD, "Enter whole miles or leave this blank.");
+            }
+        });
+    }
+
+    fn report_list(&mut self, ui: &mut Ui, reports: &[DtcReport]) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong("Reports");
+            ui.weak(format!("· {}", reports.len()));
+        });
+        if reports.is_empty() {
+            ui.weak("No saved DTC reports.");
+            return;
+        }
+        let open = self.open_report(reports);
+        egui::ScrollArea::vertical()
+            .id_salt("dtc_reports")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut month = String::new();
+                for (i, report) in reports.iter().enumerate() {
+                    let this = local(report, "%B %Y");
+                    if this != month {
+                        ui.add_space(6.0);
+                        ui.colored_label(theme::MUTED, &this);
+                        ui.add_space(3.0);
+                        month = this;
+                    }
+                    if report_row(ui, report, i == open) {
+                        self.selected = Some(report.id.clone());
+                        self.filter = Filter::All;
+                        self.find.clear();
+                        self.confirm_delete = None;
+                    }
+                }
+            });
+    }
+
+    fn report(
+        &mut self,
+        ui: &mut Ui,
+        session: &Session,
+        vehicle_id: &str,
+        report: &DtcReport,
+        before: Option<&DtcReport>,
+    ) {
+        ui.horizontal(|ui| {
+            let title = RichText::new(local(report, "%b %-d, %Y, %-I:%M %p"));
+            ui.label(title.size(16.0).strong());
+            ui.weak(miles(report));
+            ui.weak(format!("ECU {}", report.ecu_id));
+            if report.source == DtcSource::Mock {
+                ui.colored_label(theme::WARN, "Simulated scan");
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !theme::confirm_delete(ui, &mut self.confirm_delete, &report.id, "Delete") {
+                    return;
+                }
+                self.note = Some(match session.delete_dtc_report(vehicle_id, &report.id) {
+                    Ok(()) => {
+                        self.selected = before.map(|r| r.id.clone());
+                        self.refresh_at = None;
+                        Ok("Report deleted.".into())
+                    }
+                    Err(error) => Err(format!("Delete failed: {error}")),
+                });
+            });
+        });
+        let active: BTreeSet<_> = report.codes.iter().map(String::as_str).collect();
+        let stored: BTreeSet<_> = report.stored.codes().iter().map(String::as_str).collect();
+        let mut all: Vec<_> = codes(report).into_iter().collect();
+        all.sort_by_key(|code| (!active.contains(code), *code));
+        let is_new = |code: &str| before.and_then(|b| had(b, code)) == Some(false);
+        let new = all.iter().filter(|c| is_new(c)).count();
+        let gone = before.map(|b| gone(report, b)).unwrap_or_default();
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 24.0;
+            let mut stat = |n: usize, label: &str, color: Color32| {
+                ui.vertical(|ui| {
+                    let ink = if n == 0 { theme::MUTED } else { color };
+                    ui.label(RichText::new(n.to_string()).size(22.0).color(ink));
+                    ui.weak(label);
+                });
+            };
+            stat(active.len(), "Active", theme::BAD);
+            stat(stored.len(), "Stored", theme::WARN);
+            if before.is_some() {
+                stat(new, "New since last scan", NEW);
+                stat(gone.len(), "Gone since last scan", theme::GOOD);
+            }
+        });
+        match &report.stored {
+            StoredScan::NotScanned => {
+                ui.weak("Stored codes were not recorded in this older report.");
+            }
+            StoredScan::Unavailable { reason } => {
+                ui.colored_label(theme::BAD, format!("Stored codes unavailable: {reason}"));
+            }
+            StoredScan::Read { .. } => {}
+        }
+        ui.add_space(6.0);
+        if all.is_empty() {
+            ui.label("No codes found in this scan.");
+        } else {
+            ui.horizontal(|ui| {
+                let find = egui::TextEdit::singleline(&mut self.find)
+                    .hint_text("Find a code or description")
+                    .desired_width(210.0);
+                theme::text_field(ui, find);
+                for (filter, label, n) in [
+                    (Filter::All, "All", all.len()),
+                    (Filter::Active, "Active", active.len()),
+                    (Filter::Stored, "Stored", stored.len()),
+                    (Filter::New, "New", new),
+                ] {
+                    if filter == Filter::New && before.is_none() {
+                        continue;
+                    }
+                    let text = format!("{label} {n}");
+                    ui.selectable_value(&mut self.filter, filter, text);
+                }
+            });
+        }
+        ui.add_space(4.0);
+        let find = self.find.to_lowercase();
+        all.retain(|code| {
+            let listed = match self.filter {
+                Filter::All => true,
+                Filter::Active => active.contains(code),
+                Filter::Stored => stored.contains(code),
+                Filter::New => is_new(code),
+            };
+            let text = format!("{code} {}", description(report, code)).to_lowercase();
+            listed && find.split_whitespace().all(|word| text.contains(word))
+        });
+        egui::ScrollArea::vertical()
+            .id_salt(("dtc_report", &report.id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for &code in &all {
+                    let state = match (active.contains(code), stored.contains(code)) {
+                        (true, true) => ("Active + stored", theme::BAD),
+                        (true, false) => ("Active", theme::BAD),
+                        _ => ("Stored", theme::WARN),
+                    };
+                    let since = match before.map(|b| had(b, code)) {
+                        Some(Some(true)) => ("Same", theme::MUTED),
+                        Some(Some(false)) => ("New", NEW),
+                        _ => ("", theme::MUTED),
+                    };
+                    code_row(ui, code, description(report, code), state, since);
+                    freeze_frames(ui, report, code);
+                    ui.separator();
+                }
+                if let StoredScan::Read {
+                    frame_error: Some(error),
+                    ..
+                } = &report.stored
+                {
+                    ui.weak(format!("Freeze frame unavailable: {error}"));
+                }
+                if let Some(before) = before
+                    && !gone.is_empty()
+                    && self.filter == Filter::All
+                    && find.is_empty()
+                {
+                    ui.add_space(6.0);
+                    ui.strong("Gone since last scan");
+                    for code in gone {
+                        let none = ("", theme::MUTED);
+                        code_row(ui, code, description(before, code), none, none);
+                    }
+                }
+            });
+    }
+}
+
+/// One saved scan in the list. True when clicked.
+fn report_row(ui: &mut Ui, report: &DtcReport, open: bool) -> bool {
+    let size = vec2(ui.available_width(), ROW_H);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response.clicked();
+    }
+    let fill = if open {
+        ui.visuals().selection.bg_fill.gamma_multiply(0.6)
+    } else if response.hovered() {
+        ui.visuals().faint_bg_color
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 3.0, fill);
+    let inner = rect.shrink2(vec2(8.0, 5.0));
+    let stacked = Layout::top_down(Align::Min);
+    let ui = &mut ui.new_child(UiBuilder::new().max_rect(inner).layout(stacked));
+    let text = |text: RichText| Label::new(text).selectable(false).truncate();
+    let total = codes(report).len();
+    ui.horizontal(|ui| {
+        ui.add(text(RichText::new(local(report, "%b %-d, %-I:%M %p"))));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add(text(if total == 0 {
+                RichText::new("No codes").color(theme::GOOD)
+            } else {
+                RichText::new(count(total, "code")).strong()
+            }));
+        });
+    });
+    let mut detail = miles(report);
+    if total > 0 {
+        let (active, stored) = (report.codes.len(), report.stored.codes().len());
+        detail.push_str(&format!(" · {active} active"));
+        if matches!(report.stored, StoredScan::Read { .. }) {
+            detail.push_str(&format!(", {stored} stored"));
+        }
+    }
+    ui.add(text(RichText::new(detail).size(12.0).color(theme::MUTED)));
+    response.clicked()
+}
+
+fn code_row(
+    ui: &mut Ui,
+    code: &str,
+    description: &str,
+    state: (&str, Color32),
+    since: (&str, Color32),
+) {
+    let gaps = 3.0 * ui.spacing().item_spacing.x;
+    let rest = ui.available_width() - CODE_W - STATE_W - SINCE_W - gaps;
+    ui.horizontal(|ui| {
+        let mut cell = |width: f32, text: RichText| {
+            let size = vec2(width.max(40.0), 20.0);
+            let left = Layout::left_to_right(Align::Center);
+            ui.allocate_ui_with_layout(size, left, |ui| {
+                ui.set_min_width(size.x);
+                ui.add(Label::new(text).truncate())
+            })
+            .inner
+        };
+        cell(CODE_W, RichText::new(code).monospace().size(14.0).strong());
+        cell(rest, RichText::new(description)).on_hover_text(description);
+        cell(STATE_W, RichText::new(state.0).color(state.1));
+        cell(SINCE_W, RichText::new(since.0).color(since.1));
+    });
+}
+
+fn freeze_frames(ui: &mut Ui, report: &DtcReport, code: &str) {
+    let StoredScan::Read { frames, .. } = &report.stored else {
+        return;
+    };
+    for f in frames.iter().filter(|f| f.code == code) {
+        ui.horizontal(|ui| {
+            ui.add_space(CODE_W + ui.spacing().item_spacing.x);
+            ui.label(
+                RichText::new(format!(
+                    "Freeze frame: {} rpm, {} °C, {} km/h",
+                    f.rpm, f.coolant_c, f.vehicle_speed_kph
+                ))
+                .color(theme::MUTED),
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan(active: &[&str], stored: Option<&[&str]>) -> DtcReport {
+        let own = |codes: &[&str]| codes.iter().map(|c| (*c).to_owned()).collect();
+        DtcReport {
+            stored: stored.map_or(StoredScan::NotScanned, |codes| StoredScan::Read {
+                codes: own(codes),
+                frames: vec![],
+                frame_error: None,
+            }),
+            id: "1".into(),
+            captured_at: 0,
+            ecu_id: String::new(),
+            mileage_mi: None,
+            source: DtcSource::Mock,
+            codes: own(active),
+            descriptions: Default::default(),
+        }
+    }
+
+    #[test]
+    fn changes_are_claimed_only_when_the_scans_show_them() {
+        let before = scan(&["P0171"], Some(&["P0171", "P0456"]));
+        let now = scan(&["P0102"], Some(&["P0171"]));
+        assert_eq!(had(&before, "P0102"), Some(false));
+        assert_eq!(had(&before, "P0171"), Some(true));
+        assert_eq!(gone(&now, &before), ["P0456"]);
+        // without the stored codes, a missing code may still be stored
+        let partial = scan(&["P0102"], None);
+        assert_eq!(had(&partial, "P0171"), None);
+        assert!(gone(&partial, &before).is_empty());
     }
 }

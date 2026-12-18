@@ -1,25 +1,33 @@
-//! Telemetry's offline multi-recording workspace. Live and single-file
-//! viewing keep their own selection, timeline and parser state.
+//! Telemetry's Compare view: saved recordings overlaid or subtracted, offline.
+//! It shares its graphs with the Live and Log file views.
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
-use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Ui, vec2};
+use egui::{Align, Color32, Layout, Sense, Shape, Stroke, Ui, vec2};
 use rt_comms::log_compare::{
-    Align, Comparison, Lane, Metric, Recording, SessionReport, compare, session_report,
+    Align as TimeAlign, Comparison, Delta, Lane, Metric, Recording, SessionReport, compare,
+    session_report,
 };
 use serde_json::json;
 
+use crate::app::telemetry_ui::{
+    ACTIVITY_BUCKETS, ActivityBucket, Telemetry, activity, footer, show_graphs, side_list, window,
+};
+use crate::telemetry_graph::{
+    Channel, FEW_COLORS, GAP_S, Runs, Style, Trace, View, decimate, number, timeline, with_unit,
+};
 use crate::theme;
 
-const COLORS: [Color32; 8] = [
-    Color32::from_rgb(93, 181, 255),
-    theme::WARN,
-    theme::GOOD,
-    theme::BAD,
+const MAX_SOURCES: usize = 8;
+/// Recordings other than A and B.
+const EXTRA: [Color32; 6] = [
     Color32::from_rgb(190, 139, 246),
+    theme::WARN,
     Color32::from_rgb(248, 145, 200),
     Color32::from_rgb(176, 207, 102),
+    theme::BAD,
     Color32::from_rgb(240, 244, 252),
 ];
 
@@ -42,7 +50,6 @@ impl Source {
 }
 
 pub(crate) struct LogComparison {
-    pub active: bool,
     sources: Vec<Source>,
     pending: Option<Receiver<LoadResult>>,
     errors: Vec<String>,
@@ -51,16 +58,18 @@ pub(crate) struct LogComparison {
     delta: bool,
     assume_units: bool,
     gap_s: f64,
-    window_s: f64,
     scrub_s: f64,
     selected: BTreeSet<Lane>,
     cache: Option<(Comparison, SessionReport)>,
+    /// Channels with one value in every recording.
+    flat: BTreeSet<Lane>,
+    activity: Vec<ActivityBucket>,
+    activity_span: (f64, f64),
 }
 
 impl Default for LogComparison {
     fn default() -> Self {
         Self {
-            active: false,
             sources: Vec::new(),
             pending: None,
             errors: Vec::new(),
@@ -69,23 +78,24 @@ impl Default for LogComparison {
             delta: false,
             assume_units: false,
             gap_s: 0.25,
-            window_s: 30.,
             scrub_s: 0.,
             selected: BTreeSet::new(),
             cache: None,
+            flat: BTreeSet::new(),
+            activity: Vec::new(),
+            activity_span: (0., 0.),
         }
     }
 }
 
 impl LogComparison {
     pub fn load(&mut self, paths: Vec<PathBuf>) {
-        self.active = true;
         if paths.is_empty() || self.pending.is_some() {
             return;
         }
         self.errors.clear();
         let mut seen: BTreeSet<_> = self.sources.iter().map(|s| s.log.path.clone()).collect();
-        let room = COLORS.len().saturating_sub(self.sources.len());
+        let room = MAX_SOURCES.saturating_sub(self.sources.len());
         let mut paths: Vec<_> = paths
             .into_iter()
             .map(|p| p.canonicalize().unwrap_or(p))
@@ -94,7 +104,7 @@ impl LogComparison {
         if paths.len() > room {
             self.errors.push(format!(
                 "Comparison supports up to {} recordings.",
-                COLORS.len()
+                MAX_SOURCES
             ));
             paths.truncate(room);
         }
@@ -108,10 +118,14 @@ impl LogComparison {
         });
     }
 
-    fn harvest(&mut self) {
-        let Some(rx) = self.pending.as_ref() else {
-            return;
-        };
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty() && self.pending.is_none()
+    }
+
+    /// Take finished recordings. Returns a channel worth graphing at first.
+    fn harvest(&mut self) -> Option<Lane> {
+        let rx = self.pending.as_ref()?;
+        let mut suggested = None;
         match rx.try_recv() {
             Ok(results) => {
                 let was_empty = self.sources.is_empty();
@@ -136,7 +150,7 @@ impl LogComparison {
                         })
                         .or_else(|| source.log.lanes().next())
                     {
-                        self.selected.insert(lane.clone());
+                        suggested = Some(lane.clone());
                     }
                     self.scrub_s = 0.;
                 }
@@ -149,6 +163,7 @@ impl LogComparison {
             }
             Err(TryRecvError::Empty) => {}
         }
+        suggested
     }
 
     fn offset(&self, idx: usize) -> f64 {
@@ -159,8 +174,8 @@ impl LogComparison {
         }
     }
 
-    fn align(&self) -> Align {
-        Align {
+    fn align(&self) -> TimeAlign {
+        TimeAlign {
             b_offset_ms: self.offset(self.b) * 1000.,
             max_gap_ms: self.gap_s * 1000.,
             assume_same_untagged_units: self.assume_units,
@@ -197,55 +212,374 @@ impl LogComparison {
     }
 
     /// Returns a draft for the existing copilot composer, never sends it.
-    pub fn show(&mut self, ui: &mut Ui) -> Option<String> {
-        self.harvest();
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Back to Live / File").clicked() {
-                self.active = false;
-            }
-            if ui
-                .add_enabled(
-                    self.pending.is_none() && self.sources.len() < COLORS.len(),
-                    egui::Button::new("Add recordings…"),
-                )
-                .clicked()
-                && let Some(paths) = rfd::FileDialog::new()
-                    .add_filter("Log files", &["csv", "log", "rlt"])
-                    .pick_files()
-            {
-                self.load(paths);
-            }
-            ui.selectable_value(&mut self.delta, false, "Overlay");
-            ui.selectable_value(&mut self.delta, true, "A − B");
-            if self.pending.is_some() {
-                ui.spinner();
-            }
+    pub fn show(&mut self, ui: &mut Ui, telem: &mut Telemetry, root: &Path) -> Option<String> {
+        if let Some(lane) = self.harvest()
+            && !self.lanes().iter().any(|l| telem.graphs.contains(l))
+        {
+            telem.graphs.add(&lane);
+        }
+        egui::Panel::top("compare_tools").show(ui, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| self.tools(ui, telem, root));
+            ui.add_space(2.0);
         });
-        if !self.active {
-            return None;
-        }
-        for e in &self.errors {
-            ui.colored_label(theme::BAD, e);
-        }
         if self.sources.is_empty() {
-            ui.label("Add saved recordings to overlay them or compare A against B. No adapter is needed.");
+            theme::main_area(ui, |ui| {
+                self.error_list(ui);
+                ui.label(
+                    "Add saved recordings to overlay them or compare A against B. \
+                     No adapter is needed.",
+                );
+            });
             return None;
         }
 
+        let lanes = self.lanes();
+        let selected: BTreeSet<Lane> = lanes
+            .iter()
+            .filter(|l| telem.graphs.contains(l))
+            .cloned()
+            .collect();
+        if selected != self.selected {
+            self.selected = selected;
+            self.cache = None;
+        }
+        if self.cache.is_none() {
+            self.analyze();
+        }
+
+        let (lo, hi) = self.span();
+        let (from, to) = window(lo, hi, self.scrub_s, telem.window_s);
+        let cursor = telem.cursor.filter(|t| (from..=to).contains(t));
+        let at = cursor.unwrap_or(to);
+        let channels: Vec<_> = lanes.iter().map(|l| self.channel(l, at)).collect();
+        footer(ui, &format!("Values at {at:.2} s from the start of A"));
+        side_list(ui, telem, &channels);
+        let mut draft = None;
+        theme::main_area(ui, |ui| {
+            self.error_list(ui);
+            draft = self.report(ui);
+            let labels: Vec<_> = self
+                .sources
+                .iter()
+                .enumerate()
+                .flat_map(|(i, s)| s.log.markers.iter().map(move |m| (i, m)))
+                .map(|(i, m)| {
+                    let t = m.time_ms / 1e3 + self.offset(i);
+                    (t, m.label.clone(), self.ink(i))
+                })
+                .collect();
+            let markers: Vec<_> = labels
+                .iter()
+                .map(|(t, label, ink)| (*t, label.as_str(), *ink))
+                .collect();
+            let view = View {
+                from,
+                to,
+                markers: &markers,
+                cursor,
+            };
+            if let Some(t) = timeline(ui, (lo, hi), &self.activity, self.activity_span, &view) {
+                self.scrub_s = t - (to - from) / 2.0;
+            }
+            ui.add_space(4.0);
+            if self.selected.is_empty() {
+                ui.colored_label(
+                    theme::MUTED,
+                    "No graphs \u{2014} click a channel in the list to graph it.",
+                );
+            } else if !self.delta || self.delta_notes(ui) {
+                let steps = ui.available_width().max(100.0) as usize;
+                if self.sources.len() > 2 && !self.delta {
+                    telem.colors.count = FEW_COLORS;
+                }
+                show_graphs(ui, telem, &channels, &view, |k| {
+                    self.traces(&channels[k].lane, &view, steps)
+                });
+            }
+        });
+        draft
+    }
+
+    fn error_list(&self, ui: &mut Ui) {
+        for e in &self.errors {
+            ui.colored_label(theme::BAD, e);
+        }
+    }
+
+    fn tools(&mut self, ui: &mut Ui, telem: &mut Telemetry, root: &Path) {
+        let room = self.pending.is_none() && self.sources.len() < MAX_SOURCES;
+        if ui
+            .add_enabled(room, egui::Button::new("Add recordings\u{2026}"))
+            .clicked()
+            && let Some(paths) = rfd::FileDialog::new()
+                .add_filter("Log files", &["csv", "log", "rlt"])
+                .pick_files()
+        {
+            self.load(paths);
+        }
+        if !self.sources.is_empty() {
+            theme::sticky_menu(ui, "Align \u{25be}", |ui| self.alignment(ui));
+        }
+        ui.selectable_value(&mut self.delta, false, "Overlay");
+        ui.selectable_value(&mut self.delta, true, "A \u{2212} B");
+        if self.pending.is_some() {
+            ui.spinner();
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            telem.view_controls(ui, root);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                egui::ScrollArea::horizontal().show(ui, |ui| self.legend(ui));
+            });
+        });
+    }
+
+    fn legend(&self, ui: &mut Ui) {
+        for (i, src) in self.sources.iter().enumerate() {
+            let (rect, _) = ui.allocate_exact_size(vec2(18.0, 8.0), Sense::hover());
+            let ends = [rect.left_center(), rect.right_center()];
+            let stroke = Stroke::new(2.0, self.ink(i));
+            if self.role(i) == Some("B") {
+                ui.painter()
+                    .extend(Shape::dashed_line(&ends, stroke, 4.0, 3.0));
+            } else {
+                ui.painter().line_segment(ends, stroke);
+            }
+            if let Some(role) = self.role(i) {
+                ui.label(role);
+            }
+            ui.label(src.name())
+                .on_hover_text(src.log.path.display().to_string());
+            ui.add_space(6.0);
+        }
+    }
+
+    fn role(&self, i: usize) -> Option<&'static str> {
+        (i == self.a)
+            .then_some("A")
+            .or((i == self.b).then_some("B"))
+    }
+
+    /// A and B take the channel's color. Other recordings have their own.
+    fn ink(&self, i: usize) -> Color32 {
+        if self.role(i).is_some() {
+            return theme::FG;
+        }
+        let others = (0..i).filter(|&k| self.role(k).is_none()).count();
+        EXTRA[others % EXTRA.len()]
+    }
+
+    fn lanes(&self) -> BTreeSet<Lane> {
+        self.sources
+            .iter()
+            .flat_map(|s| s.log.lanes().chain(&s.log.ambiguous))
+            .cloned()
+            .collect()
+    }
+
+    fn span(&self) -> (f64, f64) {
+        let sources = self.sources.iter().enumerate();
+        sources.fold((0.0_f64, 0.0_f64), |(lo, hi), (i, src)| {
+            let offset = self.offset(i);
+            let last = src.log.times_ms.last().copied().unwrap_or(0.0);
+            let last = src
+                .log
+                .markers
+                .iter()
+                .map(|m| m.time_ms)
+                .fold(last, f64::max);
+            (lo.min(offset), hi.max(last / 1000. + offset))
+        })
+    }
+
+    /// Everything that depends on the recordings, offsets and graphs.
+    fn analyze(&mut self) {
+        self.flat = self
+            .lanes()
+            .into_iter()
+            .filter(|lane| {
+                let mut values = self
+                    .sources
+                    .iter()
+                    .filter_map(|s| s.log.values(lane))
+                    .flatten()
+                    .filter(|v| v.is_finite());
+                values
+                    .next()
+                    .is_some_and(|first| values.all(|v| v == first))
+            })
+            .collect();
+        if let Some(Source { log, .. }) = self.sources.get(self.a) {
+            let times = log.times_ms.iter().map(|t| t / 1e3);
+            let last = times.clone().next_back().unwrap_or(0.0);
+            let columns = self.selected.iter().filter_map(|lane| {
+                let values = log.values(lane)?.iter().copied();
+                Some((lane.name.as_str(), times.clone().zip(values)))
+            });
+            self.activity = activity((0.0, last), ACTIVITY_BUCKETS, columns);
+            self.activity_span = (0.0, last);
+        }
+        self.cache = self.pair().map(|(a, b)| {
+            (
+                compare(a, b, self.align(), Some(&self.selected)),
+                session_report(a, b, self.align()),
+            )
+        });
+    }
+
+    fn value_at(&self, i: usize, lane: &Lane, t: f64) -> Option<f64> {
+        let log = &self.sources.get(i)?.log;
+        let values = log.values(lane)?;
+        let t = (t - self.offset(i)) * 1000.;
+        let end = log.times_ms.partition_point(|&x| x <= t);
+        (0..end)
+            .rev()
+            .take_while(|&k| t - log.times_ms[k] <= GAP_S * 1000.)
+            .map(|k| values[k])
+            .find(|v| v.is_finite())
+    }
+
+    /// The A − B series of one channel, with A's times.
+    fn delta_of(&self, lane: &Lane) -> Option<(&[f64], &Delta)> {
+        let (a, _) = self.pair()?;
+        let deltas = &self.cache.as_ref()?.0.deltas;
+        Some((&a.times_ms, deltas.iter().find(|d| d.lane == *lane)?))
+    }
+
+    fn delta_at(&self, lane: &Lane, t: f64) -> Option<f64> {
+        let (times, d) = self.delta_of(lane)?;
+        let k = times.partition_point(|&x| x <= t * 1000.).checked_sub(1)?;
+        d.values[k].filter(|_| t * 1000. - times[k] <= GAP_S * 1000.)
+    }
+
+    fn channel(&self, lane: &Lane, at: f64) -> Channel {
+        let unit = lane.unit.clone().unwrap_or_default();
+        let have = self
+            .sources
+            .iter()
+            .filter(|s| s.log.values(lane).is_some())
+            .count();
+        let [a, b] = [self.a, self.b].map(|i| self.value_at(i, lane, at).unwrap_or(f64::NAN));
+        let (name, value, graph_value) = if self.delta {
+            let d = self.delta_at(lane, at).unwrap_or(f64::NAN);
+            let name = format!("A \u{2212} B: {}", lane.label());
+            (name, number(d), with_unit(d, &unit))
+        } else if self.sources.len() > 1 {
+            let both = format!("A {} \u{b7} B {}", number(a), number(b));
+            (lane.label(), number(a), both)
+        } else {
+            (lane.label(), number(a), with_unit(a, &unit))
+        };
+        Channel {
+            lane: lane.clone(),
+            name,
+            detail: (
+                lane.unit.clone().unwrap_or_else(|| "unit unknown".into()),
+                theme::MUTED,
+            ),
+            value,
+            graph_value,
+            unit,
+            flat: !self.delta && self.flat.contains(lane),
+            apart: !self.delta && lane.unit.is_none() && !self.assume_units && have > 1,
+        }
+    }
+
+    fn traces(&self, lane: &Lane, view: &View, steps: usize) -> Vec<Trace> {
+        // Compare breaks lines by its own gap limit, not the general one.
+        let reduce = |runs: Runs| -> Runs {
+            runs.into_iter()
+                .flat_map(|run| {
+                    decimate(run.into_iter(), (view.from, view.to), steps, f64::INFINITY)
+                })
+                .collect()
+        };
+        if self.delta {
+            let Some((times, d)) = self.delta_of(lane) else {
+                return Vec::new();
+            };
+            let runs = trace_window(
+                times,
+                0.,
+                view.from,
+                view.to,
+                |i| d.values[i],
+                |i| d.join_previous[i],
+            );
+            return vec![Trace {
+                style: Style::Solid,
+                caption: String::new(),
+                runs: reduce(runs),
+                at_cursor: view.cursor.and_then(|t| self.delta_at(lane, t)),
+            }];
+        }
+        self.sources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, src)| {
+                let v = src.log.values(lane)?;
+                let t = &src.log.times_ms;
+                let runs = trace_window(
+                    t,
+                    self.offset(i),
+                    view.from,
+                    view.to,
+                    |i| v[i].is_finite().then_some(v[i]),
+                    |i| {
+                        v[i - 1].is_finite()
+                            && v[i].is_finite()
+                            && t[i] - t[i - 1] <= self.gap_s * 1000.
+                    },
+                );
+                Some(Trace {
+                    style: match self.role(i) {
+                        Some("A") => Style::Solid,
+                        Some(_) => Style::Dashed,
+                        None => Style::Thin(self.ink(i)),
+                    },
+                    caption: src.name(),
+                    runs: reduce(runs),
+                    at_cursor: view.cursor.and_then(|t| self.value_at(i, lane, t)),
+                })
+            })
+            .collect()
+    }
+
+    /// Why a difference is missing. False when there is nothing to draw.
+    fn delta_notes(&self, ui: &mut Ui) -> bool {
+        let Some((comparison, _)) = &self.cache else {
+            ui.label("Add two recordings for A \u{2212} B.");
+            return false;
+        };
+        if comparison.overlap_ms.is_none() {
+            ui.colored_label(theme::WARN, "A and B do not overlap. Adjust the B offset.");
+        }
+        for (lane, reason) in &comparison.unavailable {
+            ui.colored_label(theme::WARN, format!("{}: {reason}", lane.label()));
+        }
+        true
+    }
+
+    fn alignment(&mut self, ui: &mut Ui) {
         let mut dirty = false;
         let mut remove = None;
-        ui.collapsing("Recordings and alignment", |ui| {
-            ui.label("A is the elapsed-time reference. Positive offsets move traces later. Assign A and B below.");
-            for i in 0..self.sources.len() {
-                ui.push_id(i, |ui| ui.horizontal_wrapped(|ui| {
+        ui.label("A is the elapsed-time reference. Positive offsets move traces later. Assign A and B below.");
+        for i in 0..self.sources.len() {
+            ui.push_id(i, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.radio(self.a == i, "A").clicked() && self.a != i {
-                        if self.b == i { self.b = self.a; }
+                        if self.b == i {
+                            self.b = self.a;
+                        }
                         self.a = i;
                         self.scrub_s = 0.;
                         dirty = true;
                     }
-                    if ui.radio(self.b == i, "B").clicked() && self.b != i && self.sources.len() > 1 {
-                        if self.a == i { self.a = self.b; }
+                    if ui.radio(self.b == i, "B").clicked() && self.b != i && self.sources.len() > 1
+                    {
+                        if self.a == i {
+                            self.a = self.b;
+                        }
                         self.b = i;
                         self.scrub_s = 0.;
                         dirty = true;
@@ -254,81 +588,52 @@ impl LogComparison {
                     if i == self.a {
                         ui.label("0 s (reference)");
                     } else {
-                        dirty |= ui.add(egui::DragValue::new(&mut src.offset_s).speed(0.01)
-                            .range(-86400.0..=86400.0).suffix(" s offset")).changed();
+                        dirty |= ui
+                            .add(
+                                egui::DragValue::new(&mut src.offset_s)
+                                    .speed(0.01)
+                                    .range(-86400.0..=86400.0)
+                                    .suffix(" s offset"),
+                            )
+                            .changed();
                     }
-                    if ui.small_button("Remove").clicked() { remove = Some(i); }
-                    ui.colored_label(COLORS[i], src.name()).on_hover_text(src.log.path.display().to_string());
-                    if !src.log.ambiguous.is_empty() { ui.colored_label(theme::WARN, "duplicate lanes excluded"); }
-                }));
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Gap limit");
-                dirty |= ui.add(egui::DragValue::new(&mut self.gap_s).speed(0.01).range(0.001..=60.).suffix(" s")).changed();
-                dirty |= ui.checkbox(&mut self.assume_units, "I confirm untagged matching columns use the same units").changed();
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.label(src.name())
+                        .on_hover_text(src.log.path.display().to_string());
+                    if !src.log.ambiguous.is_empty() {
+                        ui.colored_label(theme::WARN, "duplicate lanes excluded");
+                    }
+                })
             });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Gap limit");
+            dirty |= ui
+                .add(
+                    egui::DragValue::new(&mut self.gap_s)
+                        .speed(0.01)
+                        .range(0.001..=60.)
+                        .suffix(" s"),
+                )
+                .changed();
+            dirty |= ui
+                .checkbox(
+                    &mut self.assume_units,
+                    "I confirm untagged matching columns use the same units",
+                )
+                .changed();
         });
         if let Some(i) = remove {
             self.remove(i);
         }
-        if self.sources.is_empty() {
-            self.selected.clear();
-            return None;
-        }
-        ui.horizontal_wrapped(|ui| {
-            for (i, src) in self.sources.iter().enumerate() {
-                let role = if i == self.a {
-                    "A"
-                } else if i == self.b {
-                    "B"
-                } else {
-                    "Overlay"
-                };
-                ui.label(role);
-                ui.colored_label(COLORS[i], src.name())
-                    .on_hover_text(src.log.path.display().to_string());
-            }
-        });
-        let lanes: BTreeSet<_> = self
-            .sources
-            .iter()
-            .flat_map(|s| s.log.lanes().chain(&s.log.ambiguous))
-            .cloned()
-            .collect();
-        self.selected.retain(|l| lanes.contains(l));
-        ui.collapsing("Comparison channels", |ui| {
-            if ui.small_button("None").clicked() {
-                dirty = true;
-                self.selected.clear();
-            }
-            egui::ScrollArea::vertical()
-                .max_height(185.)
-                .show(ui, |ui| {
-                    for lane in &lanes {
-                        let mut on = self.selected.contains(lane);
-                        if ui.checkbox(&mut on, lane.label()).changed() {
-                            if on {
-                                self.selected.insert(lane.clone());
-                            } else {
-                                self.selected.remove(lane);
-                            }
-                            dirty = true;
-                        }
-                    }
-                });
-        });
         if dirty {
             self.cache = None;
         }
-        if self.cache.is_none()
-            && let Some((a, b)) = self.pair()
-        {
-            self.cache = Some((
-                compare(a, b, self.align(), Some(&self.selected)),
-                session_report(a, b, self.align()),
-            ));
-        }
+    }
 
+    fn report(&self, ui: &mut Ui) -> Option<String> {
         let mut draft = None;
         if let Some((comparison, report)) = &self.cache {
             egui::CollapsingHeader::new("Session delta report").show(ui, |ui| {
@@ -340,135 +645,7 @@ impl LogComparison {
                     .show(ui, |ui| report_ui(ui, comparison, report));
             });
         }
-        self.charts(ui);
         draft
-    }
-
-    fn charts(&mut self, ui: &mut Ui) {
-        let (lo, hi) =
-            self.sources
-                .iter()
-                .enumerate()
-                .fold((0.0_f64, 0.0_f64), |(lo, hi), (i, src)| {
-                    let offset = self.offset(i);
-                    (
-                        lo.min(offset),
-                        hi.max(
-                            src.log
-                                .markers
-                                .iter()
-                                .map(|m| m.time_ms)
-                                .fold(src.log.times_ms.last().copied().unwrap_or(0.0), f64::max)
-                                / 1000.
-                                + offset,
-                        ),
-                    )
-                });
-        let width = self.window_s.min((hi - lo).max(0.001));
-        let rightmost = (hi - width).max(lo);
-        self.scrub_s = self.scrub_s.clamp(lo, rightmost);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Elapsed time from A start");
-            ui.add(
-                egui::DragValue::new(&mut self.window_s)
-                    .range(1.0..=30.)
-                    .speed(0.5)
-                    .suffix(" s window"),
-            );
-            ui.add_enabled(
-                rightmost > lo,
-                egui::Slider::new(&mut self.scrub_s, lo..=rightmost).suffix(" s"),
-            );
-        });
-        let (from, to) = (self.scrub_s, self.scrub_s + width);
-        let ticks: Vec<_> = self
-            .sources
-            .iter()
-            .enumerate()
-            .flat_map(|(i, source)| source.log.markers.iter().map(move |m| (i, m)))
-            .map(|(i, m)| {
-                (
-                    m.time_ms / 1000.0 + self.offset(i),
-                    m.label.as_str(),
-                    COLORS[i],
-                )
-            })
-            .collect();
-        crate::marker_timeline::strip(ui, &ticks, from, to);
-        if self.selected.is_empty() {
-            ui.label("Select channels to plot.");
-            return;
-        }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if self.delta {
-                let Some((comparison, _)) = &self.cache else {
-                    ui.label("Add two recordings for A − B.");
-                    return;
-                };
-                let Some((a, _)) = self.pair() else {
-                    return;
-                };
-                if comparison.overlap_ms.is_none() {
-                    ui.colored_label(theme::WARN, "A and B do not overlap. Adjust the B offset.");
-                }
-                for (lane, reason) in &comparison.unavailable {
-                    ui.colored_label(theme::WARN, format!("{}: {reason}", lane.label()));
-                }
-                for d in &comparison.deltas {
-                    ui.label(format!("A − B: {}", d.lane.label()));
-                    if d.stats.count == 0 {
-                        ui.colored_label(theme::MUTED, "No compatible aligned samples.");
-                    }
-                    let trace = trace_window(
-                        &a.times_ms,
-                        0.,
-                        from,
-                        to,
-                        |i| d.values[i],
-                        |i| d.join_previous[i],
-                    );
-                    paint_lane(ui, &[(theme::GOOD, trace)], from, to, true);
-                }
-            } else {
-                for lane in &self.selected {
-                    let traces: Vec<_> = self
-                        .sources
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, src)| {
-                            let v = src.log.values(lane)?;
-                            let t = &src.log.times_ms;
-                            let step = trace_window(
-                                t,
-                                self.offset(i),
-                                from,
-                                to,
-                                |i| v[i].is_finite().then_some(v[i]),
-                                |i| {
-                                    v[i - 1].is_finite()
-                                        && v[i].is_finite()
-                                        && t[i] - t[i - 1] <= self.gap_s * 1000.
-                                },
-                            );
-                            Some((i, step))
-                        })
-                        .collect();
-                    if lane.unit.is_none() && !self.assume_units && traces.len() > 1 {
-                        for (i, trace) in traces {
-                            ui.label(format!("{} · {}", lane.label(), self.sources[i].name()));
-                            paint_lane(ui, &[(COLORS[i], trace)], from, to, false);
-                        }
-                    } else {
-                        ui.label(lane.label());
-                        let traces: Vec<_> = traces
-                            .into_iter()
-                            .map(|(i, trace)| (COLORS[i], trace))
-                            .collect();
-                        paint_lane(ui, &traces, from, to, false);
-                    }
-                }
-            }
-        });
     }
 }
 
@@ -536,8 +713,6 @@ fn report_ui(ui: &mut Ui, c: &Comparison, r: &SessionReport) {
     }
 }
 
-type Runs = Vec<Vec<(f64, f64)>>;
-
 fn trace_window(
     times: &[f64],
     offset_s: f64,
@@ -564,94 +739,4 @@ fn trace_window(
         runs.push(run);
     }
     runs
-}
-
-fn paint_lane(ui: &mut Ui, traces: &[(Color32, Runs)], from: f64, to: f64, signed: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.), Sense::hover());
-    let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, 2., theme::BG);
-    let plot = Rect::from_min_max(rect.min + vec2(3., 5.), rect.max - vec2(3., 5.));
-    let mut lo = if signed { 0. } else { f64::INFINITY };
-    let mut hi = if signed { 0. } else { f64::NEG_INFINITY };
-    for (_, runs) in traces {
-        for &(_, v) in runs.iter().flatten() {
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
-    }
-    if !traces.iter().any(|(_, r)| !r.is_empty()) {
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "No samples in this window",
-            egui::FontId::proportional(12.),
-            theme::MUTED,
-        );
-        return;
-    }
-    let pos = |t, v| {
-        let scale = hi.abs().max(lo.abs()).max(1.);
-        let dy = if hi > lo {
-            ((v / scale - lo / scale) / (hi / scale - lo / scale)) as f32
-        } else {
-            0.5
-        };
-        Pos2::new(
-            plot.left() + ((t - from) / (to - from)) as f32 * plot.width(),
-            plot.bottom() - dy * plot.height(),
-        )
-    };
-    if signed {
-        painter.line_segment([pos(from, 0.), pos(to, 0.)], Stroke::new(1., theme::MUTED));
-    }
-    for (color, runs) in traces {
-        for run in runs {
-            if run.len() == 1 {
-                painter.circle_filled(pos(run[0].0, run[0].1), 2., *color);
-            } else {
-                let stride = run.len().div_ceil(1200);
-                let mut points = Vec::new();
-                for chunk in run.chunks(stride) {
-                    let min = chunk
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
-                        .unwrap()
-                        .0;
-                    let max = chunk
-                        .iter()
-                        .enumerate()
-                        .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
-                        .unwrap()
-                        .0;
-                    let mut idx = [0, min, max, chunk.len() - 1];
-                    idx.sort_unstable();
-                    let mut prev = None;
-                    for i in idx {
-                        if prev != Some(i) {
-                            points.push(pos(chunk[i].0, chunk[i].1));
-                        }
-                        prev = Some(i);
-                    }
-                }
-                painter.add(Shape::line(points, Stroke::new(1.5, *color)));
-            }
-        }
-    }
-    painter.text(
-        plot.left_top(),
-        egui::Align2::LEFT_TOP,
-        format!("{hi:.3}"),
-        egui::FontId::monospace(11.),
-        theme::MUTED,
-    );
-    if lo != hi {
-        painter.text(
-            plot.left_bottom(),
-            egui::Align2::LEFT_BOTTOM,
-            format!("{lo:.3}"),
-            egui::FontId::monospace(11.),
-            theme::MUTED,
-        );
-    }
 }

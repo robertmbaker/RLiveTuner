@@ -8,13 +8,13 @@ use crate::{
     markers::LogMarker,
     worker::{LogData, read_log_csv},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[path = "log_metrics.rs"]
 mod metrics;
 pub use metrics::*;
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Lane {
     pub name: String,
     pub unit: Option<String>,

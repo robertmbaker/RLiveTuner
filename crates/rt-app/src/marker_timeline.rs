@@ -1,6 +1,4 @@
-use egui::{Color32, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
-
-use crate::theme;
+use egui::{Color32, Rect, Response, Stroke, Ui, pos2};
 
 pub(crate) fn paint_ticks(
     ui: &Ui,
@@ -29,21 +27,4 @@ pub(crate) fn paint_ticks(
     if !nearby.is_empty() {
         response.clone().on_hover_text_at_pointer(nearby.join("\n"));
     }
-}
-
-pub(crate) fn strip(ui: &mut Ui, markers: &[(f64, &str, Color32)], from: f64, to: f64) {
-    let count = markers
-        .iter()
-        .filter(|(time, _, _)| (from..=to).contains(time))
-        .count();
-    if count == 0 {
-        return;
-    }
-    ui.horizontal(|ui| {
-        ui.label(format!("Markers: {count}"));
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width().max(4.0), 16.0), Sense::hover());
-        ui.painter().rect_filled(rect, 2.0, theme::BG);
-        paint_ticks(ui, &response, rect, markers, from, to);
-    });
 }

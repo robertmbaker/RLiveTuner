@@ -21,7 +21,7 @@ For tables with at least two rows and two columns, choose **3D Surface** to insp
 
    The blue outline spans four columns and three rows. Check that the line below the grid reads `12 cells selected (4x3)` before applying an operation to all 12 cells. This practice table uses synthetic raw values.
 
-   ![Demo fuel table with a rectangular selection from coordinates (2,2) to (5,4).](images/editor-selection.png)
+   ![Demo fuel table with twelve cells outlined in blue and 12 cells selected (4x3) below the grid.](images/editor-selection.png)
 3. Choose the operation in the table below. Review the resulting grid. Editable axis headers change the breakpoints used to interpret entire rows or columns.
 4. Use **Save as** to create a new file. Use **Compare ROM** to check the changes against your baseline before archiving.
 
@@ -41,7 +41,7 @@ For tables with at least two rows and two columns, choose **3D Surface** to insp
 
 Log parameters that match the axis names and select **Trace**. The cursor follows the current operating cell. If there is no cursor, check both axis channels and live sampling. The arrow keys and triangle controls change the traced cell by the table’s **Step**. They **edit** the table, not just move the cursor. Avoid unintended changes by checking the ROM/RAM view and active status first.
 
-![Trace enabled with a warning that neither axis matches a live logging parameter.](images/editor-trace.png)
+![Trace enabled with a warning below the grid that X and Y have no live reading.](images/editor-trace.png)
 
 ## Compare revisions or check a limited ECU region
 

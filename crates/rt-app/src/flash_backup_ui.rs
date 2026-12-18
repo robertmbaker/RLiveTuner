@@ -2,7 +2,6 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use rt_agent::{hub::Session, registry};
-use rt_comms::mock_flash::FlashProfile;
 use rt_comms::ssm_can::denso_backup::BackupProfile;
 use serde_json::{Value, json};
 
@@ -46,15 +45,7 @@ impl Choice {
 
 #[derive(Default)]
 pub(super) struct FlashBackupPanel {
-    connection: Option<u64>,
-    selected: bool,
-    path: String,
-    pending: Option<mpsc::Receiver<Result<Value, String>>>,
-    result: Option<Result<Value, String>>,
-
     // physical DensoCAN kernel read (bench ECU; read-only)
-    read_for_editor: bool,
-    open_saved_read: bool,
     staged_epoch: Option<u64>,
     staged_live: bool,
     physical_connection: Option<(u64, u64)>,
@@ -79,100 +70,16 @@ pub(super) struct FlashBackupPanel {
 }
 
 impl FlashBackupPanel {
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, session: &Arc<Session>) {
-        self.show_status(ui, session, &session.worker.status.load_full());
-    }
-
+    /// Reading and writing on one page, for tests.
+    #[cfg(test)]
     pub(super) fn show_status(
         &mut self,
         ui: &mut egui::Ui,
         session: &Arc<Session>,
         status: &rt_core::snapshot::WorkerStatus,
     ) {
-        let connection =
-            (status.connected && status.mock_flash_backup).then_some(status.connection_epoch);
-        if connection != self.connection {
-            self.selected = false;
-            self.connection = connection;
-        }
-        if let Some(rx) = &self.pending {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.pending = None;
-                    self.result = Some(result);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.pending = None;
-                    self.result = Some(Err("Mock backup worker did not return a result.".into()));
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ui.ctx().request_repaint_after(Duration::from_millis(50))
-                }
-            }
-        }
         self.kernel_menu(ui, status);
-        if status.connected && !status.mock_flash_backup {
-            self.show_physical(ui, session, status, false);
-            self.show_write(ui, session, status);
-            return;
-        }
-        ui.separator();
-        ui.heading("Full flash backup (mock only)");
-        ui.label("Synthetic image; not vehicle data or usable for recovery.");
-        if connection.is_none() {
-            ui.label("Connect the mock driver to save a simulated backup.");
-        } else {
-            ui.add_enabled_ui(self.pending.is_none() && !status.running, |ui| {
-                ui.checkbox(&mut self.selected, format!("Select {} (1 MiB)", FlashProfile::NAME));
-                ui.horizontal(|ui| {
-                    if ui.button("Choose destination…").clicked()
-                        && let Some(path) = rfd::FileDialog::new().set_file_name("ecu.mock-flash.bin").save_file()
-                    {
-                        if let Some(path) = path.to_str() {
-                            self.path = path.to_owned();
-                        } else {
-                            self.result = Some(Err("Choose a backup path representable as text.".into()));
-                        }
-                    }
-                });
-                ui.add(egui::TextEdit::singleline(&mut self.path)
-                    .desired_width(f32::INFINITY).hint_text("Absolute path ending in .mock-flash.bin"));
-                if ui.add_enabled(self.selected && !self.path.trim().is_empty(), egui::Button::new("Save mock backup")).clicked() {
-                    let args = json!({"profile":FlashProfile::NAME,"path":self.path,
-                        "expected_ecu_id":status.ecu_id,"connection_epoch":status.connection_epoch});
-                    let (tx, rx) = mpsc::channel();
-                    let session = session.clone();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(registry::call(&session, "backup_mock_ecu_flash", &args, "ui"));
-                    });
-                    self.result = None;
-                    self.pending = Some(rx);
-                    ui.ctx().request_repaint();
-                }
-            });
-            if status.running {
-                ui.label("Stop logging before saving a mock backup.");
-            }
-        }
-        if self.pending.is_some() {
-            ui.label("Reading and verifying mock CAN backup…");
-        }
-        match &self.result {
-            Some(Ok(report)) => {
-                ui.label(format!("Saved mock CAN backup ({} bytes).", report["size"]));
-                ui.label(report["path"].as_str().unwrap_or_default());
-                ui.monospace(format!(
-                    "SHA-256: {}",
-                    report["sha256"].as_str().unwrap_or_default()
-                ));
-            }
-            Some(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            None => {}
-        }
-
-        self.show_physical(ui, session, status, false);
+        self.show_physical(ui, session, status);
         self.show_write(ui, session, status);
     }
 
@@ -359,9 +266,6 @@ impl FlashBackupPanel {
     }
 
     pub(super) fn poll_read(&mut self) -> Option<Value> {
-        if std::mem::take(&mut self.open_saved_read) {
-            return self.physical_result.as_ref()?.as_ref().ok().cloned();
-        }
         if let Some(rx) = &self.physical_pending {
             match rx.try_recv() {
                 Ok(result) => {
@@ -372,10 +276,7 @@ impl FlashBackupPanel {
                     if opened.is_some() {
                         self.physical_path.clear();
                     }
-                    if self.read_for_editor {
-                        self.read_for_editor = false;
-                        return opened;
-                    }
+                    return opened;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.physical_pending = None;
@@ -395,7 +296,7 @@ impl FlashBackupPanel {
     pub(super) fn editor_read(&mut self, ui: &mut egui::Ui, session: &Arc<Session>) {
         let status = session.worker.status.load_full();
         self.kernel_menu(ui, &status);
-        self.show_physical(ui, session, &status, true);
+        self.show_physical(ui, session, &status);
     }
 
     pub(super) fn begin_editor_read(&mut self) {
@@ -447,6 +348,15 @@ impl FlashBackupPanel {
         self.show_write(ui, session, &status);
     }
 
+    /// Select a ROM file to write as it is.
+    pub(super) fn choose_image(&mut self, path: String) {
+        self.staged_epoch = None;
+        self.write_confirmed = false;
+        self.write_result = None;
+        self.write_image = path;
+        self.hash_selected_image();
+    }
+
     pub(super) fn stage_editor_image(&mut self, path: String, sha: String, epoch: u64, live: bool) {
         self.write_sha_pending = None;
         self.write_image = path;
@@ -466,7 +376,6 @@ impl FlashBackupPanel {
         ui: &mut egui::Ui,
         session: &Arc<Session>,
         status: &rt_core::snapshot::WorkerStatus,
-        for_editor: bool,
     ) {
         use std::sync::atomic::Ordering::Relaxed;
         let physical =
@@ -540,7 +449,6 @@ impl FlashBackupPanel {
                                 tx.send(registry::call(&session, "backup_ecu_flash", &args, "ui"));
                         });
                         self.physical_result = None;
-                        self.read_for_editor = for_editor;
                         self.physical_pending = Some(rx);
                         ui.ctx().request_repaint();
                     }
@@ -610,13 +518,6 @@ impl FlashBackupPanel {
                     "Power-cycle the ECU (ignition off, then on) to restore the application, \
                      then reconnect.",
                 );
-                if !for_editor
-                    && ui
-                        .add_enabled(!self.busy(), egui::Button::new("Open backup in Editor"))
-                        .clicked()
-                {
-                    self.open_saved_read = true;
-                }
             }
             Some(Err(error)) => {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -763,7 +664,7 @@ impl FlashBackupPanel {
             None => ui.colored_label(
                 ui.visuals().warn_fg_color,
                 "No full backup recorded — writing is allowed, but leaves NO on-bus recovery \
-                 source (restore needs a backup). Recommended: \"Read full ECU flash\" first.",
+                 source (restore needs a backup). Recommended: read the ECU first.",
             ),
         };
         ui.add_enabled_ui(
@@ -775,10 +676,7 @@ impl FlashBackupPanel {
                         .pick_file()
                 {
                     if let Some(path) = path.to_str() {
-                        self.staged_epoch = None;
-                        self.write_confirmed = false;
-                        self.write_image = path.to_owned();
-                        self.hash_selected_image();
+                        self.choose_image(path.to_owned());
                     }
                 }
                 if self.staged_epoch.is_some() {

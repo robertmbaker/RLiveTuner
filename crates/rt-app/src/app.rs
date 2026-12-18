@@ -19,7 +19,6 @@ use self::editor_ui::EcuRamSync;
 use self::logcfg_ui::LogCfgState;
 use self::manager_ui::VehicleDraft;
 use self::map_grid_ui::fit_map_window;
-use self::telemetry_ui::DEFAULT_TELEM_WINDOW_S;
 use crate::session::Session;
 use crate::theme;
 
@@ -63,7 +62,7 @@ mod profile_ui;
 #[path = "rom_compare_ui.rs"]
 mod rom_compare_ui;
 #[path = "telemetry_ui.rs"]
-mod telemetry_ui;
+pub(crate) mod telemetry_ui;
 #[path = "tuning_workflow.rs"]
 mod tuning_workflow;
 #[path = "vehicle_ui.rs"]
@@ -97,27 +96,10 @@ pub struct RtApp {
     session: Arc<Session>,
     tab: Tab,
     gauges: crate::gauge_ui::GaugeUi,
-    // Telemetry tab: stacked relative-scale graphs + log-file viewer
-    /// per-param graph visibility, independent of the logging selection
-    telem_show: Vec<bool>,
-    telem_legend: bool,
-    pub telem_source_file: bool,
-    /// stacked-graph viewport width, seconds (0 = whole source span)
-    pub telem_window_s: f64,
-    /// left edge of the scrub window in a file (seconds)
-    pub telem_scrub: f64,
-    /// graph ticks for a LOADED FILE's columns, keyed by the file's
-    /// own column names -- a file can be viewed with nothing logging
-    pub telem_show_file: std::collections::HashSet<String>,
-    log_data: Option<LogData>,
+    pub(crate) telem: telemetry_ui::Telemetry,
+    pub(crate) log_data: Option<LogData>,
     log_comparison: crate::log_compare_ui::LogComparison,
     log_loading: bool,
-    // per-bucket activity score (0..1) for the scrub strip of the
-    // loaded log; knock-event buckets are pinned to 1.0 (red)
-    pub log_activity: Vec<ActivityBucket>,
-    /// hash of (log file, graphed-column selection) the overview was
-    /// last computed for -- recompute the moment selection changes
-    pub log_activity_sig: u64,
     log_note: String,
     log_tx: Sender<Result<LogData, String>>,
     log_rx: Receiver<Result<LogData, String>>,
@@ -327,17 +309,10 @@ impl RtApp {
             session,
             tab,
             gauges: Default::default(),
-            telem_show: vec![false; ncols],
-            telem_legend: true,
-            telem_source_file: false,
-            telem_window_s: DEFAULT_TELEM_WINDOW_S,
-            telem_scrub: 0.0,
-            telem_show_file: std::collections::HashSet::new(),
+            telem: Default::default(),
             log_data: None,
             log_comparison: Default::default(),
             log_loading: false,
-            log_activity: Vec::new(),
-            log_activity_sig: 0,
             log_note: String::new(),
             log_tx,
             log_rx,
@@ -452,216 +427,224 @@ impl RtApp {
     // ---------------- ROM / tune manager (SPEC.md §8.1) ----------------
 
     fn status_bar(&mut self, ui: &mut Ui) {
-        let st = self.session.worker.status.load_full().as_ref().clone();
-        let was_unlocked = st.security_unlocked;
-        ui.horizontal(|ui| {
-            ui.menu_button("License", |ui| {
-                ui.set_max_width(380.0);
-                ui.label("RLiveTuner · Early alpha · No warranty");
-                ui.label("Based on PyRRhic © Shamit Som. Includes adaptations of FastECU protocols. See THIRD_PARTY.md for credits.");
-                ui.label("You may modify and redistribute the app under GNU AGPL v3 or later. GPL components retain their terms. See LICENSE and LICENSES for details.");
-                ui.label("Matching source accompanies each release. Only test equipment you own or are authorized to use. Check local emissions and road-use laws. ECU changes can damage equipment.");
-                ui.hyperlink_to("GNU AGPL v3", "https://www.gnu.org/licenses/agpl-3.0.html");
-            });
-            let state_color = if st.connected {
-                theme::GOOD
-            } else if st.running {
-                theme::WARN
-            } else {
-                theme::MUTED
-            };
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), Sense::hover());
-            ui.painter().circle_filled(rect.center(), 4.0, state_color);
-            let adapter_shown = if st.interface.is_empty() { "no adapter" } else { &st.interface };
-            ui.label(format!("{} · {}", adapter_shown, st.protocol));
-            ui.label(format!("[{}]", st.state));
-            if !st.ecu_id.is_empty() {
-                ui.label(format!("ECU {}", st.ecu_id));
-            }
-            if let Some(rs) = self.session.rom.lock().unwrap().as_ref() {
-                let n = rs.doc.edited.len();
-                ui.label(format!(
-                    "ROM {}{}",
-                    rs.store.roms[rs.rom_def_idx].xmlid,
-                    if n > 0 { format!(" ({n} edited)") } else { String::new() }
-                ));
-            }
-            // open vehicle context (manager tab) — every tune/log filed
-            // from here belongs to this vehicle (SPEC.md §8.1)
-            if self.mgr_vehicle.is_some() && st.vin_conflict(&self.mgr_saved_vin) {
-                if ui.button(egui::RichText::new("VIN mismatch - check Vehicles").color(theme::BAD)).clicked() {
-                    self.tab = Tab::Manager;
-                }
-            } else if !self.mgr_vehicle_name.is_empty() {
-                ui.colored_label(theme::GOOD, &self.mgr_vehicle_name);
-            }
+        // The buttons take their room first, so nothing can cover them.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            self.status_controls(ui);
             ui.separator();
-            if st.target_sample_hz == 0 {
-                // unpaced adapter: the hardware is the limit, show only what it delivers
-                ui.label(format!("{:.1} Hz (adapter max)", st.actual_sample_hz))
-                    .on_hover_text("unpaced adapter (OpenPort): no artificial poll cap — rate is bounded by the adapter and ECU responses");
-            } else {
-                ui.label(format!("{:.1}/{} Hz", st.actual_sample_hz, st.target_sample_hz));
-            }
-            if crate::dynamic_push_v2_ui::available(&st)
-                && st.running && st.dynamic_push_v2.active && st.push_hz > 0.0
-            {
-                ui.colored_label(theme::GOOD, format!("Push v2 {:.0} Hz", st.push_hz))
-                    .on_hover_text("Decoded v2 sample frames per second, not per-channel sample rate");
-            }
-            ui.label(format!("samples {}", st.total_samples));
-            if st.dropped_samples > 0 {
-                ui.colored_label(theme::WARN, format!("drops {}", st.dropped_samples));
-            }
-            if let Some(error) = &st.last_poll_error {
-                ui.colored_label(theme::BAD, format!("A8 poll: {} errors · {} timeouts", st.write_errors, st.poll_timeouts))
-                    .on_hover_text(format!("Last failure: {error}\nCurrent A8 plan: {} addresses", st.poll_addresses));
-            }
-            let mcp = self.session.mcp_port.load(std::sync::atomic::Ordering::Relaxed);
-            ui.colored_label(theme::MUTED, format!("MCP:{mcp}"));
-            ui.separator();
-            // adapter picker: the user chooses the PHY (mock driver is a
-            // selectable adapter); Connect swaps it under the worker.
-            // Logging never auto-starts — Start is separate.
-            egui::ComboBox::from_id_salt("adapter")
-                .selected_text(self.adapter_sel.clone())
-                .show_ui(ui, |ui| {
-                    for (d, hint) in [
-                        ("mock", "built-in ECU simulator (no cable)"),
-                        ("openport", "Tactrix Openport 2.0 (J2534/AT)"),
-                    ] {
-                        ui.selectable_value(
-                            &mut self.adapter_sel,
-                            d.to_string(),
-                            format!("{d} — {hint}"),
-                        );
-                    }
-                });
-            // one adapter at a time: the button toggles Connect /
-            // Disconnect on whatever is attached (not what the combo
-            // points at); nothing is connected until the user presses
-            // Connect — not even the mock driver
-            let attached = !st.interface.is_empty();
-            let btn = egui::Button::new(
-                egui::RichText::new(if attached { "Disconnect" } else { "Connect" })
-                    .color(if attached { theme::BAD } else { theme::GOOD }),
-            );
-            if ui
-                .add(btn)
-                .on_hover_text(if attached {
-                    format!(
-                        "detach {} (closes the bus link; logging pauses \
-                         until the next Connect)",
-                        st.interface
-                    )
-                } else {
-                    format!(
-                        "attach the selected adapter and open the ECU link \
-                         (only one adapter can be connected at a time; \
-                         connecting while one is live swaps it out)"
-                    )
-                })
-                .clicked()
-            {
-                if attached && !self.confirm_end_session() {
-                    return;
-                }
-                let tool = if attached { "disconnect" } else { "connect" };
-                let args = if attached {
-                    json!({})
-                } else {
-                    json!({"driver": self.adapter_sel.clone()})
-                };
-                match registry::call(&self.session, tool, &args, "ui") {
-                    Ok(_) => {
-                        if attached {
-                            self.ram_loading.clear();
-                            self.grid_ram.clear();
-                            self.surfaces.clear();
-                            self.ram_sync_rx = None;
-                            self.adapter_note = "disconnected".to_string();
-                        } else {
-                            // The status bar already names the adapter.
-                            self.adapter_note.clear();
-                        }
-                    }
-                    Err(e) => self.adapter_note = format!("{tool} failed: {e}"),
-                }
-            }
-            if !self.adapter_note.is_empty() {
-                ui.colored_label(
-                    if self.adapter_note.starts_with("connect failed") {
-                        theme::BAD
-                    } else {
-                        theme::GOOD
-                    },
-                    &self.adapter_note,
-                );
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let rec = self.session.recording();
-                let csv = self
-                    .rec_shown
-                    .clone()
-                    .unwrap_or_else(|| self.session.csv_path());
-                // The Logger tab has these in its own session strip.
-                let elsewhere = self.tab != Tab::Logger;
-                if elsewhere {
-                    self.record_button(ui);
-                    self.add_marker_button(ui, rec);
-                }
-                if !self.rec_note.is_empty() {
-                    ui.label(
-                        RichText::new(self.rec_note.clone())
-                            .small()
-                            .color(theme::MUTED),
-                    );
-                }
-                if !csv.as_os_str().is_empty() {
-                    if let Some(name) = csv.file_name() {
-                        ui.label(
-                            RichText::new(name.to_string_lossy().to_string())
-                                .small()
-                                .color(theme::MUTED),
-                        );
-                    }
-                    if ui
-                        .button("📂")
-                        .on_hover_text("open the sessions folder")
-                        .clicked()
-                    {
-                        if let Some(dir) = csv.parent() {
-                            #[cfg(windows)]
-                            std::process::Command::new("explorer")
-                                .arg(dir)
-                                .spawn()
-                                .ok();
-                            #[cfg(not(windows))]
-                            std::process::Command::new("xdg-open")
-                                .arg(dir)
-                                .spawn()
-                                .ok();
-                        }
-                    }
-                    ui.separator();
-                }
-                ui.separator();
-                if elsewhere {
-                    self.run_button(ui);
-                }
-                if ui
-                    .selectable_label(
-                        st.security_unlocked,
-                        if st.security_unlocked { "🔓 27" } else { "🔒 27" },
-                    )
-                    .on_hover_text("request security access (service 0x27)")
-                    .clicked()
-                    && !was_unlocked
-                {
-                    self.session.command(WorkerCommand::Unlock);
-                }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("status_info")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| ui.horizontal(|ui| self.status_info(ui)));
             });
         });
+    }
+
+    fn status_info(&mut self, ui: &mut Ui) {
+        let st = self.session.worker.status.load_full();
+        ui.menu_button("License", |ui| {
+            ui.set_max_width(380.0);
+            ui.label("RLiveTuner · Early alpha · No warranty");
+            ui.label("Based on PyRRhic © Shamit Som. Includes adaptations of FastECU protocols. See THIRD_PARTY.md for credits.");
+            ui.label("You may modify and redistribute the app under GNU AGPL v3 or later. GPL components retain their terms. See LICENSE and LICENSES for details.");
+            ui.label("Matching source accompanies each release. Only test equipment you own or are authorized to use. Check local emissions and road-use laws. ECU changes can damage equipment.");
+            ui.hyperlink_to("GNU AGPL v3", "https://www.gnu.org/licenses/agpl-3.0.html");
+        });
+        let state_color = if st.connected {
+            theme::GOOD
+        } else if st.running {
+            theme::WARN
+        } else {
+            theme::MUTED
+        };
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), Sense::hover());
+        ui.painter().circle_filled(rect.center(), 4.0, state_color);
+        let adapter_shown = if st.interface.is_empty() { "no adapter" } else { &st.interface };
+        ui.label(format!("{} · {}", adapter_shown, st.protocol));
+        ui.label(format!("[{}]", st.state));
+        if !st.ecu_id.is_empty() {
+            ui.label(format!("ECU {}", st.ecu_id));
+        }
+        if let Some(rs) = self.session.rom.lock().unwrap().as_ref() {
+            let n = rs.doc.edited.len();
+            ui.label(format!(
+                "ROM {}{}",
+                rs.store.roms[rs.rom_def_idx].xmlid,
+                if n > 0 { format!(" ({n} edited)") } else { String::new() }
+            ));
+        }
+        // open vehicle context (manager tab) — every tune/log filed
+        // from here belongs to this vehicle (SPEC.md §8.1)
+        if self.mgr_vehicle.is_some() && st.vin_conflict(&self.mgr_saved_vin) {
+            if ui.button(egui::RichText::new("VIN mismatch - check Vehicles").color(theme::BAD)).clicked() {
+                self.tab = Tab::Manager;
+            }
+        } else if !self.mgr_vehicle_name.is_empty() {
+            ui.colored_label(theme::GOOD, &self.mgr_vehicle_name);
+        }
+        ui.separator();
+        if st.target_sample_hz == 0 {
+            // unpaced adapter: the hardware is the limit, show only what it delivers
+            ui.label(format!("{:.1} Hz (adapter max)", st.actual_sample_hz))
+                .on_hover_text("unpaced adapter (OpenPort): no artificial poll cap — rate is bounded by the adapter and ECU responses");
+        } else {
+            ui.label(format!("{:.1}/{} Hz", st.actual_sample_hz, st.target_sample_hz));
+        }
+        if crate::dynamic_push_v2_ui::available(&st)
+            && st.running && st.dynamic_push_v2.active && st.push_hz > 0.0
+        {
+            ui.colored_label(theme::GOOD, format!("Push v2 {:.0} Hz", st.push_hz))
+                .on_hover_text("Decoded v2 sample frames per second, not per-channel sample rate");
+        }
+        ui.label(format!("samples {}", st.total_samples));
+        if st.dropped_samples > 0 {
+            ui.colored_label(theme::WARN, format!("drops {}", st.dropped_samples));
+        }
+        if let Some(error) = &st.last_poll_error {
+            ui.colored_label(theme::BAD, format!("A8 poll: {} errors · {} timeouts", st.write_errors, st.poll_timeouts))
+                .on_hover_text(format!("Last failure: {error}\nCurrent A8 plan: {} addresses", st.poll_addresses));
+        }
+        if !self.adapter_note.is_empty() {
+            ui.colored_label(
+                if self.adapter_note.starts_with("connect failed") {
+                    theme::BAD
+                } else {
+                    theme::GOOD
+                },
+                &self.adapter_note,
+            );
+        }
+        let mcp = self.session.mcp_port.load(std::sync::atomic::Ordering::Relaxed);
+        ui.colored_label(theme::MUTED, format!("MCP:{mcp}"));
+    }
+
+    /// Laid out from the right edge inward.
+    fn status_controls(&mut self, ui: &mut Ui) {
+        let st = self.session.worker.status.load_full();
+        let was_unlocked = st.security_unlocked;
+        let rec = self.session.recording();
+        let csv = self
+            .rec_shown
+            .clone()
+            .unwrap_or_else(|| self.session.csv_path());
+        self.record_button(ui);
+        self.add_marker_button(ui, rec);
+        if !self.rec_note.is_empty() {
+            ui.label(
+                RichText::new(self.rec_note.clone())
+                    .small()
+                    .color(theme::MUTED),
+            );
+        }
+        if !csv.as_os_str().is_empty() {
+            if let Some(name) = csv.file_name() {
+                ui.label(
+                    RichText::new(name.to_string_lossy().to_string())
+                        .small()
+                        .color(theme::MUTED),
+                );
+            }
+            if ui
+                .button("📂")
+                .on_hover_text("open the sessions folder")
+                .clicked()
+            {
+                if let Some(dir) = csv.parent() {
+                    #[cfg(windows)]
+                    std::process::Command::new("explorer")
+                        .arg(dir)
+                        .spawn()
+                        .ok();
+                    #[cfg(not(windows))]
+                    std::process::Command::new("xdg-open")
+                        .arg(dir)
+                        .spawn()
+                        .ok();
+                }
+            }
+            ui.separator();
+        }
+        ui.separator();
+        self.run_button(ui);
+        if ui
+            .selectable_label(
+                st.security_unlocked,
+                if st.security_unlocked { "🔓 27" } else { "🔒 27" },
+            )
+            .on_hover_text("request security access (service 0x27)")
+            .clicked()
+            && !was_unlocked
+        {
+            self.session.command(WorkerCommand::Unlock);
+        }
+        // one adapter at a time: the button toggles Connect /
+        // Disconnect on whatever is attached (not what the combo
+        // points at); nothing is connected until the user presses
+        // Connect — not even the mock driver
+        let attached = !st.interface.is_empty();
+        let btn = egui::Button::new(
+            egui::RichText::new(if attached { "Disconnect" } else { "Connect" })
+                .color(if attached { theme::BAD } else { theme::GOOD }),
+        );
+        if ui
+            .add(btn)
+            .on_hover_text(if attached {
+                format!(
+                    "detach {} (closes the bus link; logging pauses \
+                     until the next Connect)",
+                    st.interface
+                )
+            } else {
+                format!(
+                    "attach the selected adapter and open the ECU link \
+                     (only one adapter can be connected at a time; \
+                     connecting while one is live swaps it out)"
+                )
+            })
+            .clicked()
+        {
+            if attached && !self.confirm_end_session() {
+                return;
+            }
+            let tool = if attached { "disconnect" } else { "connect" };
+            let args = if attached {
+                json!({})
+            } else {
+                json!({"driver": self.adapter_sel.clone()})
+            };
+            match registry::call(&self.session, tool, &args, "ui") {
+                Ok(_) => {
+                    if attached {
+                        self.ram_loading.clear();
+                        self.grid_ram.clear();
+                        self.surfaces.clear();
+                        self.ram_sync_rx = None;
+                        self.adapter_note = "disconnected".to_string();
+                    } else {
+                        // The status bar already names the adapter.
+                        self.adapter_note.clear();
+                    }
+                }
+                Err(e) => self.adapter_note = format!("{tool} failed: {e}"),
+            }
+        }
+        // adapter picker: the user chooses the PHY (mock driver is a
+        // selectable adapter); Connect swaps it under the worker.
+        // Logging never auto-starts — Start is separate.
+        egui::ComboBox::from_id_salt("adapter")
+            .selected_text(self.adapter_sel.clone())
+            .show_ui(ui, |ui| {
+                for (d, hint) in [
+                    ("mock", "built-in ECU simulator (no cable)"),
+                    ("openport", "Tactrix Openport 2.0 (J2534/AT)"),
+                ] {
+                    ui.selectable_value(
+                        &mut self.adapter_sel,
+                        d.to_string(),
+                        format!("{d} — {hint}"),
+                    );
+                }
+            });
     }
 
     fn run_button(&self, ui: &mut Ui) {
@@ -753,7 +736,7 @@ impl RtApp {
             self.active_dtcs.cancel_prompt();
         }
         let mut frame = egui::Frame::central_panel(ui.style());
-        if matches!(self.tab, Tab::Manager | Tab::Logger) {
+        if !matches!(self.tab, Tab::Editor | Tab::LogCfg) {
             // These tabs are made of panels with margins of their own.
             frame = frame.inner_margin(0.0);
         }
@@ -767,18 +750,8 @@ impl RtApp {
             Tab::Editor => self.editor_tab(ui),
             Tab::Diagnostics => {
                 let epoch = self.session.set_dtc_vehicle(self.mgr_vehicle.as_deref());
-                if self.active_dtcs.show_report(ui, epoch) {
-                    self.diagnostics.cancel_confirmation();
-                    return;
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("diagnostics_page")
-                    .show(ui, |ui| {
-                        self.flash_backup.show(ui, &self.session);
-                        ui.separator();
-                        self.active_dtcs
-                            .show(ui, &self.session, epoch, &mut self.diagnostics);
-                    });
+                self.active_dtcs
+                    .show(ui, &self.session, epoch, &mut self.diagnostics);
             }
             Tab::LogCfg => self.logcfg_tab(ui),
         });
@@ -878,11 +851,8 @@ impl RtApp {
                         self.log_note
                             .push_str(&format!(" · {} markers", ld.markers.len()));
                     }
-                    self.telem_scrub = 0.0;
-                    self.log_activity.clear();
-                    self.log_activity_sig = 0; // strip recomputes from the current selection
+                    self.telem.open_file(&ld);
                     self.log_data = Some(ld);
-                    self.telem_source_file = true;
                 }
                 Err(e) => self.log_note = format!("log load failed: {e}"),
             }
@@ -974,7 +944,7 @@ pub fn build_stamp() -> String {
         .unwrap_or_else(|| "build ?".into())
 }
 
-fn fmt(v: f64) -> String {
+pub(crate) fn fmt(v: f64) -> String {
     if v.is_finite() {
         format!("{v:.2}")
     } else {

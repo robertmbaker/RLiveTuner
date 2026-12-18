@@ -282,7 +282,7 @@ fn loaded_log_graphs_and_strip_click_moves_window() {
     );
     // file-mode sidebar lists the CSV's OWN columns, no worker needed
     assert!(
-        find_text(&out, "columns in take.csv").is_some(),
+        find_text(&out, &format!("Not graphed \u{b7} {}", names.len())).is_some(),
         "sidebar must list the file's columns"
     );
 
@@ -330,7 +330,14 @@ fn loaded_log_graphs_and_strip_click_moves_window() {
     assert!(!graphs.is_empty(), "file data must draw a graph series");
     // the scrub timeline sits ABOVE the graphs (user-mandated layout:
     // never scroll past graphs to reach the timeline)
-    let tl = find_exact(&out, "0.0s").expect("window starts at 0.0s");
+    let timeline = out
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            Shape::Rect(r) if r.rect.height() == 34.0 && r.rect.width() > 400.0 => Some(r.rect),
+            _ => None,
+        })
+        .expect("timeline");
     let topmost_graph_y = graphs
         .iter()
         .map(|s| match s {
@@ -339,22 +346,16 @@ fn loaded_log_graphs_and_strip_click_moves_window() {
         })
         .fold(f32::MAX, f32::min);
     assert!(
-        tl.bottom() < topmost_graph_y,
-        "timeline row (y={:.0}) must sit above the graph strips (y={:.0})",
-        tl.bottom(),
+        timeline.bottom() < topmost_graph_y,
+        "timeline (y={:.0}) must sit above the graphs (y={:.0})",
+        timeline.bottom(),
         topmost_graph_y
     );
 
-    // the activity strip hint exists and the window starts at t=0
-    let hint = find_text(&out, "red = knock").expect("activity strip legend");
-
-    // click the MIDDLE of the strip: bounded by the left time label and
-    // the right "<total>s / <win>s window" label
-    let left_lab = find_exact(&out, "0.0s").expect("left time label");
-    let right_lab = find_text(&out, "/ 30s window").expect("right window label");
-    let mid_x = (left_lab.right() + right_lab.left()) / 2.0;
-    let strip_y = hint.top() - 24.0; // strip sits just above the legend line
-    let pt = egui::pos2(mid_x, strip_y);
+    // the window covers 0 to 30 s; a click in the middle centers it on 45 s
+    assert!(find_text(&out, "Knock").is_some(), "timeline legend");
+    assert!(find_exact(&out, "Values at 30.00 s").is_some());
+    let pt = timeline.center();
     for ev in [
         vec![egui::Event::PointerMoved(pt)],
         vec![
@@ -382,9 +383,23 @@ fn loaded_log_graphs_and_strip_click_moves_window() {
         out.textures_delta.clear();
     }
     input.events.clear();
+    let end: f64 = out
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            Shape::Text(t) => t
+                .galley
+                .text()
+                .strip_prefix("Values at ")?
+                .strip_suffix(" s")?
+                .parse()
+                .ok(),
+            _ => None,
+        })
+        .expect("footer time");
     assert!(
-        find_exact(&out, "0.0s").is_none(),
-        "strip click must move the window off t=0"
+        (end - 59.95).abs() < 0.5,
+        "timeline click must move the window, got {end}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

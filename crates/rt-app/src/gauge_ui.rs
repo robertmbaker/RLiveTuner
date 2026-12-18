@@ -1,278 +1,256 @@
-//! Logger gauge tiles and staged editor. All values and mutations come from the shared session.
-use egui::{Color32, Frame, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
-use rt_agent::hub::{GaugeDashboardView, Session};
-use rt_core::gauges::{Gauge, GaugeConfig, MAX_GAUGES, Reading, Zone};
+//! Logger gauges: one tile for each selected channel, with optional warning
+//! limits. Limits and alarms come from the shared session.
+use std::time::{Duration, Instant};
 
+use egui::{
+    Align, Color32, DragValue, Label, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    UiBuilder, pos2, vec2,
+};
+use rt_agent::hub::Session;
+use rt_core::gauges::{Gauge, GaugeConfig, Reading, Zone};
+
+use crate::app::fmt;
 use crate::dynamic_push_v2_ui::Source;
 use crate::theme;
 
+const MIN_W: f32 = 170.0;
+const TILE_H: f32 = 86.0;
+const GAP: f32 = 8.0;
+/// A value older than this is no longer shown.
+const STALE: Duration = Duration::from_secs(2);
+
+/// One selected channel.
+pub(crate) struct Tile<'a> {
+    pub column: usize,
+    pub name: &'a str,
+    pub unit: &'a str,
+    pub source: Source,
+}
+
 #[derive(Default)]
 pub(crate) struct GaugeUi {
-    edit: Option<Edit>,
+    edit: Option<Gauge>,
     error: String,
-}
-
-struct Edit {
-    base: GaugeConfig,
-    draft: GaugeConfig,
-    filter: String,
-}
-
-#[derive(Clone)]
-enum Drag {
-    Channel(Gauge),
-    Tile(usize),
-}
-
-fn save_from_ui(session: &Session, config: &GaugeConfig, base: &GaugeConfig) -> Result<(), String> {
-    session.set_gauge_dashboard(config.clone(), Some(base))?;
-    session.audit(
-        "ui",
-        "set_gauge_dashboard",
-        &serde_json::json!(config),
-        "ok",
-    );
-    Ok(())
-}
-
-fn apply_drop(gauges: &mut Vec<Gauge>, target: usize, drag: &Drag) {
-    match drag {
-        Drag::Channel(g)
-            if gauges.len() < MAX_GAUGES
-                && !gauges
-                    .iter()
-                    .any(|row| row.channel == g.channel && row.unit == g.unit) =>
-        {
-            gauges.insert(target.min(gauges.len()), g.clone());
-        }
-        Drag::Tile(from) if *from < gauges.len() && *from != target => {
-            let g = gauges.remove(*from);
-            // Dropping on an existing row moves the tile to that row's index.
-            gauges.insert(target.min(gauges.len()), g);
-        }
-        _ => {}
-    }
+    /// Time of the newest sample, and when it arrived here.
+    newest: Option<(i64, Instant)>,
 }
 
 impl GaugeUi {
-    /// The saved gauges, or `plain` tiles until some are arranged, with the
-    /// dashboard controls below. `source` says how a channel is collected.
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        session: &Session,
-        source: impl Fn(&str) -> Option<Source>,
-        plain: impl FnOnce(&mut Ui),
-    ) {
-        let view = session.gauge_dashboard();
+    pub fn show(&mut self, ui: &mut Ui, session: &Session, tiles: &[Tile]) {
+        if tiles.is_empty() {
+            ui.weak("Nothing selected. Choose channels in the list, or pick a profile.");
+            return;
+        }
+        let (config, readings) = match session.gauge_dashboard() {
+            Ok(view) => (view.config, view.readings),
+            Err(error) => {
+                ui.colored_label(theme::BAD, error);
+                Default::default()
+            }
+        };
+        if config.gauges.iter().any(|g| g.audible) {
+            let mut muted = config.muted;
+            if ui.checkbox(&mut muted, "Mute alerts").changed() {
+                let next = GaugeConfig {
+                    muted,
+                    ..config.clone()
+                };
+                self.error = save(session, &next, &config).err().unwrap_or_default();
+            }
+        }
+        if self.edit.is_none() && !self.error.is_empty() {
+            ui.colored_label(theme::BAD, &self.error);
+        }
+        let values = self.values(session, tiles);
+        let limits = |tile: &Tile| {
+            let at = config
+                .gauges
+                .iter()
+                .position(|g| g.channel == tile.name && g.unit == tile.unit)?;
+            Some((&config.gauges[at], readings.get(at)?)).filter(|(g, _)| g.has_limits())
+        };
         egui::ScrollArea::vertical()
             .id_salt("gauge-tiles")
             .auto_shrink([false, false])
-            .show(ui, |ui| match &view {
-                Ok(view) => {
-                    if view.config.gauges.is_empty() {
-                        plain(ui);
-                    } else {
-                        tiles(ui, view, source);
-                    }
-                    ui.add_space(6.0);
-                    self.controls(ui, session, view);
-                }
-                Err(error) => {
-                    ui.colored_label(theme::BAD, error);
-                    plain(ui);
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+                let room = ui.available_width() + GAP;
+                let per_row = (room / (MIN_W + GAP)).floor().max(1.0);
+                let size = vec2((room / per_row - GAP).floor(), TILE_H);
+                let cells: Vec<_> = tiles.iter().zip(values).collect();
+                for row in cells.chunks(per_row as usize) {
+                    ui.horizontal(|ui| {
+                        for (tile, value) in row {
+                            let limits = limits(tile);
+                            if draw(ui, size, tile, *value, limits) {
+                                self.error.clear();
+                                self.edit = Some(limits.map_or_else(
+                                    || new_gauge(tile.name, tile.unit),
+                                    |(g, _)| g.clone(),
+                                ));
+                            }
+                        }
+                    });
                 }
             });
+        self.editor(ui.ctx(), session);
     }
 
-    fn controls(&mut self, ui: &mut Ui, session: &Session, view: &GaugeDashboardView) {
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Arrange gauges").clicked() {
-                self.edit = Some(Edit {
-                    base: view.config.clone(),
-                    draft: view.config.clone(),
-                    filter: String::new(),
-                });
-                self.error.clear();
-            }
-            let mut muted = view.config.muted;
-            if ui.checkbox(&mut muted, "Mute alerts").changed() {
-                let config = GaugeConfig {
-                    muted,
-                    ..view.config.clone()
-                };
-                self.error = save_from_ui(session, &config, &view.config)
-                    .err()
-                    .unwrap_or_default();
-            }
-        });
-        if self.edit.is_some() {
-            self.editor(ui.ctx(), session, view);
-        } else if !self.error.is_empty() {
-            ui.colored_label(theme::BAD, &self.error);
+    /// The latest value of each tile. Nothing once logging stops or stalls.
+    fn values(&mut self, session: &Session, tiles: &[Tile]) -> Vec<Option<f64>> {
+        let status = session.worker.status.load();
+        let history = session.history.lock().unwrap();
+        let newest = history.span().map(|(_, last)| last);
+        if self.newest.map(|(t, _)| t) != newest {
+            self.newest = newest.map(|t| (t, Instant::now()));
         }
+        let live = status.running && status.connected;
+        let now = self
+            .newest
+            .filter(|(_, at)| live && at.elapsed() < STALE)
+            .map(|(t, _)| t);
+        tiles
+            .iter()
+            .map(|tile| {
+                let now = now?;
+                let (t, value) = history.column(tile.column)?.at(now)?;
+                (now - t < STALE.as_micros() as i64).then_some(value)
+            })
+            .collect()
     }
 
-    fn editor(&mut self, ctx: &egui::Context, session: &Session, view: &GaugeDashboardView) {
-        let Some(mut edit) = self.edit.take() else {
+    fn editor(&mut self, ctx: &egui::Context, session: &Session) {
+        let Some(mut gauge) = self.edit.take() else {
             return;
         };
-        let mut open = true;
-        let mut done = false;
-        egui::Window::new("Gauge dashboard")
+        let (mut open, mut done) = (true, false);
+        egui::Window::new("Warning limits")
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
-            .open(&mut open).default_size([560., 510.]).vscroll(true).show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Save dashboard").clicked() {
-                        match save_from_ui(session, &edit.draft, &edit.base) {
-                            Ok(()) => { self.error.clear(); done = true; }
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.strong(&gauge.channel);
+                if !gauge.unit.is_empty() {
+                    ui.weak(format!("Values are in {}", gauge.unit));
+                }
+                ui.add_space(6.0);
+                let (min, max) = (gauge.min, gauge.max);
+                egui::Grid::new("gauge-limits")
+                    .num_columns(2)
+                    .spacing([16.0, 6.0])
+                    .show(ui, |ui| {
+                        for (label, bound, start) in [
+                            ("Critical above", &mut gauge.high_critical, max),
+                            ("Warning above", &mut gauge.high_warning, max),
+                            ("Warning below", &mut gauge.low_warning, min),
+                            ("Critical below", &mut gauge.low_critical, min),
+                        ] {
+                            let mut on = bound.is_some();
+                            if ui.checkbox(&mut on, label).changed() {
+                                *bound = on.then_some(start);
+                            }
+                            match bound {
+                                Some(value) => ui.add(DragValue::new(value).speed(0.1)),
+                                None => ui.weak("Off"),
+                            };
+                            ui.end_row();
+                        }
+                        ui.label("Bar range");
+                        ui.horizontal(|ui| {
+                            ui.add(DragValue::new(&mut gauge.min).speed(0.1));
+                            ui.label("to");
+                            ui.add(DragValue::new(&mut gauge.max).speed(0.1));
+                        });
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                let critical = gauge.low_critical.is_some() || gauge.high_critical.is_some();
+                gauge.audible &= critical;
+                ui.add_enabled(
+                    critical,
+                    egui::Checkbox::new(&mut gauge.audible, "Play a sound when critical"),
+                );
+                if gauge.audible {
+                    ui.horizontal(|ui| {
+                        ui.label("after");
+                        ui.add(
+                            DragValue::new(&mut gauge.debounce_ms)
+                                .suffix(" ms")
+                                .range(0..=60_000),
+                        );
+                        ui.label("and again once it has moved back by");
+                        ui.add(
+                            DragValue::new(&mut gauge.hysteresis)
+                                .speed(0.1)
+                                .range(0.0..=f64::MAX),
+                        );
+                    });
+                }
+                if !self.error.is_empty() {
+                    ui.colored_label(theme::BAD, &self.error);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(theme::primary_button("Save limits")).clicked() {
+                        match save_limits(session, &gauge) {
+                            Ok(()) => done = true,
                             Err(e) => self.error = e,
                         }
                     }
-                    if ui.button("Cancel").clicked() { done = true; self.error.clear(); }
-                    if edit.base != view.config && ui.button("Reload saved dashboard").clicked() {
-                        edit.base = view.config.clone();
-                        edit.draft = view.config.clone();
-                        self.error.clear();
-                    }
-                    ui.checkbox(&mut edit.draft.muted, "Mute alerts");
+                    done |= ui.button("Cancel").clicked();
                 });
-                if !self.error.is_empty() { ui.colored_label(theme::BAD, &self.error); }
-                ui.label("Add or drag a logged channel. Thresholds and hysteresis use the displayed unit.");
-                ui.label("Critical alerts sound once after debounce; hysteresis applies when re-arming.");
-                ui.add(egui::TextEdit::singleline(&mut edit.filter).hint_text("Filter logged channels"));
-                let filter = edit.filter.to_lowercase();
-                let choices: Vec<_> = view.choices.iter().filter(|c| {
-                    (c.channel.to_lowercase().contains(&filter) || c.unit.to_lowercase().contains(&filter)) &&
-                    !edit.draft.gauges.iter().any(|g| g.channel == c.channel && g.unit == c.unit)
-                }).collect();
-                let mut change = None;
-                if edit.draft.gauges.len() == MAX_GAUGES {
-                    ui.label(format!("Maximum of {MAX_GAUGES} gauges"));
-                } else if choices.is_empty() {
-                    ui.label("No matching logged channels to add. Select channels in Logger first.");
-                } else {
-                    egui::ScrollArea::vertical().id_salt("available-gauge-channels").max_height(105.).show(ui, |ui| {
-                        for c in choices {
-                            let g = new_gauge(c.channel.clone(), c.unit.clone());
-                            ui.horizontal(|ui| {
-                                drag_handle(ui, Drag::Channel(g.clone()));
-                                if ui.add(egui::Button::new(format!("Add {}", channel_label(&g))).truncate()).clicked() {
-                                    change = Some((edit.draft.gauges.len(), Drag::Channel(g)));
-                                }
-                            });
-                        }
-                    });
-                }
-                ui.separator();
-                let count = edit.draft.gauges.len();
-                let mut remove = None;
-                for (i, g) in edit.draft.gauges.iter_mut().enumerate() {
-                    let (_, dropped) = ui.dnd_drop_zone::<Drag, _>(Frame::new().fill(theme::SIDE).inner_margin(6.), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            drag_handle(ui, Drag::Tile(i));
-                            if ui.add_enabled(i > 0, egui::Button::new("Up")).clicked() { change = Some((i - 1, Drag::Tile(i))); }
-                            if ui.add_enabled(i + 1 < count, egui::Button::new("Down")).clicked() { change = Some((i + 1, Drag::Tile(i))); }
-                            if ui.small_button("Remove").clicked() { remove = Some(i); }
-                            ui.strong(channel_label(g));
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add(egui::DragValue::new(&mut g.min).prefix("Scale min ").speed(0.1));
-                            ui.add(egui::DragValue::new(&mut g.max).prefix("Scale max ").speed(0.1));
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            threshold(ui, "Low critical", &mut g.low_critical, g.min);
-                            threshold(ui, "Low warning", &mut g.low_warning, g.min);
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            threshold(ui, "High warning", &mut g.high_warning, g.max);
-                            threshold(ui, "High critical", &mut g.high_critical, g.max);
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(&mut g.audible, "Audible critical");
-                            ui.add(egui::DragValue::new(&mut g.hysteresis).prefix("Hysteresis ").speed(0.1).range(0.0..=f64::MAX));
-                            ui.add(egui::DragValue::new(&mut g.debounce_ms).prefix("Debounce ").suffix(" ms").range(0..=60_000));
-                        });
-                    });
-                    if let Some(drag) = dropped { change = Some((i, (*drag).clone())); }
-                }
-                let (_, dropped) = ui.dnd_drop_zone::<Drag, _>(Frame::new().inner_margin(8.), |ui| {
-                    ui.label("Drop a channel or tile here");
-                    ui.set_min_width(ui.available_width());
-                });
-                if let Some(drag) = dropped { change = Some((count, (*drag).clone())); }
-                if let Some(i) = remove { edit.draft.gauges.remove(i); }
-                else if let Some((target, drag)) = change { apply_drop(&mut edit.draft.gauges, target, &drag); }
             });
         if open && !done {
-            self.edit = Some(edit);
+            self.edit = Some(gauge);
+        } else {
+            self.error.clear();
         }
     }
 }
 
-fn tiles(ui: &mut Ui, view: &GaugeDashboardView, source: impl Fn(&str) -> Option<Source>) {
-    let width = (ui.available_width() - 12.).clamp(1., 200.);
-    ui.horizontal_wrapped(|ui| {
-        for (g, reading) in view.config.gauges.iter().zip(&view.readings) {
-            Frame::new()
-                .fill(theme::SIDE)
-                .corner_radius(6.)
-                .inner_margin(6.)
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(width);
-                        tile(ui, g, reading, width);
-                        if let Some(source) = source(&g.channel) {
-                            let text = RichText::new(source.label()).size(12.);
-                            ui.label(text.color(source.color()));
-                        }
-                    });
-                });
-        }
-    });
+fn save(session: &Session, config: &GaugeConfig, base: &GaugeConfig) -> Result<(), String> {
+    session.set_gauge_dashboard(config.clone(), Some(base))?;
+    let args = serde_json::json!(config);
+    session.audit("ui", "set_gauge_dashboard", &args, "ok");
+    Ok(())
 }
 
-fn new_gauge(channel: String, unit: String) -> Gauge {
+/// Replace one channel's limits. A channel without limits needs no entry.
+fn save_limits(session: &Session, gauge: &Gauge) -> Result<(), String> {
+    let base = session.gauge_dashboard()?.config;
+    let mut config = base.clone();
+    let at = config
+        .gauges
+        .iter()
+        .position(|g| g.channel == gauge.channel && g.unit == gauge.unit);
+    match (at, gauge.has_limits()) {
+        (Some(i), true) => config.gauges[i] = gauge.clone(),
+        (Some(i), false) => {
+            config.gauges.remove(i);
+        }
+        (None, true) => config.gauges.push(gauge.clone()),
+        (None, false) => return Ok(()),
+    }
+    save(session, &config, &base)
+}
+
+fn new_gauge(channel: &str, unit: &str) -> Gauge {
     let (min, max) = match unit.to_ascii_lowercase().as_str() {
         "rpm" => (0., 8000.),
         "psi" => (-15., 30.),
         "afr" => (8., 22.),
-        "°c" => (-20., 120.),
-        "°f" => (0., 260.),
+        "c" | "°c" => (-20., 120.),
+        "f" | "°f" => (0., 260.),
         _ => (0., 100.),
     };
     Gauge {
-        channel,
-        unit,
+        channel: channel.to_owned(),
+        unit: unit.to_owned(),
         min,
         max,
         ..Gauge::default()
-    }
-}
-
-fn channel_label(g: &Gauge) -> String {
-    if g.unit.is_empty() {
-        g.channel.clone()
-    } else {
-        format!("{} ({})", g.channel, g.unit)
-    }
-}
-
-fn drag_handle(ui: &mut Ui, payload: Drag) {
-    let response = ui
-        .add(egui::Label::new("Drag").sense(Sense::drag()))
-        .on_hover_cursor(egui::CursorIcon::Grab);
-    response.dnd_set_drag_payload(payload);
-}
-
-fn threshold(ui: &mut Ui, label: &str, bound: &mut Option<f64>, default: f64) {
-    let mut enabled = bound.is_some();
-    if ui.checkbox(&mut enabled, label).changed() {
-        *bound = enabled.then_some(default);
-    }
-    if let Some(value) = bound {
-        ui.add(egui::DragValue::new(value).speed(0.1));
     }
 }
 
@@ -284,71 +262,98 @@ fn color(zone: Zone) -> Color32 {
     }
 }
 
-fn tile(ui: &mut Ui, g: &Gauge, r: &Reading, width: f32) {
-    ui.add_sized(
-        [width, 18.],
-        egui::Label::new(RichText::new(&g.channel).strong()).truncate(),
-    )
-    .on_hover_text(&g.channel);
-    let ink = r.zone.map_or(theme::MUTED, color);
-    let number = r.value.map_or_else(|| "—".into(), |v| format!("{v:.2}"));
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(number).monospace().size(24.).color(ink));
-        if !g.unit.is_empty() {
-            ui.label(&g.unit);
-        }
-    });
-    let (bar, _) = ui.allocate_exact_size(vec2(width, 10.), Sense::hover());
-    if let Some(v) = r.value {
-        let mut ticks = [g.min, g.min, g.min, g.min, g.min, g.max];
-        for (to, from) in ticks[1..5].iter_mut().zip([
-            g.low_critical,
-            g.low_warning,
-            g.high_warning,
-            g.high_critical,
-        ]) {
-            *to = from.unwrap_or(g.min).clamp(g.min, g.max);
-        }
-        ticks.sort_by(f64::total_cmp);
-        let x = |v: f64| {
-            bar.left() + ((v.clamp(g.min, g.max) - g.min) / (g.max - g.min)) as f32 * bar.width()
-        };
-        let p = ui.painter();
-        for pair in ticks.windows(2).filter(|p| p[0] < p[1]) {
-            let rect =
-                Rect::from_min_max(pos2(x(pair[0]), bar.top()), pos2(x(pair[1]), bar.bottom()));
-            p.rect_filled(
-                rect,
-                0.,
-                color(g.zone(pair[0].midpoint(pair[1]))).gamma_multiply(0.75),
-            );
-        }
-        let needle = x(v).clamp(bar.left(), bar.right());
-        p.line_segment(
-            [
-                pos2(needle, bar.top() - 2.),
-                pos2(needle, bar.bottom() + 2.),
-            ],
-            Stroke::new(3., Color32::WHITE),
-        );
-    } else {
-        ui.painter().rect_filled(bar, 2., theme::TABS);
+/// Every tile has the same size, with or without limits. True when clicked.
+fn draw(
+    ui: &mut Ui,
+    size: egui::Vec2,
+    tile: &Tile,
+    value: Option<f64>,
+    limits: Option<(&Gauge, &Reading)>,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("{}\nClick to set warning limits", tile.name));
+    if !ui.is_rect_visible(rect) {
+        return response.clicked();
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.colored_label(
-            ink,
-            match (r.logging, r.zone) {
-                (false, _) => "Channel not logged",
-                (_, None) => "No fresh sample",
-                (_, Some(Zone::Normal)) => "Normal",
-                (_, Some(Zone::Warning)) => "Warning",
-                (_, Some(Zone::Critical)) => "Critical",
-            },
-        );
-        if r.alarm_active && g.audible {
-            ui.colored_label(theme::BAD, "Alarm active");
-        }
+    let zone = limits.and_then(|(_, r)| r.zone).filter(|_| value.is_some());
+    ui.painter().rect_filled(rect, 4.0, theme::SIDE);
+    let line = if limits.is_some_and(|(_, r)| r.alarm_active) {
+        Some(theme::BAD)
+    } else {
+        response.hovered().then_some(theme::MUTED)
+    };
+    if let Some(line) = line {
+        let stroke = Stroke::new(1.0, line);
+        ui.painter()
+            .rect_stroke(rect, 4.0, stroke, StrokeKind::Inside);
+    }
+    let inner = rect.shrink2(vec2(10.0, 7.0));
+    let stacked = Layout::top_down(Align::Min);
+    let ui = &mut ui.new_child(UiBuilder::new().max_rect(inner).layout(stacked));
+    ui.spacing_mut().item_spacing = vec2(6.0, 1.0);
+    let text = |text: RichText| Label::new(text).selectable(false).truncate();
+    ui.add(text(
+        RichText::new(tile.name).color(Color32::from_gray(0xA6)),
+    ));
+    ui.horizontal(|ui| {
+        let ink = match (value, zone) {
+            (None, _) => theme::MUTED,
+            (_, Some(zone @ (Zone::Warning | Zone::Critical))) => color(zone),
+            _ => Color32::from_gray(0xE2),
+        };
+        let number = value.map_or_else(|| "—".to_owned(), fmt);
+        ui.add(text(RichText::new(number).size(22.0).color(ink)));
+        ui.add(text(RichText::new(tile.unit).small().color(theme::MUTED)));
     });
+    ui.horizontal(|ui| {
+        let source = RichText::new(tile.source.label()).size(12.0);
+        ui.add(text(source.color(tile.source.color())));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let note = match zone {
+                Some(Zone::Critical) => "Critical",
+                Some(Zone::Warning) => "Warning",
+                _ => return,
+            };
+            let ink = zone.map_or(theme::MUTED, color);
+            ui.add(text(RichText::new(note).size(12.0).strong().color(ink)));
+        });
+    });
+    if let Some((gauge, _)) = limits {
+        let bar = Rect::from_min_max(
+            pos2(inner.left(), rect.bottom() - 9.0),
+            pos2(inner.right(), rect.bottom() - 5.0),
+        );
+        zone_bar(ui, bar, gauge, value);
+    }
+    response.clicked()
+}
+
+fn zone_bar(ui: &Ui, bar: Rect, g: &Gauge, value: Option<f64>) {
+    let x = |v: f64| {
+        let part = (v.clamp(g.min, g.max) - g.min) / (g.max - g.min);
+        bar.left() + part as f32 * bar.width()
+    };
+    let bounds = [
+        g.low_critical,
+        g.low_warning,
+        g.high_warning,
+        g.high_critical,
+    ];
+    let mut ticks = vec![g.min, g.max];
+    ticks.extend(bounds.iter().flatten().map(|b| b.clamp(g.min, g.max)));
+    ticks.sort_by(f64::total_cmp);
+    for pair in ticks.windows(2).filter(|p| p[0] < p[1]) {
+        let part = Rect::from_x_y_ranges(x(pair[0])..=x(pair[1]), bar.y_range());
+        let ink = color(g.zone(pair[0].midpoint(pair[1]))).gamma_multiply(0.6);
+        ui.painter().rect_filled(part, 0.0, ink);
+    }
+    if let Some(value) = value {
+        let line = bar.y_range().expand(2.0);
+        let stroke = Stroke::new(3.0, Color32::WHITE);
+        ui.painter().vline(x(value), line, stroke);
+    }
 }
 
 /// The Windows system warning sound is asynchronous; no app-owned audio queue or sleeping thread.

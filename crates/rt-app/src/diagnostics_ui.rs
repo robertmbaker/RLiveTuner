@@ -1,8 +1,11 @@
+//! Clear and reset controls of the Diagnostics tab.
 use std::sync::{Arc, mpsc};
 
 use egui::Ui;
 use rt_agent::{hub::Session, registry};
 use serde_json::{Value, json};
+
+use super::theme;
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -34,7 +37,12 @@ impl DiagnosticsPanel {
         self.confirm = None;
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, session: &Arc<Session>, vehicle_epoch: u64) {
+    pub(super) fn busy(&self) -> bool {
+        self.confirm.is_some() || self.running.is_some()
+    }
+
+    /// The buttons, from the right edge inward. Hidden without a usable ECU.
+    pub(super) fn buttons(&mut self, ui: &mut Ui, session: &Arc<Session>, vehicle_epoch: u64) {
         let st = session.worker.status.load_full();
         let target = (st.connected && (st.simulated_diagnostics || st.obd_candidate))
             .then(|| (st.connection_epoch, st.ecu_id.clone(), vehicle_epoch));
@@ -47,11 +55,43 @@ impl DiagnosticsPanel {
         if self.target.is_none() {
             return;
         }
-        if st.simulated_diagnostics {
-            ui.label("Simulation only — not vehicle data.");
-        } else {
-            ui.label(format!("Experimental OBD • ECU {} • emissions codes and freeze frame 0 only. Stop logging first. Selective adaptation reset unavailable.",st.ecu_id));
+        let ready = !self.busy() && !(st.obd_candidate && st.running);
+        let mut offer = |action, text: &str, hover: &str| {
+            let button = egui::Button::new(egui::RichText::new(text).color(theme::BAD));
+            if ui
+                .add_enabled(ready, button)
+                .on_hover_text(hover)
+                .on_disabled_hover_text("Stop logging and finish the current step first")
+                .clicked()
+            {
+                self.confirm = Some(action);
+                self.note = None;
+            }
+        };
+        if st.obd_candidate {
+            offer(
+                Action::ClearMemory,
+                "Reset ECM…",
+                "Experimental. Resets ECM learning and faults.",
+            );
         }
+        if st.simulated_diagnostics {
+            offer(
+                Action::Reset,
+                "Reset learned values…",
+                "Resets the simulated fuel and knock learning",
+            );
+        }
+        offer(
+            Action::Clear,
+            "Clear stored codes…",
+            "Clears emissions codes. Saved reports are kept.",
+        );
+    }
+
+    /// The question, progress and result of the chosen action.
+    pub(super) fn messages(&mut self, ui: &mut Ui, session: &Arc<Session>) {
+        let st = session.worker.status.load_full();
         if let Some((action, rx)) = &self.running {
             let result = match rx.try_recv() {
                 Ok(result) => Some(result),
@@ -65,11 +105,10 @@ impl DiagnosticsPanel {
                 self.running = None;
             }
         }
-
         if let Some(action) = self.confirm {
             let (warning, label) = match action {
                 Action::Clear if st.obd_candidate => (
-                    "Park safely, ignition ON, engine OFF. Clearing emissions faults erases freeze frames, resets readiness monitors and may reset learned values. Save results first.",
+                    "Park safely, ignition ON, engine OFF. Clearing emissions faults erases freeze frames, resets readiness monitors and may reset learned values. Save a scan first.",
                     "Confirm OBD clear",
                 ),
                 Action::Clear => (
@@ -85,9 +124,10 @@ impl DiagnosticsPanel {
                     "Confirm reset",
                 ),
             };
-            ui.label(warning);
+            ui.add(egui::Label::new(egui::RichText::new(warning).color(theme::WARN)).wrap());
             ui.horizontal(|ui| {
-                if ui.button(label).clicked() {
+                let sure = egui::RichText::new(label).color(theme::BAD);
+                if ui.button(sure).clicked() {
                     self.confirm = None;
                     self.start(ui, session, action);
                 }
@@ -95,40 +135,21 @@ impl DiagnosticsPanel {
                     self.confirm = None;
                 }
             });
-        } else {
-            ui.add_enabled_ui(self.running.is_none(), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Clear stored DTCs…").clicked() {
-                        self.confirm = Some(Action::Clear);
-                    }
-                    if st.obd_candidate
-                        && ui
-                            .add_enabled(
-                                !st.running,
-                                egui::Button::new("Reset ECM learning and faults…"),
-                            )
-                            .clicked()
-                    {
-                        self.confirm = Some(Action::ClearMemory);
-                    }
-                    if st.simulated_diagnostics && ui.button("Reset learned values…").clicked() {
-                        self.confirm = Some(Action::Reset);
-                    }
-                });
-            });
         }
         if self.running.is_some() {
             ui.spinner();
         }
-        if let Some(note) = &self.note {
-            match note {
-                Ok(text) => {
-                    ui.label(text);
-                }
-                Err(text) => {
-                    ui.colored_label(super::theme::BAD, text);
-                }
+        match &self.note {
+            Some(Ok(text)) => {
+                ui.label(text);
             }
+            Some(Err(text)) => {
+                ui.colored_label(theme::BAD, text);
+            }
+            None => {}
+        }
+        if self.target.is_some() && st.simulated_diagnostics {
+            ui.weak("Simulation only — not vehicle data.");
         }
     }
 

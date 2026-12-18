@@ -2000,6 +2000,18 @@ mod tests {
             .expect("a second row");
         let st = handle.status.load_full();
         assert!(st.connected && st.last_poll_error.is_none());
+        for (command, running, state) in [
+            (WorkerCommand::Stop, false, "STOPPED"),
+            (WorkerCommand::Start, true, "LOGGING"),
+        ] {
+            handle.send(command).unwrap();
+            let until = Instant::now() + std::time::Duration::from_secs(5);
+            while handle.status.load().running != running {
+                assert!(Instant::now() < until, "no {state}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(handle.status.load().state, state);
+        }
         handle.send(WorkerCommand::Shutdown).unwrap();
         handle.thread.take().unwrap().join().unwrap();
     }

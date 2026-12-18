@@ -1,87 +1,267 @@
-//! Telemetry tab: stacked graphs, live or from a saved log, and the scrub strip.
+//! Telemetry tab: the Live and Log file views, graph layouts, and the activity
+//! overview for the timeline. Compare is in `log_compare_ui`.
 
-use egui::{Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use egui::Ui;
+use rt_agent::history::History;
+use rt_comms::log_compare::{Lane, tagged_header};
 use rt_comms::worker::{LogData, read_log_csv};
 
-use super::{RtApp, Tab, fmt};
+use super::{RtApp, Tab};
+use crate::telemetry_graph::{
+    ALL_COLORS, Channel, GAP_S, Graphs, LineColors, Style, Trace, View, channel_list, decimate,
+    graph_list, timeline, with_unit,
+};
 use crate::theme;
 
-/// telemetry windows: view scaling caps at 30 s — live mode always
-/// trails the live edge, file mode scrubs; neither ever stretches a
-/// graph across a multi-hour log where one pixel = tens of seconds
-pub(super) const MAX_TELEM_WINDOW_S: f64 = 30.0;
+/// Steps in the timeline's activity overview.
+pub(crate) const ACTIVITY_BUCKETS: usize = 480;
+const LAYOUT_FILE: &str = "graph_layouts.json";
 
-pub(super) const DEFAULT_TELEM_WINDOW_S: f64 = 30.0;
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum TelemView {
+    #[default]
+    Live,
+    File,
+    Compare,
+}
 
-/// fixed resolution of the scrub strip activity overview
-pub(super) const ACTIVITY_BUCKETS: usize = 480;
+/// The live view as it was when it was paused. Logging goes on without it.
+#[derive(Clone)]
+struct Paused {
+    history: Arc<History>,
+    left: f64,
+}
 
-/// stacked-graph palette: distinct hues on the VSCode dark background
-pub(super) const SERIES_COLORS: [Color32; 8] = [
-    theme::GOOD,
-    Color32::from_rgb(0x56, 0xB6, 0xE6),
-    Color32::from_rgb(0xC5, 0x86, 0xC0),
-    theme::WARN,
-    theme::BAD,
-    Color32::from_rgb(0xDC, 0xD8, 0x67),
-    Color32::from_rgb(0x8A, 0xC9, 0x8F),
-    Color32::from_rgb(0xD4, 0xA0, 0x6A),
-];
+/// A column of the open log file.
+struct FileColumn {
+    index: usize,
+    lane: Lane,
+    name: String,
+    unit: String,
+    flat: bool,
+}
 
-/// first index with `t[i] >= x` (t sorted ascending; ms for file logs)
-pub(super) fn lower_idx(t: &[f64], x: f64) -> usize {
-    let (mut lo, mut hi) = (0usize, t.len());
-    while lo < hi {
-        let m = (lo + hi) / 2;
-        if t[m] < x {
-            lo = m + 1;
-        } else {
-            hi = m;
+#[derive(Default)]
+struct Overview {
+    graphs: Graphs,
+    made: Option<Instant>,
+    span: (f64, f64),
+    cells: Vec<ActivityBucket>,
+}
+
+#[derive(Default)]
+struct Layouts {
+    root: PathBuf,
+    saved: BTreeMap<String, Graphs>,
+    current: String,
+    name: String,
+    armed: Option<String>,
+    /// The file exists but could not be read, so it must not be replaced.
+    unreadable: bool,
+    error: String,
+}
+
+pub(crate) struct Telemetry {
+    pub view: TelemView,
+    /// One set of graphs for all three views.
+    pub graphs: Graphs,
+    pub colors: LineColors,
+    pub filter: String,
+    pub window_s: f64,
+    /// Time under the pointer, from the last frame.
+    pub cursor: Option<f64>,
+    file_left: f64,
+    paused: Option<Paused>,
+    /// Live columns and their graph keys.
+    live: (Vec<(String, String)>, Vec<Lane>),
+    file: Vec<FileColumn>,
+    overview: Overview,
+    layouts: Layouts,
+}
+
+impl Default for Telemetry {
+    fn default() -> Self {
+        Self {
+            view: TelemView::default(),
+            graphs: Graphs::default(),
+            colors: LineColors::default(),
+            filter: String::new(),
+            window_s: 30.0,
+            cursor: None,
+            file_left: 0.0,
+            paused: None,
+            live: Default::default(),
+            file: Vec::new(),
+            overview: Overview::default(),
+            layouts: Layouts::default(),
         }
     }
-    lo
 }
 
-/// first index with `t[i] > x`
-pub(super) fn upper_idx(t: &[f64], x: f64) -> usize {
-    let (mut lo, mut hi) = (0usize, t.len());
-    while lo < hi {
-        let m = (lo + hi) / 2;
-        if t[m] <= x {
-            lo = m + 1;
+impl Telemetry {
+    /// Show a log file that finished loading.
+    pub fn open_file(&mut self, log: &LogData) {
+        let columns = log.names.iter().zip(&log.columns).enumerate();
+        self.file = columns
+            .filter_map(|(index, (header, values))| {
+                let mut values = values.iter().copied().filter(|v| v.is_finite());
+                // Recordings list every channel. Skip those never logged.
+                let first = values.next()?;
+                let lane = Lane::from_header(header);
+                let (name, unit) = split_header(header, &lane);
+                Some(FileColumn {
+                    index,
+                    name,
+                    unit,
+                    flat: values.all(|v| v == first),
+                    lane,
+                })
+            })
+            .collect();
+        self.view = TelemView::File;
+        self.file_left = 0.0;
+        self.cursor = None;
+        self.overview = Overview::default();
+    }
+
+    /// Width and graph choices, at the right end of each view's toolbar.
+    pub fn view_controls(&mut self, ui: &mut Ui, root: &Path) {
+        self.layout_menu(ui, root);
+        egui::ComboBox::from_id_salt("telem_window")
+            .width(60.0)
+            .selected_text(format!("{:.0} s", self.window_s))
+            .show_ui(ui, |ui| {
+                for s in [5.0, 10.0, 30.0, 60.0] {
+                    ui.selectable_value(&mut self.window_s, s, format!("{s:.0} s"));
+                }
+            });
+        ui.label("Show");
+    }
+
+    fn layout_menu(&mut self, ui: &mut Ui, root: &Path) {
+        if self.layouts.root != root {
+            self.layouts = Layouts::open(root);
+        }
+        let layouts = &mut self.layouts;
+        let title = if layouts.saved.get(&layouts.current) == Some(&self.graphs) {
+            format!("Graphs: {} \u{25be}", layouts.current)
         } else {
-            hi = m;
+            "Graphs \u{25be}".to_owned()
+        };
+        theme::sticky_menu(ui, &title, |ui| {
+            let (mut apply, mut delete) = (None, None);
+            for (name, graphs) in &layouts.saved {
+                ui.horizontal(|ui| {
+                    if ui.button(name).clicked() {
+                        apply = Some((name.clone(), graphs.clone()));
+                    }
+                    if theme::confirm_delete(ui, &mut layouts.armed, name, "Delete") {
+                        delete = Some(name.clone());
+                    }
+                });
+            }
+            if let Some((name, graphs)) = apply {
+                self.graphs = graphs;
+                layouts.current = name;
+                ui.close();
+            }
+            if let Some(name) = delete {
+                let mut next = layouts.saved.clone();
+                next.remove(&name);
+                layouts.store(next);
+            }
+            if !layouts.saved.is_empty() {
+                ui.separator();
+            }
+            ui.label("Save these graphs as");
+            ui.horizontal(|ui| {
+                let edit = egui::TextEdit::singleline(&mut layouts.name).desired_width(160.0);
+                theme::text_field(ui, edit);
+                let name = layouts.name.trim().to_owned();
+                let ready =
+                    !layouts.unreadable && !name.is_empty() && self.graphs != Graphs::default();
+                if ui.add_enabled(ready, egui::Button::new("Save")).clicked() {
+                    let mut next = layouts.saved.clone();
+                    next.insert(name.clone(), self.graphs.clone());
+                    if layouts.store(next) {
+                        layouts.current = name;
+                        layouts.name.clear();
+                    }
+                }
+            });
+            if !layouts.error.is_empty() {
+                ui.colored_label(theme::BAD, &layouts.error);
+            }
+        });
+    }
+}
+
+impl Layouts {
+    fn open(root: &Path) -> Self {
+        let mut layouts = Self {
+            root: root.to_owned(),
+            ..Default::default()
+        };
+        let body = match std::fs::read(root.join(LAYOUT_FILE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return layouts,
+            body => body.map_err(|e| e.to_string()),
+        };
+        match body.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+            Ok(saved) => {
+                let saved: BTreeMap<String, Vec<Vec<Lane>>> = saved;
+                layouts.saved = saved.into_iter().map(|(k, g)| (k, Graphs(g))).collect();
+            }
+            Err(e) => {
+                layouts.unreadable = true;
+                layouts.error = format!("{LAYOUT_FILE} cannot be read: {e}");
+            }
+        }
+        layouts
+    }
+
+    fn store(&mut self, next: BTreeMap<String, Graphs>) -> bool {
+        let path = self.root.join(LAYOUT_FILE);
+        let stage = path.with_extension(format!("{}.tmp", std::process::id()));
+        let plain: BTreeMap<_, _> = next.iter().map(|(name, g)| (name, &g.0)).collect();
+        let result = serde_json::to_vec_pretty(&plain)
+            .map_err(std::io::Error::from)
+            .and_then(|body| std::fs::write(&stage, body))
+            .and_then(|()| std::fs::rename(&stage, &path));
+        match result {
+            Ok(()) => {
+                self.error.clear();
+                self.saved = next;
+                true
+            }
+            Err(e) => {
+                self.error = format!("Not saved: {e}");
+                false
+            }
         }
     }
-    lo
 }
 
-/// tri-color heat: cold blue -> yellow -> hot red at full saturation
-/// (min/max are the current view's); pair with heat_text() for contrast
-/// bucketed activity overview of a whole log, one score in 0..=1
-/// per strip column: the mean of per-parameter normalized |v|
-/// across every logged column (each param min-max normalized over
-/// the file, so quiet and loud signals both light up). Buckets
-/// containing a knock EVENT are pinned to 1.0 so they always read
-/// red — that is the point: zero in on pulls/knock at a glance.
-/// Knock CORRECTION/ADVANCE params are normal signal, not events
-/// (advance is nonzero in normal operation), so they contribute
-/// to activity but never force red.
-/// activity color ramp: deep blue (quiet) -> teal -> amber (busy).
-/// never red -- red belongs to knock alone
-pub(super) fn scrub_tint(s: f32) -> Color32 {
-    let (a, b, f) = if s < 0.5 {
-        ([0x2cu8, 0x6b, 0xb0], [0x3c, 0xb4, 0xa0], (s * 2.0))
-    } else {
-        ([0x3cu8, 0xb4, 0xa0], [0xdb, 0xb5, 0x3a], (s - 0.5) * 2.0)
-    };
-    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f) as u8;
-    Color32::from_rgb(m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2]))
+/// "Boost [psi]" as it is written, split into name and unit.
+fn split_header(header: &str, lane: &Lane) -> (String, String) {
+    let header = header.trim();
+    let cut = lane.unit.as_ref().and(header.rfind(['[', '(']));
+    cut.map_or_else(
+        || (header.to_owned(), String::new()),
+        |i| {
+            let unit = header[i + 1..].trim_end_matches([']', ')']);
+            (header[..i].trim().to_owned(), unit.trim().to_owned())
+        },
+    )
 }
 
-/// one scrub-strip column: 0..1 contrast-normalized activity plus the
-/// knock-event flag (knock is the ONLY thing that paints red)
+/// One step of the timeline: how much the channels moved, 0 to 1 against the
+/// rest of the recording, and whether a knock event happened. Knock
+/// correction and advance are ordinary signals, not events.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct ActivityBucket {
     pub score: f32,
@@ -91,18 +271,39 @@ pub struct ActivityBucket {
 pub fn log_activity_overview(
     ld: &LogData,
     buckets: usize,
-    include: Option<&std::collections::HashSet<String>>,
+    include: Option<&HashSet<String>>,
 ) -> Vec<ActivityBucket> {
+    let (Some(&first), Some(&last)) = (ld.times_ms.first(), ld.times_ms.last()) else {
+        return vec![ActivityBucket::default(); buckets];
+    };
+    let columns = ld
+        .names
+        .iter()
+        .zip(&ld.columns)
+        .filter(|(name, _)| include.is_none_or(|set| set.contains(*name)))
+        .map(|(name, col)| {
+            let points = ld.times_ms.iter().copied().zip(col.iter().copied());
+            (name.as_str(), points)
+        });
+    activity((first, last), buckets, columns)
+}
+
+/// The same overview for any channels, given as a name and its (time, value)s.
+pub(crate) fn activity<'a, P>(
+    (t_lo, t_hi): (f64, f64),
+    buckets: usize,
+    columns: impl Iterator<Item = (&'a str, P)>,
+) -> Vec<ActivityBucket>
+where
+    P: Iterator<Item = (f64, f64)> + Clone,
+{
     let mut raw = vec![0f64; buckets];
     let mut seen = vec![false; buckets];
     let mut knock_hit = vec![false; buckets];
-    let empty = || (0..buckets).map(|_| ActivityBucket::default()).collect();
-    if ld.times_ms.is_empty() || buckets == 0 {
-        return empty();
+    if buckets == 0 {
+        return Vec::new();
     }
-    let t_lo = ld.times_ms[0];
-    let t_hi = ld.times_ms[ld.times_ms.len() - 1];
-    let span = (t_hi - t_lo).max(1.0);
+    let span = (t_hi - t_lo).max(1e-9);
     let bucket_of = |t: f64| -> usize {
         (((t - t_lo) / span) * buckets as f64).clamp(0.0, (buckets - 1) as f64) as usize
     };
@@ -116,34 +317,25 @@ pub fn log_activity_overview(
     // stabs light up. Mean |value| would just report "engine on".
     let mut bmin = vec![0f64; buckets];
     let mut bmax = vec![0f64; buckets];
-    for (ci, col) in ld.columns.iter().enumerate() {
-        let (vmin, vmax) = col
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |mut a, &v| {
-                if v.is_finite() {
-                    a.0 = a.0.min(v);
-                    a.1 = a.1.max(v);
-                }
-                a
-            });
+    for (name, points) in columns {
+        let (vmin, vmax) =
+            points
+                .clone()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |mut a, (_, v)| {
+                    if v.is_finite() {
+                        a.0 = a.0.min(v);
+                        a.1 = a.1.max(v);
+                    }
+                    a
+                });
         if !vmin.is_finite() || vmax - vmin < 1e-12 {
             continue; // constant column carries no signal
         }
         let range = vmax - vmin;
-        if let Some(inc) = include {
-            match ld.names.get(ci) {
-                Some(n) if inc.contains(n) => {}
-                _ => continue, // not graphed in the telemetry tab: ignore
-            }
-        }
-        let knock = ld.names.get(ci).map(|n| is_knock_event(n)).unwrap_or(false);
+        let knock = is_knock_event(name);
         bmin.fill(f64::INFINITY);
         bmax.fill(f64::NEG_INFINITY);
-        for (j, &t) in ld.times_ms.iter().enumerate() {
-            let v = match col.get(j).copied() {
-                Some(v) if v.is_finite() => v,
-                _ => continue,
-            };
+        for (t, v) in points.filter(|p| p.1.is_finite()) {
             let b = bucket_of(t);
             if knock {
                 // Subaru knock sensor raw: -1 is the NO-EVENT sentinel
@@ -219,804 +411,441 @@ pub fn log_activity_overview(
         .collect()
 }
 
-pub(super) fn border(painter: &egui::Painter, rect: Rect) {
-    let s = Stroke::new(1.0, Color32::from_rgb(0x3F, 0x3F, 0x46));
-    for [a, b] in [
-        [rect.left_top(), rect.right_top()],
-        [rect.right_top(), rect.right_bottom()],
-        [rect.right_bottom(), rect.left_bottom()],
-        [rect.left_bottom(), rect.left_top()],
-    ] {
-        painter.line_segment([a, b], s);
-    }
-}
-
 impl RtApp {
-    /// Telemetry parameter list: one row per LOGGED parameter; the
-    /// checkbox toggles its graph. Parameters the Logger does not
-    /// collect cannot be graphed, so they do not appear at all — the
-    /// way to graph more is to log more (Logger tab).
-    pub(super) fn telemetry_sidebar(&mut self, ui: &mut Ui) {
-        let snap = self.session.worker.latest.load_full();
-        let cols = self.session.column_list();
-        // graph ticks are UI state over the current column set; a
-        // republished column list (defs swap at connect) restarts them
-        if self.telem_show.len() != cols.len() {
-            self.telem_show = vec![false; cols.len()];
-        }
-        ui.heading("Parameters");
-        // file mode: the list is the FILE's own columns -- viewing a
-        // log needs no adapter, no logging session, nothing live
-        if self.telem_source_file {
-            let file_cols: Vec<(String, String, f64)> = self
-                .log_data
-                .as_ref()
-                .map(|ld| {
-                    let cols = self.session.column_list();
-                    ld.names
-                        .iter()
-                        .enumerate()
-                        .map(|(j, n)| {
-                            let unit = cols
-                                .iter()
-                                .find(|c| &c.0 == n)
-                                .map(|c| c.1.clone())
-                                .unwrap_or_default();
-                            let last = ld
-                                .columns
-                                .get(j)
-                                .and_then(|c| c.iter().rev().find(|v| v.is_finite()))
-                                .copied()
-                                .unwrap_or(f64::NAN);
-                            (n.clone(), unit, last)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if file_cols.is_empty() {
-                ui.label(
-                    egui::RichText::new("no log loaded \u{2014} use Open log\u{2026}")
-                        .color(theme::MUTED),
-                );
-                return;
-            }
-            ui.label(
-                egui::RichText::new(format!(
-                    "\u{2610} tick row or name = graph \u{b7} {} columns in {}",
-                    file_cols.len(),
-                    self.log_data
-                        .as_ref()
-                        .map(|ld| {
-                            ld.path
-                                .file_name()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_default()
-                        })
-                        .unwrap_or_default(),
-                ))
-                .small()
-                .color(theme::MUTED),
-            );
-            ui.horizontal(|ui| {
-                if ui
-                    .button("All")
-                    .on_hover_text("graph every column in the file")
-                    .clicked()
-                {
-                    self.telem_show_file
-                        .extend(file_cols.iter().cloned().map(|c| c.0));
-                }
-                if ui
-                    .button("None")
-                    .on_hover_text("clear all graphs")
-                    .clicked()
-                {
-                    self.telem_show_file.clear();
-                }
-            });
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for (name, unit, v) in &file_cols {
-                        let on = self.telem_show_file.contains(name);
-                        let frame = egui::Frame::new()
-                            .fill(if on {
-                                Color32::from_rgb(0x09, 0x47, 0x70)
-                            } else {
-                                theme::SIDE
-                            })
-                            .inner_margin(egui::Margin::symmetric(4, 2));
-                        frame.show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let mut graph = on;
-                                if ui
-                                    .checkbox(&mut graph, "")
-                                    .on_hover_text("graph this column from the file")
-                                    .changed()
-                                {
-                                    if graph {
-                                        self.telem_show_file.insert(name.clone());
-                                    } else {
-                                        self.telem_show_file.remove(name);
-                                    }
-                                }
-                                let has_unit = !unit.is_empty();
-                                let unit_w = if has_unit {
-                                    46.0f32.min(ui.available_width())
-                                } else {
-                                    0.0
-                                };
-                                let value_w = 120.0f32.min(ui.available_width() - unit_w);
-                                let name_w =
-                                    (ui.available_width() - value_w - unit_w - 12.0).max(50.0);
-                                let name_btn =
-                                    egui::Button::selectable(on, name.as_str()).truncate();
-                                if ui
-                                    .add_sized([name_w, 16.0], name_btn)
-                                    .on_hover_text("click to graph this column")
-                                    .clicked()
-                                {
-                                    if on {
-                                        self.telem_show_file.remove(name);
-                                    } else {
-                                        self.telem_show_file.insert(name.clone());
-                                    }
-                                }
-                                if has_unit {
-                                    ui.add_sized(
-                                        [unit_w, 14.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(unit.clone())
-                                                .color(theme::MUTED)
-                                                .size(11.0),
-                                        )
-                                        .truncate()
-                                        .halign(egui::Align::RIGHT),
-                                    );
-                                }
-                                ui.add_sized(
-                                    [value_w, 14.0],
-                                    egui::Label::new(egui::RichText::new(fmt(*v)).monospace())
-                                        .truncate()
-                                        .halign(egui::Align::RIGHT),
-                                );
-                            });
-                        });
-                    }
-                });
-            return;
-        }
-        ui.label(
-            egui::RichText::new("\u{2610} tick row or name = graph \u{b7} only logged params")
-                .small()
-                .color(theme::MUTED),
-        );
-        let st = self.session.worker.status.load_full();
-        if !st.params_source.is_empty() {
-            ui.label(egui::RichText::new(st.params_source.clone()).weak().small());
-        }
-        let logged: Vec<usize> = (0..cols.len())
-            .filter(|i| snap.enabled.get(*i).copied().unwrap_or(false))
-            .collect();
-        if !logged.is_empty() {
-            // select/deselect graphs in bulk: "all" means every LOGGED
-            // param (unlogged ones cannot be graphed at all)
-            ui.horizontal(|ui| {
-                if ui
-                    .button("All")
-                    .on_hover_text(format!(
-                        "graph every logged parameter ({} total)",
-                        logged.len()
-                    ))
-                    .clicked()
-                {
-                    for &i in &logged {
-                        self.telem_show[i] = true;
-                    }
-                }
-                if ui
-                    .button("None")
-                    .on_hover_text("clear all graphs")
-                    .clicked()
-                {
-                    for &i in &logged {
-                        self.telem_show[i] = false;
-                    }
-                }
-            });
-        }
-        if logged.is_empty() {
-            ui.label(
-                egui::RichText::new(
-                    "nothing is being logged \u{2014} tick parameters on the Logger tab first",
-                )
-                .color(theme::MUTED),
-            );
-            return;
-        }
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for &i in &logged {
-                    let (name, unit) = &cols[i];
-                    let v = snap.values.get(i).copied().unwrap_or(f64::NAN);
-                    let frame = egui::Frame::new()
-                        .fill(if self.telem_show[i] {
-                            Color32::from_rgb(0x09, 0x47, 0x70)
-                        } else {
-                            theme::SIDE
-                        })
-                        .inner_margin(egui::Margin::symmetric(4, 2));
-                    frame.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let mut graph = self.telem_show[i];
-                            if ui
-                                .checkbox(&mut graph, "")
-                                .on_hover_text("graph this parameter on the Telemetry tab")
-                                .changed()
-                            {
-                                self.telem_show[i] = graph;
-                            }
-                            let has_unit = !unit.is_empty();
-                            let unit_w = if has_unit {
-                                46.0f32.min(ui.available_width())
-                            } else {
-                                0.0
-                            };
-                            let value_w = 120.0f32.min(ui.available_width() - unit_w);
-                            let name_w = (ui.available_width() - value_w - unit_w - 12.0).max(50.0);
-                            // the name is a second toggle target so the
-                            // whole row responds, not just the tiny box
-                            let name_btn =
-                                egui::Button::selectable(self.telem_show[i], name.as_str())
-                                    .truncate();
-                            if ui
-                                .add_sized([name_w, 16.0], name_btn)
-                                .on_hover_text("click to graph this parameter")
-                                .clicked()
-                            {
-                                self.telem_show[i] = !self.telem_show[i];
-                            }
-                            if has_unit {
-                                ui.add_sized(
-                                    [unit_w, 14.0],
-                                    egui::Label::new(
-                                        egui::RichText::new(unit.clone())
-                                            .color(theme::MUTED)
-                                            .size(11.0),
-                                    )
-                                    .truncate()
-                                    .halign(egui::Align::RIGHT),
-                                );
-                            }
-                            ui.add_sized(
-                                [value_w, 14.0],
-                                egui::Label::new(egui::RichText::new(fmt(v)).monospace())
-                                    .truncate()
-                                    .halign(egui::Align::RIGHT),
-                            );
-                        });
-                    });
-                }
-            });
-    }
-
     pub(super) fn telemetry_tab(&mut self, ui: &mut Ui) {
-        if self.log_comparison.active {
-            if let Some(draft) = self.log_comparison.show(ui) {
+        egui::Panel::top("telem_views").show(ui, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                for (view, label) in [
+                    (TelemView::Live, "Live"),
+                    (TelemView::File, "Log file"),
+                    (TelemView::Compare, "Compare"),
+                ] {
+                    if theme::view_tab(ui, self.telem.view == view, label) {
+                        self.telem.cursor = None;
+                        self.telem.view = view;
+                        if view == TelemView::Compare && self.log_comparison.is_empty() {
+                            let open = self.log_data.iter().map(|l| l.path.clone()).collect();
+                            self.log_comparison.load(open);
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        });
+        self.telem.colors.count = ALL_COLORS;
+        if self.telem.view == TelemView::Compare {
+            let root = self.session.store_root.lock().unwrap().clone();
+            if let Some(draft) = self.log_comparison.show(ui, &mut self.telem, &root) {
                 self.set_ai_open(true);
                 self.chat_input = draft;
             }
             return;
         }
-        // graphing list: only parameters the Logger collects appear here,
-        // and the checkbox ticks the GRAPH (not the collection)
-        egui::Panel::left("telem_params")
-            .resizable(true)
-            .default_size(320.0)
-            .show(ui, |ui| self.telemetry_sidebar(ui));
+        egui::Panel::top("telem_tools").show(ui, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| self.telemetry_tools(ui));
+            ui.add_space(2.0);
+        });
+        if self.telem.view == TelemView::File {
+            self.file_view(ui);
+        } else {
+            self.live_view(ui);
+        }
+    }
 
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(!self.telem_source_file, "Live")
-                .on_hover_text("trace the running session")
-                .clicked()
-            {
-                self.telem_source_file = false;
-            }
-            let file_label = self
-                .log_data
-                .as_ref()
-                .and_then(|ld| {
-                    ld.path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                })
-                .unwrap_or_else(|| "no log loaded".into());
-            if ui
-                .selectable_label(self.telem_source_file, format!("File: {file_label}"))
-                .on_hover_text("view a saved log; disabled until one is loaded")
-                .clicked()
-            {
-                if self.log_data.is_some() {
-                    self.telem_source_file = true;
+    fn telemetry_tools(&mut self, ui: &mut Ui) {
+        if self.telem.view == TelemView::Live {
+            if self.telem.paused.is_some() {
+                if ui.add(theme::primary_button("Back to live")).clicked() {
+                    self.telem.paused = None;
+                }
+            } else {
+                let history = self.session.history.lock().unwrap();
+                let pause = ui
+                    .add_enabled(!history.is_empty(), egui::Button::new("Pause"))
+                    .on_hover_text("Hold the graphs still. Logging and recording continue.");
+                if pause.clicked() {
+                    self.telem.paused = Some(Paused {
+                        history: Arc::new(history.clone()),
+                        left: f64::INFINITY,
+                    });
                 }
             }
-            if ui.button("Open log\u{2026}").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Log files", &["csv", "log", "rlt"])
-                    .set_title("View log in telemetry")
-                    .pick_file()
-                {
-                    self.start_log_load(path);
-                }
-            }
-            if ui.button("Compare logs…").clicked() {
-                let paths = if self.telem_source_file {
-                    self.log_data.iter().map(|log| log.path.clone()).collect()
-                } else {
-                    Vec::new()
-                };
-                self.start_log_overlay(paths);
-            }
-            ui.add_space(12.0);
-            ui.label("window");
-            ui.add(
-                egui::DragValue::new(&mut self.telem_window_s)
-                    .speed(0.5)
-                    .suffix(" s")
-                    .range(1.0..=MAX_TELEM_WINDOW_S),
-            );
-            if ui
-                .button(if self.telem_legend {
-                    "legend \u{25be}"
-                } else {
-                    "legend \u{25b8}"
-                })
-                .on_hover_text("show/hide the graph legend")
-                .clicked()
-            {
-                self.telem_legend = !self.telem_legend;
-            }
-            if self.log_loading {
-                ui.spinner();
-            }
-            if !self.log_note.is_empty() {
-                ui.colored_label(theme::MUTED, &self.log_note);
+        } else if ui.button("Open log\u{2026}").clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("Log files", &["csv", "log", "rlt"])
+                .set_title("View log in telemetry")
+                .pick_file()
+        {
+            self.start_log_load(path);
+        }
+        let root = self.session.store_root.lock().unwrap().clone();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            self.telem.view_controls(ui, &root);
+            if self.telem.view == TelemView::File {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if self.log_loading {
+                        ui.spinner();
+                    }
+                    ui.add(egui::Label::new(&self.log_note).truncate());
+                });
             }
         });
-        ui.separator();
-        self.telemetry_charts(ui);
     }
 
     /// Enter comparison mode and asynchronously add saved recordings.
-    pub fn start_log_overlay(&mut self, paths: Vec<std::path::PathBuf>) {
+    pub fn start_log_overlay(&mut self, paths: Vec<PathBuf>) {
         self.tab = Tab::Telemetry;
+        self.telem.view = TelemView::Compare;
         self.log_comparison.load(paths);
     }
 
     /// harvest one finished parse (what draw_frame's loop drains;
     /// exposed so tests can assert the channel wiring itself)
-    pub fn poll_log_load(&mut self) -> Option<Result<rt_comms::worker::LogData, String>> {
+    pub fn poll_log_load(&mut self) -> Option<Result<LogData, String>> {
         self.log_rx.try_recv().ok()
     }
 
     /// spawn a background CSV parse; the result lands in log_rx and
     /// draw_frame's harvest loop clears the spinner (seam so the
     /// wiring is testable without the modal file dialog)
-    pub fn start_log_load(&mut self, path: std::path::PathBuf) {
+    pub fn start_log_load(&mut self, path: PathBuf) {
         self.log_loading = true;
-        self.log_note = "parsing\u{2026}".into();
+        self.log_note = "Loading\u{2026}".into();
+        self.telem.view = TelemView::File;
         let tx = self.log_tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(read_log_csv(&path).map_err(|e| e.to_string()));
         });
     }
 
-    /// stacked graphs: one relative-scale strip per shown parameter,
-    /// all strips sharing the same time window; only parameters the
-    /// Logger collects can be shown
-    pub(super) fn telemetry_charts(&mut self, ui: &mut Ui) {
-        let cols = self.session.column_list();
-        let vis: Vec<usize> = (0..cols.len())
-            .filter(|i| self.telem_show.get(*i).copied().unwrap_or(false))
+    fn live_view(&mut self, ui: &mut Ui) {
+        let columns = self.session.column_list();
+        if self.telem.live.0 != columns {
+            let lanes = columns
+                .iter()
+                .map(|(n, u)| Lane::from_header(&tagged_header(n, u)));
+            self.telem.live.1 = lanes.collect();
+            self.telem.live.0 = columns;
+            self.telem.paused = None; // its columns are numbered differently
+        }
+        let snapshot = self.session.worker.latest.load_full();
+        let paused = self.telem.paused.clone();
+        let current = self.session.history.clone();
+        let guard = paused.is_none().then(|| current.lock().unwrap());
+        let history: &History = match (&paused, &guard) {
+            (Some(p), _) => &p.history,
+            (_, Some(g)) => g,
+            _ => unreachable!("either paused or following"),
+        };
+
+        let events = self.session.worker.markers.events();
+        let seconds = |t: i64| t as f64 / 1e6;
+        let markers: Vec<_> = events
+            .iter()
+            .map(|m| (seconds(m.t_micros), m.label.as_str(), theme::GOOD))
             .collect();
-        let live_markers = if self.telem_source_file {
-            Vec::new()
-        } else {
-            self.session.worker.markers.events()
+        let (lo, mut hi) = match history.span() {
+            Some((a, b)) => (seconds(a), seconds(b)),
+            None => markers.first().map_or((0.0, 0.0), |m| (m.0, m.0)),
         };
-        let markers: Vec<(f64, &str)> = if self.telem_source_file {
-            self.log_data
-                .iter()
-                .flat_map(|ld| ld.markers.iter())
-                .map(|m| (m.time_ms / 1000.0, m.label.as_str()))
-                .collect()
-        } else {
-            live_markers
-                .iter()
-                .map(|m| (m.t_micros as f64 / 1e6, m.label.as_str()))
-                .collect()
+        if paused.is_none() {
+            hi = markers.iter().fold(hi, |hi, m| hi.max(m.0));
+        }
+        let left = paused.as_ref().map_or(f64::INFINITY, |p| p.left);
+        let (from, to) = window(lo, hi, left, self.telem.window_s);
+        let cursor = self.telem.cursor.filter(|t| (from..=to).contains(t));
+        let at = cursor.or(paused.is_some().then_some(to));
+
+        let held = |i: usize, t: f64| {
+            let (time, v) = history.column(i)?.at((t * 1e6) as i64)?;
+            (t - seconds(time) <= GAP_S).then_some(v)
         };
-        if vis.is_empty()
-            && markers.is_empty()
-            && !(self.telem_source_file && !self.telem_show_file.is_empty())
+        let mut index = Vec::new();
+        let mut channels = Vec::new();
+        for (i, (name, unit)) in self.telem.live.0.iter().enumerate() {
+            if snapshot.enabled.get(i) != Some(&true) {
+                continue;
+            }
+            let value = match at {
+                Some(t) => held(i, t).unwrap_or(f64::NAN),
+                None => snapshot.values.get(i).copied().unwrap_or(f64::NAN),
+            };
+            let detail = match self.live_source(i, name) {
+                Some(source) => (source.label().to_owned(), source.color()),
+                None => (String::new(), theme::MUTED),
+            };
+            index.push(i);
+            channels.push(Channel {
+                lane: self.telem.live.1[i].clone(),
+                name: name.clone(),
+                unit: unit.clone(),
+                detail,
+                value: with_unit(value, unit),
+                graph_value: with_unit(value, unit),
+                flat: history
+                    .column(i)
+                    .is_some_and(|c| !c.is_empty() && c.is_flat()),
+                apart: false,
+            });
+        }
+
+        let telem = &mut self.telem;
+        let made = telem.overview.made;
+        if made.is_none_or(|t| t.elapsed() > Duration::from_millis(500))
+            || telem.overview.graphs != telem.graphs
         {
-            ui.colored_label(
-                theme::MUTED,
-                if self.telem_source_file {
-                    "No graphs \u{2014} tick the file's columns in the list (left) to plot them."
+            let shown = channels
+                .iter()
+                .zip(&index)
+                .filter(|(c, _)| telem.graphs.contains(&c.lane))
+                .filter_map(|(c, &i)| {
+                    let all = history.column(i)?.window(i64::MIN, i64::MAX);
+                    Some((c.name.as_str(), all.map(|(t, v)| (t as f64 / 1e6, v))))
+                });
+            let cells = activity((lo, hi), ACTIVITY_BUCKETS, shown);
+            telem.overview = Overview {
+                cells,
+                graphs: telem.graphs.clone(),
+                made: Some(Instant::now()),
+                span: (lo, hi),
+            };
+        }
+
+        let foot = match (cursor, &paused) {
+            (Some(t), _) => format!("Values at {t:.2} s"),
+            (None, Some(_)) => format!("Paused at {to:.1} s. Logging continues."),
+            _ => "Latest values".to_owned(),
+        };
+        let empty = if channels.is_empty() {
+            "No graphs \u{2014} nothing is being logged. Choose channels on the Logger tab first."
+        } else {
+            "No graphs \u{2014} click a channel in the list to graph it. To log more channels, \
+             use the Logger tab."
+        };
+        let view = View {
+            from,
+            to,
+            markers: &markers,
+            cursor,
+        };
+        let traces = |k: usize, steps: usize| {
+            let i = index[k];
+            let points = history.column(i).into_iter().flat_map(|c| {
+                c.window((from * 1e6) as i64, (to * 1e6) as i64)
+                    .map(|(t, v)| (seconds(t), v))
+            });
+            vec![Trace {
+                style: Style::Solid,
+                caption: String::new(),
+                runs: decimate(points, (from, to), steps, GAP_S),
+                at_cursor: cursor.and_then(|t| held(i, t)),
+            }]
+        };
+        let text = (foot.as_str(), empty);
+        if let Some(left) = panes(ui, telem, &channels, (lo, hi), &view, text, traces) {
+            let history = match &paused {
+                Some(p) => p.history.clone(),
+                None => Arc::new(history.clone()),
+            };
+            telem.paused = Some(Paused { history, left });
+        }
+    }
+
+    fn file_view(&mut self, ui: &mut Ui) {
+        let telem = &mut self.telem;
+        let Some(log) = &self.log_data else {
+            theme::main_area(ui, |ui| {
+                ui.colored_label(
+                    theme::MUTED,
+                    "Open a saved log to graph it. No adapter is needed.",
+                );
+            });
+            return;
+        };
+        let times = &log.times_ms;
+        let markers: Vec<_> = log
+            .markers
+            .iter()
+            .map(|m| (m.time_ms / 1e3, m.label.as_str(), theme::GOOD))
+            .collect();
+        let ends = times
+            .first()
+            .zip(times.last())
+            .map(|(a, b)| (a / 1e3, b / 1e3));
+        let (lo, hi) = markers
+            .iter()
+            .map(|m| (m.0, m.0))
+            .chain(ends)
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            .unwrap_or_default();
+        let (from, to) = window(lo, hi, telem.file_left, telem.window_s);
+        let cursor = telem.cursor.filter(|t| (from..=to).contains(t));
+        let at = cursor.unwrap_or(to);
+        let held = |column: &FileColumn, t: f64| {
+            let end = times.partition_point(|&x| x <= t * 1e3);
+            let values = &log.columns[column.index];
+            (0..end)
+                .rev()
+                .take_while(|&i| t * 1e3 - times[i] <= GAP_S * 1e3)
+                .map(|i| values[i])
+                .find(|v| v.is_finite())
+        };
+        let channels: Vec<_> = telem
+            .file
+            .iter()
+            .map(|c| {
+                let value = with_unit(held(c, at).unwrap_or(f64::NAN), &c.unit);
+                let unit = if c.unit.is_empty() {
+                    "no unit"
                 } else {
-                    "No graphs \u{2014} tick parameters in the list (left) to graph them. \
-                     Only logged parameters appear there \u{2014} enable more on the Logger tab."
-                },
-            );
+                    &c.unit
+                };
+                Channel {
+                    lane: c.lane.clone(),
+                    name: c.name.clone(),
+                    unit: c.unit.clone(),
+                    detail: (unit.to_owned(), theme::MUTED),
+                    value: value.clone(),
+                    graph_value: value,
+                    flat: c.flat,
+                    apart: false,
+                }
+            })
+            .collect();
+
+        if telem.overview.made.is_none() || telem.overview.graphs != telem.graphs {
+            let shown = telem.file.iter().filter(|c| telem.graphs.contains(&c.lane));
+            let names: HashSet<_> = shown.map(|c| log.names[c.index].clone()).collect();
+            telem.overview = Overview {
+                cells: log_activity_overview(log, ACTIVITY_BUCKETS, Some(&names)),
+                graphs: telem.graphs.clone(),
+                made: Some(Instant::now()),
+                span: ends.unwrap_or_default(),
+            };
+        }
+        let columns: Vec<_> = telem
+            .file
+            .iter()
+            .map(|c| (c.index, cursor.and_then(|t| held(c, t))))
+            .collect();
+        let view = View {
+            from,
+            to,
+            markers: &markers,
+            cursor,
+        };
+        let traces = |k: usize, steps: usize| {
+            let start = times.partition_point(|&t| t < from * 1e3).saturating_sub(1);
+            let end = (times.partition_point(|&t| t <= to * 1e3) + 1).min(times.len());
+            let (column, at_cursor) = columns[k];
+            let values = &log.columns[column];
+            let points = (start.min(end)..end).map(|i| (times[i] / 1e3, values[i]));
+            vec![Trace {
+                style: Style::Solid,
+                caption: String::new(),
+                runs: decimate(points, (from, to), steps, GAP_S),
+                at_cursor,
+            }]
+        };
+        let foot = format!("Values at {at:.2} s");
+        let text = (
+            foot.as_str(),
+            "No graphs \u{2014} click a channel in the list to graph it.",
+        );
+        if let Some(left) = panes(ui, telem, &channels, (lo, hi), &view, text, traces) {
+            telem.file_left = left;
+        }
+    }
+}
+
+/// The visible part of `lo..hi`: `width` seconds from `left`, kept inside.
+pub(crate) fn window(lo: f64, hi: f64, left: f64, width: f64) -> (f64, f64) {
+    let width = width.min((hi - lo).max(0.001));
+    let from = left.clamp(lo, (hi - width).max(lo));
+    (from, from + width)
+}
+
+/// Channel list, timeline, graphs and footer. `traces` gets a channel and how
+/// many steps fit on screen. Returns where the window should start after the
+/// timeline was used.
+fn panes(
+    ui: &mut Ui,
+    telem: &mut Telemetry,
+    channels: &[Channel],
+    (lo, hi): (f64, f64),
+    view: &View,
+    (foot, empty): (&str, &str),
+    traces: impl Fn(usize, usize) -> Vec<Trace>,
+) -> Option<f64> {
+    let mut moved = None;
+    footer(ui, foot);
+    side_list(ui, telem, channels);
+    theme::main_area(ui, |ui| {
+        if hi > lo || !view.markers.is_empty() {
+            let o = &telem.overview;
+            moved = timeline(ui, (lo, hi), &o.cells, o.span, view);
+            ui.add_space(4.0);
+        }
+        if !channels.iter().any(|c| telem.graphs.contains(&c.lane)) {
+            ui.colored_label(theme::MUTED, empty);
+            telem.cursor = None;
             return;
         }
-        // time bounds of the active source
-        let (mut t_lo, mut t_hi) = if self.telem_source_file {
-            match self.log_data.as_ref() {
-                Some(ld) if !ld.times_ms.is_empty() => (
-                    ld.times_ms[0] / 1e3,
-                    ld.times_ms[ld.times_ms.len() - 1] / 1e3,
-                ),
-                Some(ld) if !ld.markers.is_empty() => (
-                    ld.markers[0].time_ms / 1000.0,
-                    ld.markers[0].time_ms / 1000.0,
-                ),
-                _ => {
-                    ui.colored_label(theme::MUTED, "no log loaded \u{2014} open one or pick Live");
-                    (0.0, 0.0)
-                }
-            }
-        } else {
-            let h = self.session.history.lock().unwrap();
-            match (h.front(), h.back()) {
-                (Some(a), Some(b)) => (a.t_micros as f64 / 1e6, b.t_micros as f64 / 1e6),
-                _ => markers.first().map_or((0.0, 0.0), |&(t, _)| (t, t)),
-            }
-        };
-        // File markers extend the scrub strip even when no sample was
-        // taken at the marker time. Live markers also advance the tail.
-        for &(t, _) in &markers {
-            if self.telem_source_file {
-                t_lo = t_lo.min(t);
-            }
-            t_hi = t_hi.max(t);
-        }
-        let span = (t_hi - t_lo).max(0.0);
-        let win = self
-            .telem_window_s
-            .clamp(1.0, MAX_TELEM_WINDOW_S)
-            .min(span.max(0.001));
-        let max_left = (t_hi - win).max(t_lo);
-        self.telem_scrub = self.telem_scrub.clamp(t_lo, max_left);
-        let (w0, w1) = if self.telem_source_file {
-            (self.telem_scrub, self.telem_scrub + win)
-        } else {
-            (t_hi - win, t_hi)
-        };
+        let steps = ui.available_width().max(100.0) as usize;
+        show_graphs(ui, telem, channels, view, |k| traces(k, steps));
+    });
+    moved.map(|t| t - (view.to - view.from) / 2.0)
+}
 
-        // overview tracks the CURRENT graph selection: recompute when
-        // the file or the ticked column set changes (deferred assignment
-        // so the ld borrow ends first)
-        if self.telem_source_file {
-            let mut refresh: Option<(u64, Vec<ActivityBucket>)> = None;
-            if let Some(ld) = self.log_data.as_ref() {
-                if !ld.times_ms.is_empty() {
-                    use std::hash::{Hash, Hasher};
-                    let mut names: Vec<&String> = self.telem_show_file.iter().collect();
-                    names.sort();
-                    let mut h = std::hash::DefaultHasher::new();
-                    ld.path.hash(&mut h);
-                    ld.times_ms.len().hash(&mut h);
-                    names.hash(&mut h);
-                    let sig = h.finish();
-                    if sig != self.log_activity_sig {
-                        refresh = Some((
-                            sig,
-                            log_activity_overview(
-                                ld,
-                                ACTIVITY_BUCKETS,
-                                Some(&self.telem_show_file),
-                            ),
-                        ));
-                    }
-                }
-            }
-            if let Some((sig, act)) = refresh {
-                self.log_activity_sig = sig;
-                self.log_activity = act;
-            }
-        }
+pub(crate) fn side_list(ui: &mut Ui, telem: &mut Telemetry, channels: &[Channel]) {
+    egui::Panel::left("telem_params")
+        .resizable(true)
+        .default_size(300.0)
+        .size_range(220.0..=560.0)
+        .show(ui, |ui| {
+            channel_list(ui, &mut telem.filter, &mut telem.graphs, channels);
+        });
+}
 
-        // decimated series, window-aligned across all strips
-        let mut series: Vec<(String, Color32, Vec<(f64, f64)>)> = Vec::new();
-        if self.telem_source_file {
-            if let Some(ld) = self.log_data.as_ref() {
-                let a = lower_idx(&ld.times_ms, w0 * 1e3);
-                let b = upper_idx(&ld.times_ms, w1 * 1e3);
-                let stride = ((b - a) / 2000).max(1);
-                // the FILE's columns drive the strips: names, order and
-                // data all come from the CSV header, never the live
-                // session column set (which may have changed since)
-                let mut k = 0usize;
-                for (j, name) in ld.names.iter().enumerate() {
-                    if !self.telem_show_file.contains(name) {
-                        continue;
-                    }
-                    let Some(col) = ld.columns.get(j) else {
-                        continue;
-                    };
-                    let pts: Vec<(f64, f64)> = (a..b)
-                        .step_by(stride)
-                        .filter_map(|j2| {
-                            let v = col[j2];
-                            v.is_finite().then(|| (ld.times_ms[j2] / 1e3, v))
-                        })
-                        .collect();
-                    series.push((name.clone(), SERIES_COLORS[k % SERIES_COLORS.len()], pts));
-                    k += 1;
-                }
-            }
-        } else {
-            let h = self.session.history.lock().unwrap();
-            let stride = (h.len() / 2000).max(1);
-            for (k, &i) in vis.iter().enumerate() {
-                let pts: Vec<(f64, f64)> = h
-                    .iter()
-                    .step_by(stride)
-                    .filter_map(|f| {
-                        let t = f.t_micros as f64 / 1e6;
-                        if t < w0 {
-                            return None;
-                        }
-                        let v = f.values.get(i).copied()?;
-                        v.is_finite().then(|| (t, v))
-                    })
-                    .collect();
-                series.push((
-                    cols.get(i).map(|c| c.0.clone()).unwrap_or_default(),
-                    SERIES_COLORS[k % SERIES_COLORS.len()],
-                    pts,
-                ));
-            }
-        }
-
-        // collapsible legend: name + latest in-window value per strip
-        if self.telem_legend {
-            ui.horizontal_wrapped(|ui| {
-                for (name, color, pts) in &series {
-                    ui.colored_label(*color, format!("\u{25a0} {name}"));
-                    if let Some(p) = pts.last() {
-                        ui.label(egui::RichText::new(fmt(p.1)).monospace().size(11.0));
-                    }
-                    ui.label("   ");
-                }
-            });
-            ui.separator();
-        }
-
-        // scrubbable timeline with an activity overview of the whole
-        // log: every strip column = one time bucket, blue->teal->amber by
-        // contrast-normalized signal MOVEMENT; knock-event buckets red.
-        ui.separator();
-        if self.telem_source_file && (t_hi > t_lo || !markers.is_empty()) {
-            let w0v = w0;
-            let w1v = w1;
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{:.1}s", w0v))
-                        .monospace()
-                        .size(11.0),
-                );
-                let wide = (ui.available_width() - 170.0).max(80.0);
-                let (srect, sres) =
-                    ui.allocate_exact_size(egui::vec2(wide, 26.0), egui::Sense::click_and_drag());
-                let painter = ui.painter();
-                painter.rect_filled(srect, 2.0, theme::BG);
-                border(painter, srect);
-                // Keep movement bars over the numeric sample span when
-                // a leading or trailing marker extends this strip.
-                let map_t = |tv: f64| -> f32 {
-                    srect.left()
-                        + (((tv - t_lo) / (t_hi - t_lo).max(1e-9)) * srect.width() as f64) as f32
-                };
-                let sample_span = self.log_data.as_ref().and_then(|ld| {
-                    Some((
-                        map_t(*ld.times_ms.first()? / 1e3),
-                        map_t(*ld.times_ms.last()? / 1e3),
-                    ))
-                });
-                if !self.log_activity.is_empty()
-                    && let Some((left, right)) = sample_span
+pub(crate) fn footer(ui: &mut Ui, text: &str) {
+    egui::Panel::bottom("telem_foot").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(text);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for (name, color, width) in
+                    [("Marker", theme::GOOD, 2.0), ("Knock", theme::BAD, 9.0)]
                 {
-                    let nb = self.log_activity.len();
-                    let bw = (right - left) / nb as f32;
-                    let mid = srect.center().y;
-                    for (j, cell) in self.log_activity.iter().enumerate() {
-                        let s = cell.score.clamp(0.0, 1.0);
-                        let x0 = left + j as f32 * bw;
-                        let half = srect.height() * (0.06 + 0.44 * s);
-                        let bar = Rect::from_min_max(
-                            egui::pos2(x0, mid - half),
-                            egui::pos2(x0 + bw + 0.5, mid + half),
-                        );
-                        // red is RESERVED for knock; ordinary activity runs
-                        // blue -> teal -> amber so a busy log never reads as
-                        // a wall of knock
-                        let col = if cell.knock {
-                            Color32::from_rgb(0xE0, 0x30, 0x30)
-                        } else {
-                            scrub_tint(s)
-                        };
-                        painter.rect_filled(bar, 0.0, col);
-                    }
+                    ui.label(name);
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
+                    let mark = egui::Rect::from_center_size(rect.center(), egui::vec2(width, 9.0));
+                    ui.painter().rect_filled(mark, 0.0, color);
                 }
-                // dim outside the visible window, outline the window
-                let dim = Color32::from_rgba_unmultiplied(10, 10, 12, 150);
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        egui::pos2(srect.left(), srect.top()),
-                        egui::pos2(map_t(w0v), srect.bottom()),
-                    ),
-                    0.0,
-                    dim,
-                );
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        egui::pos2(map_t(w1v), srect.top()),
-                        egui::pos2(srect.right(), srect.bottom()),
-                    ),
-                    0.0,
-                    dim,
-                );
-                painter.rect_stroke(
-                    Rect::from_min_max(
-                        egui::pos2(map_t(w0v), srect.top() + 1.0),
-                        egui::pos2(map_t(w1v), srect.bottom() - 1.0),
-                    ),
-                    1.0,
-                    Stroke::new(1.5, theme::ACCENT),
-                    egui::StrokeKind::Middle,
-                );
-                let ticks: Vec<_> = markers
-                    .iter()
-                    .map(|&(t, label)| (t, label, theme::GOOD))
-                    .collect();
-                crate::marker_timeline::paint_ticks(ui, &sres, srect, &ticks, t_lo, t_hi);
-                if sres.hovered() {
-                    if let Some(p) = sres.hover_pos() {
-                        let frac = ((p.x - srect.left()) / srect.width().max(1.0)) as f64;
-                        let tv = t_lo + frac.clamp(0.0, 1.0) * (t_hi - t_lo);
-                        painter.text(
-                            egui::pos2(p.x, srect.top() - 3.0),
-                            egui::Align2::CENTER_BOTTOM,
-                            format!("{:.1}s", tv),
-                            FontId::proportional(10.0),
-                            theme::FG,
-                        );
-                    }
-                }
-                if (sres.clicked() || sres.dragged()) {
-                    if let Some(p) = sres.interact_pointer_pos() {
-                        let frac = ((p.x - srect.left()) / srect.width().max(1.0)) as f64;
-                        let span_scrub = (max_left - t_lo).max(0.0);
-                        self.telem_scrub = t_lo + frac.clamp(0.0, 1.0) * span_scrub;
-                    }
-                }
-                if sres.hovered() {
-                    ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
-                }
-                ui.label(
-                    egui::RichText::new(format!("{:.0}s / {win:.0}s window", t_hi))
-                        .monospace()
-                        .size(11.0),
-                );
             });
-            ui.label(
-                egui::RichText::new(
-                    "red = knock \u{b7} bar height/color = how much the parameters MOVED there vs this log\u{2019}s baseline (pulls, tip-ins, shifts glow; steady cruise stays dark) \u{b7} click or drag the strip to jump the \u{2264}30 s window",
-                )
-                .small()
-                .color(theme::MUTED),
-            );
-        } else if !self.telem_source_file {
-            let ticks: Vec<_> = markers
-                .iter()
-                .map(|&(t, label)| (t, label, theme::GOOD))
-                .collect();
-            crate::marker_timeline::strip(ui, &ticks, w0, w1);
-            ui.colored_label(
-                theme::MUTED,
-                format!(
-                    "live window: last {win:.0} s \u{2014} open a log file to scrub its timeline"
-                ),
-            );
-        }
+        });
+    });
+}
 
-        // stacked strips: the timeline row above already
-        // claimed its height -- strips share what is left
-
-        let n = series.len().max(1);
-        let sh = (ui.available_height() / n as f32).max(64.0);
-        let strip = |ui: &mut Ui, name: &str, color: Color32, pts: &[(f64, f64)]| {
-            let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), sh), Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(rect, 2.0, theme::BG);
-            border(painter, rect);
-            painter.text(
-                Pos2::new(rect.left() + 6.0, rect.top() + 3.0),
-                egui::Align2::LEFT_TOP,
-                name,
-                FontId::proportional(11.0),
-                color,
-            );
-            if pts.len() > 1 {
-                let vmin = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-                let vmax = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-                let (vmin, vmax) = if vmin == vmax {
-                    (vmin - 1.0, vmax + 1.0)
-                } else {
-                    (vmin, vmax)
-                };
-                painter.text(
-                    Pos2::new(rect.right() - 4.0, rect.top() + 3.0),
-                    egui::Align2::RIGHT_TOP,
-                    format!("{vmin:.2} \u{2026} {vmax:.2}"),
-                    FontId::proportional(10.0),
-                    theme::MUTED,
-                );
-                let map = |t: f64, v: f64| -> Pos2 {
-                    let x = rect.left()
-                        + (((t - w0) / (w1 - w0).max(1e-9)) * rect.width() as f64) as f32;
-                    let y = rect.bottom()
-                        - (((v - vmin) / (vmax - vmin)) * rect.height() as f64) as f32;
-                    Pos2::new(x, y)
-                };
-                for f in [0.0, 0.5, 1.0] {
-                    let v = vmin + f * (vmax - vmin);
-                    let p = map(w0, v);
-                    painter.line_segment(
-                        [Pos2::new(rect.left(), p.y), Pos2::new(rect.right(), p.y)],
-                        Stroke::new(0.5, Color32::from_rgb(0x2D, 0x2D, 0x30)),
-                    );
-                    painter.text(
-                        Pos2::new(rect.left() + 4.0, p.y - 8.0),
-                        egui::Align2::LEFT_TOP,
-                        format!("{v:.2}"),
-                        FontId::proportional(10.0),
-                        theme::MUTED,
-                    );
-                }
-                let line: Vec<Pos2> = pts.iter().map(|(t, v)| map(*t, *v)).collect();
-                painter.add(Shape::line(line, Stroke::new(1.5, color)));
-            } else {
-                painter.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "no data in window",
-                    FontId::proportional(11.0),
-                    theme::MUTED,
-                );
-            }
-            ui.add_space(4.0);
-        };
-        if sh * n as f32 > ui.available_height() {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for (name, color, pts) in &series {
-                        strip(ui, name, *color, pts);
-                    }
-                });
-        } else {
-            for (name, color, pts) in &series {
-                strip(ui, name, *color, pts);
-            }
-        }
+/// The graphs, and the pointer time they share.
+pub(crate) fn show_graphs(
+    ui: &mut Ui,
+    telem: &mut Telemetry,
+    channels: &[Channel],
+    view: &View,
+    traces: impl Fn(usize) -> Vec<Trace>,
+) {
+    let (graphs, colors) = (&mut telem.graphs, &mut telem.colors);
+    let cursor = egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            graph_list(ui, graphs, colors, channels, view, traces)
+        })
+        .inner;
+    if cursor != telem.cursor {
+        // Values and the other graphs follow in the next frame.
+        telem.cursor = cursor;
+        ui.ctx().request_repaint();
     }
 }

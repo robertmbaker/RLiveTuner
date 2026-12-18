@@ -21,7 +21,6 @@ On the read screen, inspect **Subaru ECU flash kernel**. RLiveTuner checks the i
 | Verified local read/write | Preferred when the exact bench build passes size and SHA-256 checks. Supports physical backup, dry run and confirmed write. |
 | Bundled SH7058 ISO 15765 | Experimental bench read only. The build is untested on hardware. Its output cannot authorize automatic restore. |
 | Other seven bundled entries | Browse the disconnected catalog by processor, transport or example model. These entries cannot be uploaded. |
-| Mock backup | A synthetic 1 MiB test file ending in `.mock-flash.bin`. Never use it for recovery. |
 
 Look for **Verified local read/write** if you plan to program the ECU. The orange warning below identifies the experimental bundled kernel. Its output cannot be used for automatic restore.
 
@@ -37,7 +36,7 @@ For the verified local image the app checks `RLIVETUNER_KERNEL` when set. Otherw
 
 ![Read ECU into Editor with the verified local kernel, a timestamped backup destination and the unchecked bench confirmation.](images/tuning-read.png)
 
-After a successful read, retain the file and its SHA-256 digest. The Editor opens the backup if definitions are configured and no edits would be replaced. Otherwise preserve any open edits, select matching definitions and choose **Open ROM**. A read from Diagnostics also offers **Open backup in Editor**.
+After a successful read, retain the file and its SHA-256 digest. The Editor opens the backup if definitions are configured and no edits would be replaced. Otherwise preserve any open edits, select matching definitions and choose **Open ROM**. **Read ECU and save** on **Vehicles → Tunes** also lists the backup under the vehicle.
 
 ![Read complete banner instructing the operator to cycle the ignition and reconnect to the same ECU.](images/tuning-reconnect.png)
 
@@ -73,11 +72,11 @@ Here, **1 allocated · 1 active · 0 pending** means one table occupies RAM and 
 
 2. Check for **ECU is using ROM**. The table is loaded, but the ECU still uses the ROM copy. Choose **Run from RAM** when you are ready to activate the RAM copy.
 
-   ![Allocated table with the yellow in RAM from ROM status, Run from RAM and Release.](images/tuning-allocated.png)
+   ![Table loaded to RAM with ECU RAM selected, the ECU is using ROM status, Run from RAM and an amber frame.](images/tuning-allocated.png)
 
 3. Verify **ECU is using RAM**. The frame around the RAM view turns green. The **ROM / ECU RAM** switch chooses which copy you see and edit, and **▶** marks the one the ECU is using. Switching views alone leaves the running copy unchanged. **Edits in RAM view go to the controller and can take effect immediately.** Edits in ROM view change only the open ROM. To load them into the RAM copy, switch to **ECU RAM** and choose **Revert ▼ → Whole table**. This replaces all of that table’s RAM changes.
 
-   ![Active demo table in RAM view with Stop RAM run, Copy RAM to ROM and a warning that edits go to the ECU.](images/tuning-running.png)
+   ![Active table with the ECU is using RAM status, Stop RAM run, a green frame and a note that changes take effect immediately.](images/tuning-running.png)
 
 **Stop RAM run** returns execution to ROM. **RAM ▼ → Release** frees an inactive slot. Preserve its contents before releasing it. A table that survives a restart can still differ from flash.
 
@@ -103,7 +102,7 @@ Check the connected vehicle, ECU ID and kernel again. The Editor stages a separa
 
 **Recorded backup** identifies the original image. **Image SHA-256** identifies the file selected for programming. Compare each digest with its own file. An edited revision normally differs from the backup. If you change maps, live tables or the connection, prepare and review the revision again.
 
-Diagnostics also allows manual selection of an existing full binary. RLiveTuner checks a recorded backup when present. It may permit writing without one, leaving no recorded restore image.
+To write an existing full binary as it is, such as a stock backup, choose **Write ROM file…** on **Vehicles → Tunes**. It opens the same review page without opening the file in Editor. The connected ECU must match the open vehicle. RLiveTuner checks a recorded backup when present. It may permit writing without one, leaving no recorded restore image.
 
 **Dry run (flash untouched)** uses the programming workflow with flash changes disabled. It interrupts the running application. Save RAM changes first and follow the restart instructions afterward. A successful dry run does not install the image.
 

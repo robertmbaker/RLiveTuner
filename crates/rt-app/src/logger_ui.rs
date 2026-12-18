@@ -1,14 +1,13 @@
 //! Logger tab: one channel list for Poll and Push, and the Live and Setup
 //! views. Profiles are in `profile_ui`.
 
-use std::collections::HashMap;
-
 use egui::{Align, Button, Color32, Layout, RichText, Ui, UiBuilder};
 
 use rt_comms::worker::WorkerCommand;
 
 use super::{RtApp, fmt};
 use crate::dynamic_push_v2_ui::{Source, applied, available, pushed_now};
+use crate::gauge_ui::Tile;
 use crate::theme;
 
 const ROW_H: f32 = 40.0;
@@ -48,7 +47,7 @@ impl RtApp {
     }
 
     /// How a channel is collected right now, for the gauges.
-    fn live_source(&self, i: usize, name: &str) -> Option<Source> {
+    pub(super) fn live_source(&self, i: usize, name: &str) -> Option<Source> {
         pushed_now(&self.session.worker.status.load(), name)
             .or_else(|| (self.enabled.get(i) == Some(&true)).then_some(Source::Poll))
     }
@@ -89,7 +88,7 @@ impl RtApp {
         self.sync_enabled(&columns);
         self.push_draft.sync(&status);
 
-        egui::Panel::top("logger_session").show(ui, |ui| self.session_strip(ui));
+        egui::Panel::top("logger_profile").show(ui, |ui| self.profile_strip(ui));
         egui::Panel::left("logger_channels")
             .resizable(true)
             .default_size(386.0)
@@ -115,20 +114,22 @@ impl RtApp {
             self.logger_setup_view(ui);
             return;
         }
-        let sources: HashMap<&str, Source> = columns
+        // In the order of the Selected list.
+        let mut tiles: Vec<Tile> = columns
             .iter()
             .enumerate()
-            .filter_map(|(i, (name, _))| Some((name.as_str(), self.live_source(i, name)?)))
+            .filter_map(|(column, (name, unit))| {
+                let source = self.live_source(column, name)?;
+                Some(Tile {
+                    column,
+                    name,
+                    unit,
+                    source,
+                })
+            })
             .collect();
-        let session = self.session.clone();
-        let mut gauges = std::mem::take(&mut self.gauges);
-        gauges.show(
-            ui,
-            &session,
-            |name| sources.get(name).copied(),
-            |ui| self.dashboard(ui, columns),
-        );
-        self.gauges = gauges;
+        tiles.sort_by_key(|t| Source::ALL.iter().position(|s| *s == t.source));
+        self.gauges.show(ui, &self.session, &tiles);
     }
 
     // ---------------- channel list ----------------
@@ -420,40 +421,6 @@ impl RtApp {
 
     // ---------------- Live and Setup ----------------
 
-    /// One tile per collected channel, until a gauge layout is saved.
-    fn dashboard(&self, ui: &mut Ui, columns: &[(String, String)]) {
-        let snap = self.session.worker.latest.load_full();
-        let mut active: Vec<(usize, Source)> = columns
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (name, _))| Some((i, self.live_source(i, name)?)))
-            .collect();
-        if active.is_empty() {
-            ui.colored_label(
-                theme::MUTED,
-                "Nothing selected. Choose channels in the list, or pick a profile.",
-            );
-            return;
-        }
-        active.sort_by_key(|(_, source)| Source::ALL.iter().position(|s| s == source));
-        let gap = 8.0;
-        let per = ((ui.available_width() + gap) / (150.0 + gap))
-            .floor()
-            .max(1.0);
-        let width = ((ui.available_width() + gap) / per - gap).floor();
-        for row in active.chunks(per as usize) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for &(i, source) in row {
-                    let (name, unit) = &columns[i];
-                    let value = snap.values.get(i).copied().unwrap_or(f64::NAN);
-                    live_tile(ui, width, name, unit, value, source);
-                }
-            });
-            ui.add_space(gap - 4.0);
-        }
-    }
-
     fn logger_setup_view(&mut self, ui: &mut Ui) {
         egui::ScrollArea::vertical()
             .id_salt("logger_setup")
@@ -479,28 +446,4 @@ fn group_row(ui: &Ui, rect: egui::Rect, source: Source, count: usize) {
         egui::FontId::proportional(13.0),
         source.color(),
     );
-}
-
-fn live_tile(ui: &mut Ui, width: f32, name: &str, unit: &str, value: f64, source: Source) {
-    egui::Frame::new()
-        .fill(theme::SIDE)
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.set_width(width - 20.0);
-                ui.add(egui::Label::new(RichText::new(name).color(DIM)).truncate())
-                    .on_hover_text(name);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(fmt(value)).size(22.0));
-                    let unit = RichText::new(unit).small().color(theme::MUTED);
-                    ui.add(egui::Label::new(unit).truncate());
-                });
-                ui.label(
-                    RichText::new(source.label())
-                        .size(12.0)
-                        .color(source.color()),
-                );
-            });
-        });
 }

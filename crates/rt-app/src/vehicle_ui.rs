@@ -553,6 +553,32 @@ impl RtApp {
                 {
                     self.start_ecu_read(Some(v.id.clone()));
                 }
+                let logging = self.session.worker.status.load().running;
+                if ui
+                    .add_enabled(
+                        self.can_read_ecu() && !logging,
+                        Button::new("Write ROM file…"),
+                    )
+                    .on_hover_text("Choose a ROM file, then review it before writing it to the ECU")
+                    .on_disabled_hover_text(
+                        "Stop logging and finish live tuning and any ROM load or ECU operation first",
+                    )
+                    .clicked()
+                {
+                    let mut dialog = rfd::FileDialog::new()
+                        .add_filter("Full ROM image", &["bin"])
+                        .set_title("Write a ROM file to the ECU");
+                    if let Some(store) = &self.mgr_store {
+                        let vehicle = store.root().join("vehicles").join(&v.id);
+                        dialog = dialog.set_directory(vehicle.join("roms"));
+                    }
+                    if let Some(path) = dialog.pick_file() {
+                        match path.to_str() {
+                            Some(path) => self.start_file_write(path.to_owned()),
+                            None => self.mgr_note = "Cannot use a file with this name.".into(),
+                        }
+                    }
+                }
             }
             let open = self.session.rom.lock().unwrap().is_some();
             if ui
@@ -804,7 +830,6 @@ impl RtApp {
                     .on_hover_text("Open in Telemetry")
                     .clicked()
                 {
-                    self.log_comparison.active = false;
                     self.tab = Tab::Telemetry;
                     self.start_log_load(path);
                 }

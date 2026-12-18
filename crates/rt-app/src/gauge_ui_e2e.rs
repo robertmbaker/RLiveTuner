@@ -37,48 +37,36 @@ fn text<'a>(out: &'a FullOutput, target: &str) -> Option<&'a egui::epaint::TextS
     })
 }
 
+fn press(ctx: &Context, app: &mut RtApp, pos: Pos2) {
+    for pressed in [true, false] {
+        let button = Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(ctx, app, vec![Event::PointerMoved(pos), button]);
+    }
+}
+
 fn click(ctx: &Context, app: &mut RtApp, label: &str) {
     let out = frame(ctx, app, vec![]);
     let t = text(&out, label).unwrap_or_else(|| panic!("{label:?} not visible"));
     let pos = Rect::from_min_size(t.pos, t.galley.rect.size()).center();
-    for pressed in [true, false] {
-        frame(
-            ctx,
-            app,
-            vec![
-                Event::PointerMoved(pos),
-                Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        );
-    }
+    press(ctx, app, pos);
 }
 
-fn drag(ctx: &Context, app: &mut RtApp, from: &str, to: &str) {
-    let out = frame(ctx, app, vec![]);
-    let point = |label| {
-        let t = text(&out, label).unwrap_or_else(|| panic!("{label:?} not visible"));
-        Rect::from_min_size(t.pos, t.galley.rect.size()).center()
-    };
-    let a = point(from);
-    let b = point(to);
-    let button = |pos, pressed| Event::PointerButton {
-        pos,
-        button: PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    frame(ctx, app, vec![Event::PointerMoved(a), button(a, true)]);
-    frame(ctx, app, vec![Event::PointerMoved(b)]);
-    frame(ctx, app, vec![button(b, false)]);
+/// Where the gauges, right of the AI pane and channel list, show this text.
+fn gauge_texts(out: &FullOutput, target: &str) -> Vec<Pos2> {
+    let found = out.shapes.iter().filter_map(|s| match &s.shape {
+        Shape::Text(t) if t.galley.text() == target && t.pos.x > 770.0 => Some(t.pos),
+        _ => None,
+    });
+    found.collect()
 }
 
 #[test]
-fn gauge_ui_adds_selected_channel_and_renders_fresh_alarm_then_stop() {
+fn every_selected_channel_has_a_gauge_with_optional_limits() {
     let root = std::env::temp_dir().join(format!(
         "rt-gauge-ui-{}-{}",
         std::process::id(),
@@ -92,41 +80,73 @@ fn gauge_ui_adds_selected_channel_and_renders_fresh_alarm_then_stop() {
     *s.store_root.lock().unwrap() = root.clone();
     s.connect("mock").unwrap();
     until(|| s.worker.status.load().connected);
-    let (channel, unit) = s
-        .column_list()
-        .into_iter()
-        .find(|(name, _)| name == "RPM")
-        .unwrap();
-    s.command(WorkerCommand::ApplyParamSelection {
-        names: vec![channel.clone(), "CLT".into()],
-    });
-    until(|| s.gauge_dashboard().is_ok_and(|v| v.choices.len() == 2));
+    let select = |names: &[&str]| {
+        s.command(WorkerCommand::ApplyParamSelection {
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+        });
+        until(|| {
+            s.gauge_dashboard()
+                .is_ok_and(|v| v.choices.len() == names.len())
+        });
+    };
+    let names = ["CLT", "MAP", "RPM", "Speed", "IAT", "TPS", "Volts"];
+    select(&names);
     let ctx = Context::default();
     frame(&ctx, &mut app, vec![]);
-    click(&ctx, &mut app, "Arrange gauges");
+    let out = frame(&ctx, &mut app, vec![]);
+    let at = names.map(|name| {
+        let found = gauge_texts(&out, name);
+        assert_eq!(found.len(), 1, "{name}");
+        found[0]
+    });
+    // rows fill up from the left, and columns line up
+    let per_row = at.iter().filter(|p| p.y == at[0].y).count();
+    assert!((2..names.len()).contains(&per_row), "{per_row} in a row");
+    for (i, p) in at.iter().enumerate() {
+        assert_eq!(p.x, at[i % per_row].x);
+        assert_eq!(p.y, at[i / per_row * per_row].y);
+        assert!(p.x < 1200.0);
+    }
+
+    let source = gauge_texts(&out, "Poll")[0];
+    let below = source - at[0];
+    assert!(below.x.abs() < 1.0 && below.y > 30.0, "{below:?} from name");
+
+    // limits are set by clicking the gauge
+    press(&ctx, &mut app, at[2] + egui::vec2(4.0, 4.0));
     frame(&ctx, &mut app, vec![]);
-    frame(&ctx, &mut app, vec![]);
-    click(&ctx, &mut app, &format!("Add {channel} ({unit})"));
-    drag(&ctx, &mut app, "Drag", "Drop a channel or tile here");
-    click(&ctx, &mut app, "Save dashboard");
+    click(&ctx, &mut app, "Critical above");
+    click(&ctx, &mut app, "Save limits");
     let mut config = s.gauge_dashboard().unwrap().config;
-    assert_eq!(config.gauges[0].channel, channel);
-    assert_eq!(config.gauges[0].unit, unit);
-    assert_eq!(config.gauges[1].channel, "CLT");
-    assert!(std::fs::metadata(root.join("gauge-dashboard.json")).is_ok());
+    assert_eq!(config.gauges.len(), 1);
+    assert_eq!(config.gauges[0].channel, "RPM");
+    assert_eq!(config.gauges[0].high_critical, Some(8000.));
+    assert!(root.join("gauge-dashboard.json").is_file());
+    let out = frame(&ctx, &mut app, vec![]);
+    for name in names {
+        assert_eq!(gauge_texts(&out, name).len(), 1, "{name} after saving");
+    }
+    assert_eq!(gauge_texts(&out, "—").len(), names.len(), "not logging yet");
+
     config.gauges[0].high_critical = Some(1.);
     config.gauges[0].debounce_ms = 0;
     s.set_gauge_dashboard(config, None).unwrap();
     s.command(WorkerCommand::Start);
     until(|| s.gauge_dashboard().unwrap().readings[0].alarm_active);
+    until(|| gauge_texts(&frame(&ctx, &mut app, vec![]), "—").is_empty());
     let out = frame(&ctx, &mut app, vec![]);
     let critical = text(&out, "Critical").unwrap();
     assert_eq!(critical.galley.job.sections[0].format.color, theme::BAD);
-    assert!(text(&out, &unit).is_some());
+
+    // the gauges follow the selection, whatever has limits
+    select(&["CLT", "MAP"]);
+    until(|| gauge_texts(&frame(&ctx, &mut app, vec![]), "RPM").is_empty());
+    let out = frame(&ctx, &mut app, vec![]);
+    assert_eq!(gauge_texts(&out, "MAP").len(), 1);
+
     s.command(WorkerCommand::Stop);
     until(|| !s.worker.status.load().running);
     let out = frame(&ctx, &mut app, vec![]);
-    assert!(text(&out, "Critical").is_none());
-    assert!(text(&out, "No fresh sample").is_some());
+    assert_eq!(gauge_texts(&out, "—").len(), 2, "blank when stopped");
     let _ = std::fs::remove_dir_all(root);
 }

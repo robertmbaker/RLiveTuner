@@ -19,9 +19,9 @@
 
 ![Attached mock ECU showing 0.0 out of 30 Hz and zero samples.](images/start-attached.png)
 
-**No fresh sample.** This example shows the gauges after sampling stopped. The dashes mean the reading is unknown, even for a channel that can legitimately read zero.
+**Blank gauges.** This example shows the gauges after sampling stopped. The dashes mean the reading is unknown, even for a channel that can legitimately read zero.
 
-![RPM, throttle, coolant temperature and voltage all displaying No fresh sample.](images/troubleshooting-stale.png)
+![Gauges for coolant, engine speed, throttle and voltage, each showing a dash instead of a value.](images/troubleshooting-stale.png)
 
 If the correct OpenPort COM port is known but discovery fails, an explicit override is available. Replace the example port with the confirmed device. Clear the override when it is no longer needed.
 
@@ -39,9 +39,9 @@ Remove-Item Env:RLIVETUNER_OPENPORT_PORT
 
 **No definitions match.** Confirm the calibration ID and the complete XML inheritance chain. The vehicle's ECU ID is different from the ROM's internal calibration ID. Never change an ID to force a match. A saved read remains usable after you locate matching definitions.
 
-**Trace has no cursor.** Check the warning below the table controls. Start logging channels that match both axes, then check [Trace](editor.md#trace-a-table) again.
+**Trace has no cursor.** Check the warning below the grid. Start logging channels that match both axes, then check [Trace](editor.md#trace-a-table) again.
 
-![Trace warning for unmatched X and Y channels.](images/editor-trace.png)
+![Trace warning below the table that X and Y have no live reading.](images/editor-trace.png)
 
 **Backup fails before reading.** Stop logging. Check that the destination is absolute, new, writable, on a file system supporting hard links and ends in `.ecu-flash.bin`. Confirm the supported ECU and adapter. A filename collision needs a new destination.
 

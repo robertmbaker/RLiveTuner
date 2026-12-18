@@ -34,8 +34,8 @@ fn analysis_is_bound_to_mock_epoch_and_labeled_in_history() {
         s.history
             .lock()
             .unwrap()
-            .iter()
-            .any(|r| r.values.get(i).is_some_and(|v| v.is_finite()))
+            .column(i)
+            .is_some_and(|c| !c.is_empty())
     });
     s.disconnect().unwrap();
     wait(&|| !s.worker.status.load().connected);

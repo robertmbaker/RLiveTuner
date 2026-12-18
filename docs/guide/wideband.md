@@ -20,9 +20,9 @@ Choose **Simulate wideband**, then **Start** to begin logging. The header should
 
 ### Read the comparison
 
-Look for channels prefixed with `SIM` in the gauge dashboard. The simulator sends **1.00 λ** over serial and **0.80 λ** through the ECU input. The difference of **0.20 λ** exceeds the **0.05 λ** threshold, so **WB Disagreement** reads **1**.
+Look for channels prefixed with `SIM` in the gauges. The simulator sends **1.00 λ** over serial and **0.80 λ** through the ECU input. The difference of **0.20 λ** exceeds the **0.05 λ** threshold, so **WB Disagreement** reads **1**.
 
-![Simulated gauges showing WB ECU at 0.80, WB Measured and WB Aligned Target at 1.00, WB Error at zero and WB Disagreement at 1.](images/wideband-gauges.png)
+![Live gauges with the SIM channels after the selected ones: WB ECU at 0.80, WB Measured and WB Aligned Target at 1.00, WB Error at zero and WB Disagreement at 1.](images/wideband-gauges.png)
 
 **Why is WB Error zero?** The selected primary reading matches the target. The disagreement flag compares the two sensors, so it can still be set. Plot **SIM External Wideband Lambda** and **SIM WB ECU** together in [Telemetry](telemetry.md) to compare them over time.
 

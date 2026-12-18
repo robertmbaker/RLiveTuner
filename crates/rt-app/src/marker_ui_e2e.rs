@@ -146,8 +146,8 @@ fn marker_ui_uses_configured_key_once_per_press_and_accepts_manual_markers_with_
     app.tab = Tab::Telemetry;
     let live = frame(&ctx, &mut app, true, vec![]);
     assert!(
-        label(&live, "Markers: 3").is_some(),
-        "live strip with no graph channels"
+        label(&live, "Manual pull").is_some(),
+        "live timeline with no graph channels"
     );
     app.start_log_load(path.clone());
     let deadline = Instant::now() + Duration::from_secs(3);

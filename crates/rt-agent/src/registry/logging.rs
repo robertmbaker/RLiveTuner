@@ -33,20 +33,17 @@ pub(super) fn parameters(s: &Session, name: &str, args: &Value) -> Result<Value,
 }
 
 pub(super) fn read_log_window(s: &Session, args: &Value) -> Result<Value, String> {
-    let st = s.worker.status.load_full();
     let secs = args["seconds"].as_f64().unwrap_or(30.0).max(1.0);
-    let h = s.history.lock().unwrap();
-    let want = (secs * st.target_sample_hz as f64) as usize;
-    let want = want.min(h.len());
-    // downsample to <= 240 rows so tool payloads stay model-sized
-    let step = (want / 240).max(1);
     let mut colnames: Vec<String> = vec!["t_us".into()];
     colnames.extend(s.column_list().into_iter().map(|(n, _)| n));
-    let rows: Vec<Value> = h
+    // downsample to <= 240 rows so tool payloads stay model-sized
+    let recent = s
+        .history
+        .lock()
+        .unwrap()
+        .rows((secs * 1_000_000.0) as i64, 240);
+    let rows: Vec<Value> = recent
         .iter()
-        .rev()
-        .step_by(step)
-        .take(240)
         .map(|f| {
             let mut row = vec![json!(f.t_micros)];
             row.extend(f.values.iter().map(|v| json!(round2(*v))));
