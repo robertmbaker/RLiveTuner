@@ -1,0 +1,722 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// PyRRhic references and adaptations. Original work by Shamit Som.
+// Copyright (C) 2020, 2021 Shamit Som <shamitsom@gmail.com>
+// Rust integration by RLiveTuner contributors, first recorded 2026-10-26.
+// Modified work distributed WITHOUT ANY WARRANTY. See LICENSE and THIRD_PARTY.md.
+
+//! Command handling, between poll cycles.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use rt_core::error::{Error, Result};
+use rt_core::security::KEYMAT_A2TB000N_CAN;
+use rt_core::snapshot::RamTuneSnapshot;
+use rt_core::tunestore::StoredScan;
+
+use super::link::{after_kernel, clear_link};
+use super::ramtune::{RtOp, empty_ramtune, ramtune_publish};
+use super::reads::{read_active_dtcs, read_flash_spans, read_ram_block, scan_stored};
+use super::run::{Worker, settle};
+use super::{RAM_SNAPSHOT_ECU, WorkerCommand};
+use crate::diagnostics::{Operation, Report};
+use crate::livatune::{LiveTuneState, RamTable};
+use crate::mock_flash::FlashProfile;
+use crate::phy::Phy;
+use crate::ssm_can::denso_backup::{BackupProfile, BackupProgress};
+use crate::ssm_can::denso_write::{FlashWriteReport, WriteProgress, a2tb_quad_checksum};
+use crate::ssm_can::{Endpoint, SsmCan};
+
+impl Worker {
+    pub(super) fn command(&mut self, cmd: WorkerCommand) {
+        match cmd {
+            WorkerCommand::Start => self.running = true,
+            WorkerCommand::Stop => self.stop(),
+            WorkerCommand::ConfigureDynamicPushV2 {
+                channels,
+                deadline,
+                reply,
+            } => {
+                let _ = reply.send(self.configure_push(channels, deadline));
+            }
+            WorkerCommand::SetParamEnabled { name, enabled } => {
+                self.set_param_enabled(name, enabled);
+            }
+            WorkerCommand::SetPollRows { names, enabled } => self.set_poll_rows(names, enabled),
+            WorkerCommand::ApplyParamSelection { names } => self.select_params(names),
+            WorkerCommand::Unlock => self.unlock(),
+            WorkerCommand::BackupMockFlash {
+                profile,
+                expected_ecu_id,
+                connection_epoch,
+                deadline,
+                reply,
+            } => {
+                let _ = reply.send(self.backup_mock_flash(
+                    profile,
+                    expected_ecu_id,
+                    connection_epoch,
+                    deadline,
+                ));
+            }
+            WorkerCommand::BackupEcuFlash {
+                profile,
+                expected_ecu_id,
+                connection_epoch,
+                progress,
+                deadline,
+                reply,
+            } => {
+                let _ = reply.send(self.backup_ecu_flash(
+                    profile,
+                    expected_ecu_id,
+                    connection_epoch,
+                    &progress,
+                    deadline,
+                ));
+            }
+            WorkerCommand::FlashEcuImage {
+                profile,
+                expected_ecu_id,
+                connection_epoch,
+                image,
+                dry_run,
+                allow_low_voltage,
+                progress,
+                deadline,
+                reply,
+            } => {
+                let _ = reply.send(self.flash_ecu_image(
+                    profile,
+                    expected_ecu_id,
+                    connection_epoch,
+                    image,
+                    dry_run,
+                    allow_low_voltage,
+                    &progress,
+                    deadline,
+                ));
+            }
+            WorkerCommand::ReadFlashSpans {
+                expected_rom_id,
+                spans,
+                deadline,
+                reply,
+            } => {
+                let _ = reply.send(match self.client.as_mut() {
+                    Some(c) if self.st.connected => {
+                        read_flash_spans(c, expected_rom_id, spans, deadline)
+                    }
+                    _ => Err(Error::Other("no ECU connected".into())),
+                });
+            }
+            WorkerCommand::ReadActiveDtcs {
+                expected_ecu_id,
+                connection_epoch,
+                selection_epoch,
+                deadline,
+                reply,
+            } => {
+                let _ = reply.send(self.read_active_dtcs(
+                    expected_ecu_id,
+                    connection_epoch,
+                    selection_epoch,
+                    deadline,
+                ));
+            }
+            WorkerCommand::StoredDiagnostic {
+                operation,
+                expected_ecu_id,
+                connection_epoch,
+                confirmed,
+                deadline,
+                reply,
+            } => {
+                let _ = reply.send(self.stored_diagnostic(
+                    operation,
+                    expected_ecu_id,
+                    connection_epoch,
+                    confirmed,
+                    deadline,
+                ));
+            }
+            WorkerCommand::ReadRamBlock {
+                address,
+                length,
+                expected_ecu_id,
+                deadline,
+                reply,
+            } => {
+                let _ = reply.send(self.read_ram_block(address, length, expected_ecu_id, deadline));
+            }
+            WorkerCommand::RamTuneInit => self.ramtune(RtOp::Init),
+            WorkerCommand::RamTuneProbe {
+                expected_rom_id,
+                reply,
+            } => {
+                let _ = reply.send(self.probe_ramtune(expected_rom_id));
+            }
+            WorkerCommand::RamTunePullSnapshot { reply } => {
+                let _ = reply.send(self.pull_ramtune());
+            }
+            WorkerCommand::RamTuneBarrier { reply } => {
+                self.publish_ramtune();
+                let _ = reply.send(self.rt.clone());
+            }
+            WorkerCommand::RamTuneAdopt {
+                connection_epoch,
+                pull_seq,
+                tables,
+                reply,
+            } => {
+                let _ = reply.send(self.adopt_ramtune(connection_epoch, pull_seq, tables));
+            }
+            WorkerCommand::RamTuneRegister {
+                name,
+                rom_addr,
+                rom_bytes,
+            } => self.ramtune(RtOp::Register {
+                name,
+                rom_addr,
+                rom_bytes,
+            }),
+            WorkerCommand::RamTuneAllocate { rom_addr } => {
+                self.ramtune(RtOp::Allocate { rom_addr });
+            }
+            WorkerCommand::RamTuneActivate { rom_addr } => {
+                self.ramtune(RtOp::Activate { rom_addr });
+            }
+            WorkerCommand::RamTuneUpdate { rom_addr, bytes } => {
+                self.ramtune(RtOp::Update { rom_addr, bytes });
+            }
+            WorkerCommand::RamTunePatchCells { rom_addr, patches } => {
+                self.ramtune(RtOp::PatchCells { rom_addr, patches });
+            }
+            WorkerCommand::Connect { phy, label } => self.connect(phy, label),
+            WorkerCommand::Disconnect => self.disconnect(),
+            WorkerCommand::Shutdown => {} // the loop has already returned
+        }
+    }
+
+    fn stop(&mut self) {
+        self.external.reset();
+        self.running = false;
+        self.io.gauges.lock().unwrap().clear();
+        self.marker_tracker.reset(&self.io.markers);
+        self.push2.invalidate();
+        self.last_a8 = None;
+    }
+
+    /// Connect and Disconnect both drop the old PHY (cable closed): one
+    /// adapter at a time, and everything learned from the last one
+    /// (security, ecu id, RAM-tune window) is stale.
+    fn reset_link(&mut self) {
+        self.io.gauges.lock().unwrap().clear();
+        self.marker_tracker.reset(&self.io.markers);
+        self.io.markers.switches.store(Arc::default());
+        self.push2.reset();
+        self.push_rx = false;
+        self.push2_rate_win = None;
+        self.last_a8 = None;
+        self.consecutive_timeouts = 0;
+        clear_link(&mut self.st);
+        self.lt = None;
+        self.lt_names.clear();
+        self.rt = empty_ramtune();
+        self.publish_ramtune();
+        self.client = None;
+    }
+
+    fn disconnect(&mut self) {
+        self.reset_link();
+        self.st.interface.clear();
+        self.st.state = if self.running {
+            "NO_ADAPTER"
+        } else {
+            "STOPPED"
+        };
+        log::info!("adapter disconnected");
+    }
+
+    /// Connecting IS the link-up gesture: establish the session now so the
+    /// UI shows connected without also needing Start (logging stays a
+    /// separate act).
+    fn connect(&mut self, phy: Box<dyn Phy>, label: String) {
+        self.reset_link();
+        let mut client = SsmCan::new(phy, Endpoint::Ecu);
+        self.st.interface = label.clone();
+        self.st.state = match client.initialize().and_then(|()| client.ecu_init()) {
+            Ok(_) => {
+                self.link_up(&mut client);
+                "ATTACHED"
+            }
+            Err(e) => {
+                log::warn!("connect {label}: bus bring-up failed: {e}");
+                "CONNECT_RETRY"
+            }
+        };
+        self.client = Some(client);
+        log::info!("adapter connected: {label}");
+    }
+
+    fn probe_ramtune(
+        &mut self,
+        expected_rom_id: Option<(u32, Vec<u8>)>,
+    ) -> Result<Option<RamTuneSnapshot>> {
+        let Some(client) = self.client.as_mut().filter(|_| self.st.connected) else {
+            return Ok(None);
+        };
+        if let Some((id_addr, expected)) = expected_rom_id
+            && client.read_consecutive(id_addr, expected.len())? != expected
+        {
+            // Connected ECU ROM does not match the open ROM:
+            // clear any stale RAM-tune state and skip all RAM-tune checks.
+            self.forget_ramtune();
+            return Ok(None);
+        }
+        self.ramtune(RtOp::Probe);
+        self.publish_ramtune();
+        match self.rt.last_error.clone() {
+            Some(err) => Err(Error::Other(err)),
+            None => Ok(Some(self.rt.clone())),
+        }
+    }
+
+    fn pull_ramtune(&mut self) -> Result<RamTuneSnapshot> {
+        let before = self.rt.pull_seq;
+        self.ramtune(RtOp::Init);
+        self.publish_ramtune();
+        if self.rt.supported && self.rt.pull_seq != before {
+            return Ok(self.rt.clone());
+        }
+        let error = self.rt.last_error.clone();
+        Err(Error::Other(
+            error.unwrap_or_else(|| "RAM-tune pull did not complete".into()),
+        ))
+    }
+
+    /// Select the Push v2 channels, or none.
+    fn configure_push(&mut self, channels: Vec<(String, u8)>, deadline: Instant) -> Result<()> {
+        let previous = self.push2.status.selected.clone();
+        let result = if Instant::now() >= deadline {
+            Err(Error::Timeout)
+        } else if !channels.is_empty() && (!self.st.connected || !self.push2.status.capable) {
+            Err(Error::Config(
+                "ECU has not advertised the matching push v2 catalog".into(),
+            ))
+        } else {
+            self.push2.configure(channels, &mut self.translator)
+        };
+        if result.is_ok() && previous != self.push2.status.selected {
+            self.sync_gauge_channels();
+            self.io
+                .gauges
+                .lock()
+                .unwrap()
+                .observe_frame(Instant::now(), |i| {
+                    previous
+                        .iter()
+                        .chain(&self.push2.status.selected)
+                        .any(|(name, _)| name == &self.layout[i].0)
+                        .then_some(f64::NAN)
+                });
+        }
+        self.st.dynamic_push_v2 = self.push2.status.clone();
+        if !self.push2.status.active {
+            self.st.push_hz = 0.0;
+            self.push2_rate_win = None;
+        }
+        self.io.status.store(Arc::new(self.st.clone()));
+        result
+    }
+
+    /// Enable or disable one polled parameter.
+    fn set_param_enabled(&mut self, name: String, enabled: bool) {
+        if crate::wideband_analysis::managed(&name) {
+            return;
+        }
+        if (enabled
+            || !self
+                .push2
+                .status
+                .selected
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(&name)))
+            && self.translator.set_param_enabled(&name, enabled)
+        {
+            self.replan_pending = true;
+        }
+    }
+
+    /// Change a filtered subset, leaving hidden selections alone.
+    fn set_poll_rows(&mut self, names: HashSet<String>, enabled: bool) {
+        for pr in &mut self.translator.set.params {
+            if !pr.def.virtual_src && names.contains(&pr.def.name) {
+                let on = enabled
+                    || self
+                        .push2
+                        .status
+                        .selected
+                        .iter()
+                        .any(|(n, _)| n == &pr.def.name);
+                self.replan_pending |= pr.enabled != on;
+                pr.enabled = on;
+            }
+        }
+    }
+
+    /// Make `names` the exact logging selection.
+    fn select_params(&mut self, names: Vec<String>) {
+        let want: HashSet<&str> = names.iter().map(|n| n.as_str()).collect();
+        let mut changed = false;
+        for pr in self.translator.set.params.iter_mut() {
+            if pr.def.virtual_src {
+                continue; // synthetic columns are not pollable
+            }
+            let on = want.contains(pr.def.name.as_str())
+                || self
+                    .push2
+                    .status
+                    .selected
+                    .iter()
+                    .any(|(n, _)| n == &pr.def.name);
+            if pr.enabled != on {
+                pr.enabled = on;
+                changed = true;
+            }
+        }
+        if changed {
+            self.replan_pending = true;
+        }
+    }
+
+    /// Run the security handshake.
+    fn unlock(&mut self) {
+        match self.client.as_mut().map(|c| c.unlock(KEYMAT_A2TB000N_CAN)) {
+            Some(Ok(())) => self.st.security_unlocked = true,
+            Some(Err(e)) => {
+                self.st.security_unlocked = false;
+                log::warn!("unlock failed: {e}");
+            }
+            None => log::warn!("unlock: no adapter connected"),
+        }
+    }
+
+    /// Read the in-process simulator's flash image.
+    fn backup_mock_flash(
+        &mut self,
+        profile: FlashProfile,
+        expected_ecu_id: String,
+        connection_epoch: u64,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
+        match self.client.as_mut() {
+            Some(c) if self.st.connected && c.supports_mock_flash() => {
+                if c.ecu_id.as_deref() != Some(expected_ecu_id.as_str())
+                    || self.st.connection_epoch != connection_epoch
+                {
+                    Err(Error::Config("mock flash backup target changed".into()))
+                } else if self.running {
+                    Err(Error::Config(
+                        "stop logging before starting a mock flash backup".into(),
+                    ))
+                } else {
+                    c.backup_mock_flash(profile, deadline)
+                }
+            }
+            _ => Err(Error::Config(
+                "mock flash backup unsupported; no backup traffic sent".into(),
+            )),
+        }
+    }
+
+    /// Read the whole flash over the DensoCAN kernel path.
+    fn backup_ecu_flash(
+        &mut self,
+        profile: BackupProfile,
+        expected_ecu_id: String,
+        connection_epoch: u64,
+        progress: &BackupProgress,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
+        let result = match self.client.as_mut() {
+            Some(c) if self.st.connected && c.supports_denso_backup(profile) => {
+                if c.ecu_id.as_deref() != Some(expected_ecu_id.as_str())
+                    || self.st.connection_epoch != connection_epoch
+                {
+                    Err(Error::Config("physical flash backup target changed".into()))
+                } else if self.running {
+                    Err(Error::Config(
+                        "stop logging before starting a physical flash backup".into(),
+                    ))
+                } else {
+                    c.backup_ecu_flash(profile, progress, deadline)
+                }
+            }
+            _ => Err(Error::Config(
+                "physical flash backup unsupported; no backup traffic sent".into(),
+            )),
+        };
+        // Record the completed backup as write-gate evidence
+        // (SPEC §14.3): only a SUCCESSFUL full read on the
+        // current epoch satisfies the fresh-backup gate.
+        if profile.spec().writable
+            && let Ok(img) = &result
+        {
+            let sha = rt_core::sha256_hex(img);
+            log::info!("denso backup complete: {} bytes sha256 {sha}", img.len());
+            self.st.denso_last_backup = Some(rt_core::snapshot::BackupRecord {
+                connection_epoch: self.st.connection_epoch,
+                sha256: sha,
+                size: img.len() as u64,
+                unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+            });
+        }
+        self.forget_ramtune();
+        after_kernel(self.client.as_mut(), &mut self.st, "backup");
+        result
+    }
+
+    /// Write the flash over the DensoCAN kernel path.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_ecu_image(
+        &mut self,
+        profile: BackupProfile,
+        expected_ecu_id: String,
+        connection_epoch: u64,
+        image: Vec<u8>,
+        dry_run: bool,
+        allow_low_voltage: bool,
+        progress: &WriteProgress,
+        deadline: Instant,
+    ) -> Result<FlashWriteReport> {
+        // Independent worker-side gates (the registry layer
+        // applied its own before queueing this command).
+        let spec = profile.spec();
+        let result = match self.client.as_mut() {
+            Some(c) if self.st.connected && spec.writable && c.supports_denso_backup(profile) => {
+                if c.ecu_id.as_deref() != Some(expected_ecu_id.as_str())
+                    || self.st.connection_epoch != connection_epoch
+                {
+                    Err(Error::Config("physical flash write target changed".into()))
+                } else if self.running {
+                    Err(Error::Config(
+                        "stop logging before writing the ECU flash".into(),
+                    ))
+                } else if image.len() != spec.flash_len as usize {
+                    Err(Error::Config(format!(
+                        "image is {} bytes; profile {} expects {}",
+                        image.len(),
+                        spec.name,
+                        spec.flash_len
+                    )))
+                } else {
+                    match a2tb_quad_checksum(&image) {
+                        None => Err(Error::Config(
+                            "image too small for the profile checksum rule".into(),
+                        )),
+                        Some((false, stored, required)) => Err(Error::Config(format!(
+                            "image quad checksum does not close: stored {stored:08X}, required {required:08X}; refusing to write"
+                        ))),
+                        Some((true, _, _)) => {
+                            // A prior read is NOT required to
+                            // write: with no backup on record the
+                            // write proceeds (the agent layer
+                            // warns about the missing recovery
+                            // source). restore_ecu_flash keeps
+                            // its own backup gate.
+                            c.flash_ecu_image(
+                                profile,
+                                &image,
+                                dry_run,
+                                allow_low_voltage,
+                                progress,
+                                deadline,
+                            )
+                        }
+                    }
+                }
+            }
+            _ => Err(Error::Config(
+                "physical flash write unsupported; no write traffic sent".into(),
+            )),
+        };
+        match &result {
+            Ok(rep) => log::info!(
+                "denso write {}: {} blocks changed before, {} after; VBATT {:.2} V",
+                if rep.dry_run { "dry-run" } else { "write" },
+                rep.changed_before,
+                rep.changed_after,
+                rep.vbat_volts
+            ),
+            Err(e) => log::error!("denso write attempt failed: {e}"),
+        }
+        self.forget_ramtune();
+        after_kernel(self.client.as_mut(), &mut self.st, "write");
+        result
+    }
+
+    /// Scan active, stored and freeze-frame codes in one command.
+    fn read_active_dtcs(
+        &mut self,
+        expected_ecu_id: String,
+        connection_epoch: u64,
+        selection_epoch: (Arc<AtomicU64>, u64),
+        deadline: Instant,
+    ) -> Result<(Vec<String>, StoredScan)> {
+        match self.client.as_mut() {
+            Some(c)
+                if self.st.connected
+                    && !expected_ecu_id.is_empty()
+                    && c.ecu_id.as_deref() == Some(expected_ecu_id.as_str())
+                    && self.st.connection_epoch == connection_epoch =>
+            {
+                if self.st.obd_candidate && self.running {
+                    Err(Error::Other(
+                        "Stop logging before scanning active and stored DTCs.".into(),
+                    ))
+                } else if self.push2.negotiating() {
+                    Err(Error::Other(
+                        "active DTC read unavailable during Push v2 negotiation".into(),
+                    ))
+                } else {
+                    settle(&mut self.last_identify, c);
+                    read_active_dtcs(
+                        c,
+                        self.logger.as_ref(),
+                        &self.st,
+                        deadline,
+                        selection_epoch.clone(),
+                    )
+                    .and_then(|codes| {
+                        if selection_epoch.0.load(Ordering::Acquire) != selection_epoch.1 {
+                            return Err(Error::Other(
+                                "selected vehicle changed during scan".into(),
+                            ));
+                        }
+                        // Same worker command: a clear or reconnect cannot split the scan.
+                        Ok((codes, scan_stored(c, self.running, deadline)))
+                    })
+                }
+            }
+            _ => Err(Error::Other(
+                "active DTC target changed or is not identified".into(),
+            )),
+        }
+    }
+
+    /// Run one stored-code operation on the confirmed ECU.
+    fn stored_diagnostic(
+        &mut self,
+        operation: Operation,
+        expected_ecu_id: String,
+        connection_epoch: u64,
+        confirmed: bool,
+        deadline: Instant,
+    ) -> Result<Report> {
+        if !self.st.connected {
+            return Err(Error::Other(
+                "stored diagnostics require a connected ECU".into(),
+            ));
+        }
+        let client = self
+            .client
+            .as_mut()
+            .ok_or_else(|| Error::Other("no adapter connected".into()))?;
+        if expected_ecu_id.is_empty()
+            || client.ecu_id.as_deref() != Some(expected_ecu_id.as_str())
+            || self.st.connection_epoch != connection_epoch
+        {
+            return Err(Error::Other(
+                "diagnostic target changed; refresh worker status and confirm again".into(),
+            ));
+        }
+        if operation.mutates() && !confirmed {
+            return Err(Error::Other(
+                "diagnostic mutation requires explicit confirmation".into(),
+            ));
+        }
+        if !self.st.simulated_diagnostics {
+            if self.running {
+                return Err(Error::Other(
+                    "Stop logging before physical diagnostics".into(),
+                ));
+            }
+            return client.obd(operation, deadline);
+        }
+        let fixture = client
+            .diagnostic_fixture()
+            .ok_or_else(|| Error::Other("unsupported simulator".into()))?;
+        if Instant::now() >= deadline {
+            return Err(Error::Other(
+                "stored diagnostic request expired; no operation performed".into(),
+            ));
+        }
+        Ok(fixture.execute(operation))
+    }
+
+    /// Take one bounded RAM snapshot.
+    fn read_ram_block(
+        &mut self,
+        address: u32,
+        length: usize,
+        expected_ecu_id: String,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
+        match self.client.as_mut() {
+            Some(_)
+                if self.st.connected
+                    && (expected_ecu_id != RAM_SNAPSHOT_ECU
+                        || self.st.ecu_id != expected_ecu_id) =>
+            {
+                Err(Error::Other(
+                    "RAM snapshot requires the identified A2TB000N ECU (52125A5007)".into(),
+                ))
+            }
+            Some(_) if self.st.connected && self.push2.negotiating() => Err(Error::Other(
+                "RAM snapshot unavailable during Push v2 negotiation".into(),
+            )),
+            Some(c) if self.st.connected => read_ram_block(c, address, length, deadline),
+            _ => Err(Error::Other("no ECU connected".into())),
+        }
+    }
+
+    /// Register definitions for tables the ECU already holds in RAM.
+    fn adopt_ramtune(
+        &mut self,
+        connection_epoch: u64,
+        pull_seq: u64,
+        tables: Vec<(String, u32, Vec<u8>)>,
+    ) -> Result<RamTuneSnapshot> {
+        if self.st.connected
+            && self.st.connection_epoch == connection_epoch
+            && self.rt.for_connection(&self.st)
+            && self.rt.directory_verified()
+            && self.rt.pull_seq == pull_seq
+            && let Some(l) = self
+                .lt
+                .as_mut()
+                .filter(|l| !l.needs_pull() && !l.state().contains(LiveTuneState::WRITE_PENDING))
+        {
+            let allocated = l.rom_addresses();
+            for (name, rom_addr, bytes) in tables {
+                if allocated.contains(&rom_addr) {
+                    l.register_table(RamTable::new(rom_addr, bytes));
+                    self.lt_names.insert(rom_addr, name);
+                }
+            }
+            ramtune_publish(l, &self.lt_names, &mut self.rt);
+            self.publish_ramtune();
+            Ok(self.rt.clone())
+        } else {
+            Err(Error::Config(
+                "RAM-tune connection or directory changed during adoption; refresh again".into(),
+            ))
+        }
+    }
+}
