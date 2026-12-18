@@ -3,7 +3,6 @@ use super::{EcuRamSync, RtApp, Session, Tab, theme};
 use rt_agent::registry;
 use rt_core::snapshot::WorkerStatus;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -85,6 +84,42 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn recording_keeps_original_owner_after_switch() {
+        use super::super::RecordingOwner;
+        use rt_core::tunestore::Store;
+        let dir = std::env::temp_dir().join(format!("rlt-rec-owner-{}", std::process::id()));
+        let store = Store::open(&dir).unwrap();
+        let s = Session::start(30, None);
+        let mut app = RtApp::new(s.clone(), "mock", "", "");
+        s.connect("mock").unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !s.worker.status.load().connected {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let st = s.worker.status.load_full();
+        let make_vehicle = || {
+            let mut v = store.create_vehicle("Subaru", "Legacy", "2008");
+            v.ecu_id = st.ecu_id.clone();
+            store.update_vehicle(v).unwrap()
+        };
+        let a = make_vehicle();
+        let b = make_vehicle();
+        let owner = RecordingOwner {
+            root: dir.clone(),
+            vehicle: a.id.clone(),
+            connection_epoch: st.connection_epoch,
+        };
+        app.mgr_vehicle = Some(b.id.clone());
+        let csv = dir.join("take.csv");
+        std::fs::write(&csv, "time,rpm\n0,800\n").unwrap();
+        app.file_recording(&csv, Some(owner));
+        assert_eq!(store.list_logs(&a.id).len(), 1, "{}", app.rec_note);
+        assert!(store.list_logs(&b.id).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn read_handoff_protects_backup_and_prepares_separate_revisions() {
         let dir = std::env::temp_dir().join(format!("rlt-workflow-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -106,6 +141,13 @@ mod tests {
         .unwrap();
         let s = Session::start(30, None);
         let mut app = RtApp::new(s.clone(), "mock", "", "");
+        // Never use the developer's remembered definitions or vehicle archive.
+        app.defs_path_text.clear();
+        let store = rt_core::tunestore::Store::open(dir.join("manager")).unwrap();
+        let vehicle = store.create_vehicle("Subaru", "Legacy", "2008");
+        *s.store_root.lock().unwrap() = store.root().to_owned();
+        s.set_dtc_vehicle(Some(&vehicle.id));
+        let roms = store.root().join("vehicles").join(&vehicle.id).join("roms");
         let report = json!({"path":source, "ecu_id":"52125A5007", "connection_epoch":15});
         app.accept_read(&report);
         assert!(app.tab == Tab::Editor && app.workflow.awaiting_key_cycle());
@@ -141,6 +183,7 @@ mod tests {
         assert!(app.prepare_revision(false, true).is_err());
         app.workflow.reconnect = None;
         let (standard, sha, _) = app.prepare_revision(false, true).unwrap();
+        assert_eq!(Path::new(&standard).parent(), Some(roms.as_path()));
         let edited = std::fs::read(&standard).unwrap();
         assert_eq!(edited[0x4000], 77);
         assert!(rt_core::matches_sha256(&edited, &sha));
@@ -158,6 +201,7 @@ mod tests {
         assert!(live_tables(&s));
         let (live, _, _) = app.prepare_revision(true, true).unwrap();
         assert_ne!(standard, live);
+        assert_eq!(Path::new(&live).parent(), Some(roms.as_path()));
         let tuned = std::fs::read(&live).unwrap();
         assert_eq!(&tuned[0x3000..0x3004], &[9, 8, 7, 6]);
         assert_eq!(tuned[0x4000], 77);
@@ -223,7 +267,7 @@ impl RtApp {
     }
 
     fn accept_read(&mut self, report: &Value) {
-        let Some(path) = report["path"].as_str() else {
+        let Some(path) = report["archive_path"].as_str().or_else(|| report["path"].as_str()) else {
             return;
         };
         self.workflow.step = Step::Edit;
@@ -236,7 +280,9 @@ impl RtApp {
         self.workflow.reconnect = (!reconnected).then(|| (id.into(), epoch));
         self.tab = Tab::Editor;
         self.rom_path_text = path.into();
-        if self.rom_loading
+        if let Some(error) = report["archive_error"].as_str() {
+            self.editor_note = format!("{error} Original: {path}");
+        } else if self.rom_loading
             || self
                 .session
                 .rom
@@ -300,7 +346,7 @@ impl RtApp {
                         ui.label("Start with a fresh ROM backup.");
                         if ui.add_enabled(!self.rom_loading && self.ram_sync_rx.is_none(),
                             egui::Button::new("Read ECU into Editor")).clicked() {
-                            self.flash_backup.begin_editor_read(&self.session, &st.ecu_id);
+                            self.flash_backup.begin_editor_read();
                             self.workflow.offered = Some(st.connection_epoch);
                             self.workflow.step = Step::Read;
                             self.tab = Tab::Editor;
@@ -373,7 +419,7 @@ impl RtApp {
                     )
                     .clicked()
                 {
-                    self.flash_backup.begin_editor_read(&self.session, &st.ecu_id);
+                    self.flash_backup.begin_editor_read();
                     self.workflow.step = Step::Read;
                     self.workflow.offered = Some(st.connection_epoch);
                 }
@@ -430,6 +476,8 @@ impl RtApp {
         if self.workflow.mode(&self.session, &st) != Some(live) {
             return Err("Open a matching ROM and refresh the ECU connection first.".into());
         }
+        // Resolve ownership before committing any staged RAM into the ROM model.
+        let vehicle_dir = self.session.vehicle_rom_dir(&st)?;
         if live {
             let rt = self.session.worker.ramtune.load_full();
             if !rt.for_connection(&st)
@@ -461,13 +509,14 @@ impl RtApp {
                 doc.image.clone(),
             )
         };
+        let source = match vehicle_dir {
+            Some(dir) => dir.join(source.file_name().ok_or("Missing ROM filename.")?),
+            None => source,
+        };
         let path = save_revision(&source, &image)?;
         Ok((
             path.display().to_string(),
-            Sha256::digest(&image)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
+            rt_core::sha256_hex(&image),
             st.connection_epoch,
         ))
     }

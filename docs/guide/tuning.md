@@ -32,7 +32,7 @@ For the verified local image the app checks `RLIVETUNER_KERNEL` when set. Otherw
 ## 2. Read and reconnect
 
 1. Stop logging and preserve any live RAM edits. A full read loads code into RAM and suspends the ECU application.
-2. Check the timestamped filename in the Manager root. To change it, choose **Choose destination** and enter a new absolute path ending in `.ecu-flash.bin`. Use an existing local directory that supports hard links. RLiveTuner refuses to overwrite an existing file.
+2. Check the timestamped filename in the open vehicle’s `roms` folder. With no vehicle open the default is `unfiled/roms` under the Manager root. A conflicting ECU ID or VIN stops filing. To export an extra copy, choose **Choose destination** and enter a new absolute path ending in `.ecu-flash.bin`. With a vehicle open, RLiveTuner keeps a copy in its ROM folder too. Use an existing local directory that supports hard links. RLiveTuner refuses to overwrite an existing file.
 3. Confirm the bench precautions only when they are true. The unchecked box below keeps **Read full ECU flash** disabled. Once ready, check the box, start the read and maintain power until the result appears.
 
 ![Read ECU into Editor with the verified local kernel, a timestamped backup destination and the unchecked bench confirmation.](images/tuning-read.png)

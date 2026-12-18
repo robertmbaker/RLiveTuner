@@ -7,8 +7,6 @@ pub const VERSION: u8 = 1;
 pub const PERIOD_MS: u8 = 10;
 pub const CAPABILITY: [u8; 8] = [0xD0, b'R', b'L', b'T', VERSION, 0xFF, 2, PERIOD_MS];
 pub const LEASE_MS: u64 = 2000;
-pub const RENEW_MS: u64 = 500;
-pub const STALE_MS: u64 = 250;
 
 pub struct Signal {
     pub id: u8,

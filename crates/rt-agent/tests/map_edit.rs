@@ -1,0 +1,176 @@
+//! Batch cell edits against a synthetic ROM and the mock ECU (no private
+//! fixtures): ROM and RAM targets must produce the same values.
+
+use rt_agent::{hub::Session, registry};
+use rt_comms::worker::WorkerCommand;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const CELLS: [u16; 6] = [100, 200, 300, 400, 60000, 1];
+
+struct Fixture {
+    dir: PathBuf,
+    s: Arc<Session>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Fixture {
+    /// 3x2 big-endian uint16 table, engineering = raw / 2
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rt-map-edit-{}-{tag}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (rom, defs) = (dir.join("a.bin"), dir.join("a.xml"));
+        let mut image = vec![0u8; 0x10000];
+        image[0x2000..0x2008].copy_from_slice(b"A2TBAM16");
+        for (i, v) in CELLS.iter().enumerate() {
+            image[0x3000 + i * 2..][..2].copy_from_slice(&v.to_be_bytes());
+        }
+        fs::write(&rom, image).unwrap();
+        fs::write(
+            &defs,
+            r#"<rom><romid><xmlid>A2TBAM16</xmlid><internalidaddress>2000</internalidaddress><internalidstring>A2TBAM16</internalidstring></romid>
+<scaling name="half" units="u" toexpr="x*0.5" frexpr="x/0.5" storagetype="uint16" endian="big"/>
+<scaling name="u8" units="u" toexpr="x" frexpr="x" storagetype="uint8" endian="big"/>
+<table name="T" type="3D" address="3000" scaling="half">
+<table name="X" type="X Axis" elements="3" address="2ff0" scaling="u8"/>
+<table name="Y" type="Y Axis" elements="2" address="2ff8" scaling="u8"/></table></rom>"#,
+        )
+        .unwrap();
+        let f = Self {
+            dir,
+            s: Session::start(20, None),
+        };
+        f.call("open_rom", json!({"rom_path": rom, "defs_path": defs}))
+            .unwrap();
+        f
+    }
+
+    fn call(&self, tool: &str, args: Value) -> Result<Value, String> {
+        registry::call(&self.s, tool, &args, "ui")
+    }
+
+    fn edit(&self, target: &str, mut args: Value) -> Result<Value, String> {
+        args["name"] = json!("T");
+        args["target"] = json!(target);
+        self.call("edit_map_cells", args)
+    }
+
+    fn rom_raw(&self) -> Vec<u16> {
+        let g = self.s.rom.lock().unwrap();
+        raw(g.as_ref().unwrap().doc.get(0x3000, 12).unwrap())
+    }
+
+    fn ram_raw(&self) -> Vec<u16> {
+        let (reply, recv) = std::sync::mpsc::channel();
+        self.s.command(WorkerCommand::RamTuneBarrier { reply });
+        let rt = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let t = rt.tables.iter().find(|t| t.rom_addr == 0x3000).unwrap();
+        raw(t.staged.as_ref().unwrap())
+    }
+
+    fn load_ram(&self) {
+        self.s.connect("mock").unwrap();
+        let t0 = Instant::now();
+        while !self.s.worker.status.load().connected {
+            assert!(t0.elapsed() < Duration::from_secs(5), "mock connect");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.call("ramtune_load_table", json!({"name": "T"}))
+            .unwrap();
+        assert_eq!(self.ram_raw(), CELLS);
+    }
+}
+
+fn raw(b: &[u8]) -> Vec<u16> {
+    b.chunks_exact(2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+        .collect()
+}
+
+fn cases() -> Vec<(Value, [u16; 6])> {
+    let row0 = json!({"x0":0,"y0":0,"x1":2,"y1":0});
+    let low = json!({"x0":2,"y0":1,"x1":2,"y1":1});
+    vec![
+        // raw steps move the stored value by one, whatever the scaling
+        (json!({"op":"increment_raw","rect":row0}), [101, 201, 301, 400, 60000, 1]),
+        (json!({"op":"decrement_raw","rect":row0}), [99, 199, 299, 400, 60000, 1]),
+        // engineering steps go through the conversion
+        (json!({"op":"increment","rect":row0}), [102, 202, 302, 400, 60000, 1]),
+        (json!({"op":"decrement","rect":row0}), [98, 198, 298, 400, 60000, 1]),
+        // out-of-range results stop at the storage limit
+        (json!({"op":"multiply","value":1.2,"cells":[[1,1]]}), [100, 200, 300, 400, 65535, 1]),
+        (json!({"op":"add","value":-5,"rect":low}), [100, 200, 300, 400, 60000, 0]),
+        (json!({"op":"set","value":7,"cells":[[0,0],[2,0],[0,0]]}), [14, 200, 14, 400, 60000, 1]),
+        // x past the last column must not spill into the next row
+        (json!({"op":"set","value":7,"cells":[[0,0],[3,0]]}), [14, 200, 300, 400, 60000, 1]),
+        // an inverted rect selects the same area
+        (json!({"op":"set","value":7,"rect":{"x0":1,"y0":0,"x1":0,"y1":0}}), [14, 14, 300, 400, 60000, 1]),
+        (json!({"op":"interp_horizontal","cells":[[1,1]]}), [100, 200, 300, 400, 201, 1]),
+    ]
+}
+
+#[test]
+fn rom_edits_store_expected_values_and_revert() {
+    let f = Fixture::new("rom");
+    for (args, want) in cases() {
+        let out = f.edit("rom", args.clone()).unwrap();
+        assert_eq!(f.rom_raw(), want, "{args}");
+        let first = &out["sample"][0];
+        let i = (first["y"].as_u64().unwrap() * 3 + first["x"].as_u64().unwrap()) as usize;
+        assert_eq!(first["new"], want[i] as f64 / 2.0, "{args}");
+        f.edit("rom", json!({"op":"revert","rect":{"x0":0,"y0":0,"x1":2,"y1":1}}))
+            .unwrap();
+        assert_eq!(f.rom_raw(), CELLS);
+    }
+    assert!(f.s.rom.lock().unwrap().as_ref().unwrap().doc.edited.is_empty());
+}
+
+#[test]
+fn ram_edits_match_rom_edits_and_leave_the_rom_alone() {
+    let f = Fixture::new("ram");
+    f.load_ram();
+    for (args, want) in cases() {
+        f.edit("ram", args.clone()).unwrap();
+        assert_eq!(f.ram_raw(), want, "{args}");
+        f.edit("ram", json!({"op":"revert","rect":{"x0":0,"y0":0,"x1":2,"y1":1}}))
+            .unwrap();
+        assert_eq!(f.ram_raw(), CELLS);
+    }
+    assert_eq!(f.rom_raw(), CELLS);
+}
+
+#[test]
+fn raw_step_on_a_loaded_rom_table_pushes_the_stepped_value() {
+    let f = Fixture::new("push");
+    f.load_ram();
+    let out = f
+        .edit("rom", json!({"op":"increment_raw","cells":[[0,0]]}))
+        .unwrap();
+    assert_eq!(out["live_pushed_to_ram"], true);
+    assert_eq!(f.ram_raw(), [101, 200, 300, 400, 60000, 1]);
+}
+
+#[test]
+fn bad_requests_change_nothing() {
+    let f = Fixture::new("bad");
+    for args in [
+        json!({"op":"set","cells":[[0,0]]}),
+        json!({"op":"nope","cells":[[0,0]]}),
+        json!({"op":"increment"}),
+        json!({"op":"increment","cells":[]}),
+        json!({"op":"increment","rect":{"x0":0}}),
+    ] {
+        assert!(f.edit("rom", args.clone()).is_err(), "{args}");
+    }
+    assert_eq!(f.rom_raw(), CELLS);
+}

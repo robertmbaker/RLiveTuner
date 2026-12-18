@@ -235,33 +235,6 @@ impl SsmCan {
         Err(Error::Timeout)
     }
 
-    /// Send a request, wait for `expected` service (or surface a NAK).
-    pub fn raw_request(
-        &mut self,
-        req: &[u8],
-        expected: u8,
-        timeout_ms: u32,
-    ) -> Result<IsoTpPacket> {
-        self.request(req, expected, timeout_ms)
-    }
-
-    /// Send a request and return the FIRST response frame of ANY service
-    /// within `window` (bench service-discovery aid). Periodic unsolicited
-    /// frames cannot be distinguished from answers; callers should treat a
-    /// response arriving well before the window as the real reply.
-    pub fn request_any(&mut self, req: &[u8], window: Duration) -> Option<IsoTpPacket> {
-        self.deframer.reset();
-        self.phy.clear_buffers();
-        self.phy.write(CAN_REQ_PHYSICAL_ECU, req, 500).ok()?;
-        let t0 = Instant::now();
-        while t0.elapsed() < window {
-            if let Some(msg) = self.recv_message(100) {
-                return Some(msg);
-            }
-        }
-        None
-    }
-
     /// `AA` identify: caches the ECU id, returns the raw response data.
     pub fn ecu_init(&mut self) -> Result<Vec<u8>> {
         let msg = self.request(&[SERVICE_IDENTIFY], RESP_IDENTIFY, 3000)?;

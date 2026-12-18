@@ -241,7 +241,7 @@ fn verify_resident(
         hash.update(&page);
         progress.bytes_done.fetch_add(spec.page, Ordering::Relaxed);
     }
-    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(rt_core::hex_lower(&hash.finalize()))
 }
 
 impl FlashWriteReport {
@@ -292,18 +292,6 @@ fn crc_params(addr: u32, len: u32) -> [u8; 8] {
 }
 
 impl SsmCan {
-    /// Capability only: the physical flash-write profile for this
-    /// client (PHY raw-CAN capable + identified ECU on a WRITABLE
-    /// profile). Touches no bus state.
-    pub fn denso_write_profile(&self) -> Option<&'static DensoSpec> {
-        let spec = self.denso_backup_profile()?;
-        if spec.writable {
-            Some(spec)
-        } else {
-            None
-        }
-    }
-
     /// Full write pipeline for one image (must be exactly the profile
     /// flash span). `dry_run` = true (SPEC default) runs erase-diff,
     /// buffering and VALIDATE but the kernel is left in DISABLE mode so
@@ -924,12 +912,7 @@ mod tests {
         let progress = WriteProgress::default();
         let read = |addr: u32, len: u32| Ok(image[addr as usize..(addr + len) as usize].to_vec());
         let digest = verify_resident(spec, &image, &progress, read).unwrap();
-        use sha2::{Digest, Sha256};
-        let expected: String = Sha256::digest(&image)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(digest, expected);
+        assert_eq!(digest, rt_core::sha256_hex(&image));
         assert_eq!(progress.bytes_done.load(Ordering::Relaxed), spec.flash_len);
         for offset in [0, 0x2000, 0xffb88, 0xfffff] {
             let err = verify_resident(spec, &image, &progress, |addr, len| {

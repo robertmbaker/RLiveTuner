@@ -31,14 +31,6 @@ pub const KEYMAT_SH705X_ALT: [u16; 16] = [
 /// APP/ALT names above for compatibility; APP is NOT this CAN service's table.
 pub const KEYMAT_A2TB000N_CAN: [u16; 16] = KEYMAT_SH705X_ALT;
 
-pub fn keymat_by_name(name: &str) -> Option<[u16; 16]> {
-    match name {
-        "a2tb000n_app" => Some(KEYMAT_A2TB000N_APP),
-        "sh705x_alt" => Some(KEYMAT_SH705X_ALT),
-        _ => None,
-    }
-}
-
 const U16: u32 = 0xFFFF;
 const U32: u32 = 0xFFFFFFFF;
 

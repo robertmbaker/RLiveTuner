@@ -27,7 +27,7 @@ pub struct MarkerStatus {
 }
 
 impl Session {
-    fn marker_store(&self) -> Result<Store, String> {
+    pub(crate) fn store(&self) -> Result<Store, String> {
         Store::open(self.store_root.lock().unwrap().as_path()).map_err(|e| e.to_string())
     }
 
@@ -56,7 +56,7 @@ impl Session {
         *config = MarkerConfig::default();
         let loaded = (|| {
             if let Some(id) = vehicle_id {
-                let store = self.marker_store()?;
+                let store = self.store()?;
                 let trigger = store.marker_trigger(id).map_err(|e| e.to_string())?;
                 let vehicle = store.get_vehicle(id).ok_or("unknown vehicle")?;
                 config.trigger = trigger;
@@ -74,7 +74,7 @@ impl Session {
     }
 
     pub fn saved_marker_trigger(&self, vehicle_id: &str) -> Result<MarkerTrigger, String> {
-        self.marker_store()?
+        self.store()?
             .marker_trigger(vehicle_id)
             .map_err(|e| e.to_string())
     }
@@ -118,7 +118,7 @@ impl Session {
             .or(config.vehicle_id.as_deref())
             .ok_or("open a vehicle first")?
             .to_owned();
-        let store = self.marker_store()?;
+        let store = self.store()?;
         // Validate this ID through the store before any further path access.
         store.marker_trigger(&vid).map_err(|e| e.to_string())?;
         let v = store.get_vehicle(&vid).ok_or("unknown vehicle")?;

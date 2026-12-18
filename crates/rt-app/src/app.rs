@@ -208,6 +208,12 @@ impl VehicleDraft {
     }
 }
 
+struct RecordingOwner {
+    root: PathBuf,
+    vehicle: String,
+    connection_epoch: u64,
+}
+
 pub struct RtApp {
     session: Arc<Session>,
     tab: Tab,
@@ -319,7 +325,8 @@ pub struct RtApp {
     mgr_tune_edit: Option<String>,
     mgr_log_note: String,
     /// A stopped REC take awaiting the CSV writer's final flush.
-    pending_rec_file: Option<PathBuf>,
+    pending_rec_file: Option<(PathBuf, Option<RecordingOwner>)>,
+    recording_owner: Option<RecordingOwner>,
     marker: marker_ui::MarkerUi,
     wideband: wideband_ui::Panel,
     /// path shown next to REC / opened by the folder button: the
@@ -556,6 +563,7 @@ impl RtApp {
             mgr_tune_edit: None,
             mgr_log_note: String::new(),
             pending_rec_file: None,
+            recording_owner: None,
             marker: Default::default(),
             wideband: Default::default(),
             rec_shown: None,
@@ -1165,6 +1173,14 @@ impl RtApp {
                     [200.0, 20.0],
                     egui::TextEdit::singleline(&mut self.mgr_tune_notes).hint_text("notes"),
                 );
+                if ui.button("Open ROM folder").clicked() {
+                    if let Some(store) = &self.mgr_store {
+                        let dir = store.root().join("vehicles").join(vid).join("roms");
+                        if let Err(e) = std::process::Command::new("explorer").arg(&dir).spawn() {
+                            self.mgr_note = format!("Cannot open {}: {e}", dir.display());
+                        }
+                    }
+                }
                 if ui.button("Import ROM revision…").clicked() {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("ROM image", &["hex", "bin", "smw", "sgen"])
@@ -1398,7 +1414,7 @@ impl RtApp {
         }
         let adopted = self.adopt_rom_id(vid, &rom_id);
         let staging = self.mgr_store.as_ref().map(|s| {
-            let dir = s.root().join("staging");
+            let dir = s.root().join("vehicles").join(vid).join("staging");
             std::fs::create_dir_all(&dir).ok();
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1454,19 +1470,24 @@ impl RtApp {
     /// the connected-ECU == vehicle-ECU gate, same policy as manual
     /// log imports); otherwise or on gate rejection the file stays in
     /// sessions/ and the note next to REC says why.
-    fn file_recording(&mut self, tmp: &Path) {
+    fn file_recording(&mut self, tmp: &Path, owner: Option<RecordingOwner>) {
         self.rec_note.clear();
-        let Some(vid) = self.mgr_vehicle.clone() else {
-            return; // no open vehicle: sessions/ is the right place
-        };
-        let Some(store) = self.mgr_store.as_ref() else {
+        let Some(owner) = owner else { return };
+        let vid = owner.vehicle;
+        let status = self.session.worker.status.load_full();
+        if status.connection_epoch != owner.connection_epoch {
+            self.rec_note = "not filed: connection changed during recording".into();
+            return;
+        }
+        let Ok(store) = Store::open_existing(&owner.root) else {
+            self.rec_note = "not filed: original vehicle store unavailable".into();
             return;
         };
-        let status = self.session.worker.status.load_full();
-        if store
-            .get_vehicle(&vid)
-            .is_some_and(|v| status.vin_conflict(&v.vin))
-        {
+        let Ok(vehicle) = store.saved_vehicle(&vid) else {
+            self.rec_note = "not filed: original vehicle unavailable".into();
+            return;
+        };
+        if status.vin_conflict(&vehicle.vin) {
             self.rec_shown = Some(tmp.to_path_buf());
             self.rec_note = "not filed: VIN mismatch".into();
             return;
@@ -1476,7 +1497,7 @@ impl RtApp {
         } else {
             std::mem::take(&mut self.mgr_log_note)
         };
-        match file_take(store, &vid, tmp, &note, &status.ecu_id) {
+        match file_take(&store, &vid, tmp, &note, &status.ecu_id) {
             Ok(dest) => {
                 let _ = std::fs::remove_file(tmp);
                 self.rec_shown = Some(dest);
@@ -1813,9 +1834,15 @@ impl RtApp {
                         // stopped: file it once the writer has flushed
                         let p = self.session.csv_path();
                         if !p.as_os_str().is_empty() {
-                            self.pending_rec_file = Some(p);
+                            self.pending_rec_file = Some((p, self.recording_owner.take()));
                         }
                     } else {
+                        self.recording_owner = self.mgr_store.as_ref().zip(self.mgr_vehicle.as_ref())
+                            .map(|(store, vid)| RecordingOwner {
+                                root: store.root().to_owned(),
+                                vehicle: vid.clone(),
+                                connection_epoch: st.connection_epoch,
+                            });
                         self.rec_shown = Some(self.session.csv_path());
                         self.rec_note.clear();
                     }
@@ -2546,7 +2573,11 @@ impl RtApp {
                     self.save_rom_now(None);
                 }
                 if ui.button("Save as…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
+                    let mut dialog = rfd::FileDialog::new();
+                    if let Ok(Some(dir)) = self.session.vehicle_rom_dir(&self.session.worker.status.load()) {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(p) = dialog
                         .add_filter("ROM image", &["hex", "bin"])
                         .set_title("Save ROM as")
                         .save_file()
@@ -5159,12 +5190,12 @@ impl RtApp {
         }
 
         // Wait for the exact take to flush, including markers after its last sample.
-        if let Some(p) = &self.pending_rec_file
+        if let Some((p, _)) = &self.pending_rec_file
             && let Some(result) = self.session.csv_write_result(p)
         {
-            let p = self.pending_rec_file.take().unwrap();
+            let (p, owner) = self.pending_rec_file.take().unwrap();
             match result {
-                Ok(_) => self.file_recording(&p),
+                Ok(_) => self.file_recording(&p, owner),
                 Err(err) => self.rec_note = format!("CSV write failed: {err}"),
             }
         }

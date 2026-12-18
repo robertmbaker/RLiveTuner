@@ -25,6 +25,8 @@ use rt_core::snapshot::SampleFrame;
 
 #[path = "wideband.rs"]
 mod wideband;
+#[path = "artifact_session.rs"]
+mod artifact_session;
 #[path = "dtc_session.rs"]
 mod dtc_session;
 #[path = "gauge_session.rs"]

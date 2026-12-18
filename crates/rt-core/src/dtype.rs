@@ -32,10 +32,6 @@ impl DType {
             DType::U32 | DType::I32 | DType::F32 => 4,
         }
     }
-
-    pub fn is_bit(&self) -> bool {
-        matches!(self, DType::Bit(_))
-    }
 }
 
 /// Linear scaling formula (x*scale + offset). RomRaider formula strings

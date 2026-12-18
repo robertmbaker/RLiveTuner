@@ -62,10 +62,6 @@ impl ParamRuntime {
             value: f64::NAN,
         }
     }
-
-    pub fn byte_len(&self) -> usize {
-        self.def.dtype.size()
-    }
 }
 
 /// Full parameter set: params + switches + DTCs (column order == order
@@ -80,12 +76,6 @@ pub struct ParamSet {
 impl ParamSet {
     pub fn names(&self) -> Vec<String> {
         self.params.iter().map(|p| p.def.name.clone()).collect()
-    }
-
-    pub fn set_enabled(&mut self, index: usize, on: bool) {
-        if let Some(p) = self.params.get_mut(index) {
-            p.enabled = on;
-        }
     }
 
     pub fn enable_by_name(&mut self, name: &str, on: bool) -> bool {

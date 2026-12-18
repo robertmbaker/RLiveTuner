@@ -42,11 +42,12 @@ fn fixed_broadcast_columns_are_not_added_to_live_logging() {
         frame(&ctx, &mut app, vec![]);
         let out = frame(&ctx, &mut app, vec![]);
         assert!(!has_push_footer(&out));
-        for field in rt_core::broadcastdef::layout_a2tbam16()
-            .iter()
-            .flat_map(|msg| msg.fields)
-        {
-            assert!(texts(&out, field.name).next().is_none());
+        for name in [
+            "BC Manifold Rel Pressure",
+            "BC Ethanol",
+            "BC Wideband Lambda",
+        ] {
+            assert!(texts(&out, name).next().is_none());
         }
     }
 }

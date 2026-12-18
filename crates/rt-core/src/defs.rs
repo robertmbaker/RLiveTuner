@@ -6,8 +6,6 @@
 use crate::dtype::{DType, Formula};
 use crate::params::{DtcDef, ParamDef, ParamRuntime, ParamSet, SwitchDef};
 
-const F: f64 = f64::NAN;
-
 fn p(name: &str, address: u32, dtype: DType, unit: &str, scale: f64, offset: f64) -> ParamDef {
     ParamDef {
         name: name.into(),
@@ -40,22 +38,8 @@ pub const P_THMOTOR: u32 = 250;
 pub const P_TIMER_60SEC: u32 = 128;
 pub const P_TIMER_60MIN: u32 = 132;
 pub const P_TIMER_24HOUR: u32 = 136;
-pub const P_ENGINE_SPEED: u32 = 140;
-pub const P_MANIFOLD_PRESSURE: u32 = 142;
-pub const P_VOLTAGE: u32 = 143;
-pub const P_STFT: u32 = 144;
-pub const P_WASTE_GATE_DUTY: u32 = 145;
 pub const P_ENGINE_MODE: u32 = 146;
-pub const P_OUTPUT_SHAFT_SPEED: u32 = 148;
-pub const P_PID_Vehicle_Speed: u32 = 150;
-pub const P_PID_Speed_Lamp: u32 = 151;
 pub const P_COMM_STATE: u32 = 152;
-pub const P_DYMMING: u32 = 153;
-pub const P_SWITCH_Bit2: u32 = 154;
-pub const P_SWITCH_Bit3: u32 = 155;
-pub const P_SWITCH_Bit4: u32 = 156;
-pub const P_SWITCH_Bit5: u32 = 157;
-pub const P_VTEC_SOLINOID: u32 = 158;
 pub const P_Gear_Commanded: u32 = 159;
 pub const P_CHECK_ENG_LIGHT: u32 = 160;
 pub const P_MALFUNCTION_Lamp: u32 = 161;
@@ -160,9 +144,6 @@ pub fn builtin_param_set() -> ParamSet {
         dtcs: dtcs.into_iter().map(|d| (d, true)).collect(),
     }
 }
-
-#[allow(dead_code)]
-const _NAN_GUARD: f64 = F;
 
 #[cfg(test)]
 mod tests {

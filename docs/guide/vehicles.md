@@ -74,8 +74,12 @@ To file an existing recording, use **Import log file** with the matching ECU con
 | --- | --- |
 | `%USERPROFILE%\Documents\RLiveTuner\Manager` | Default store, saved profiles and dashboard settings |
 | `<root>\vehicles\<id>` | Vehicle record, tune and log indexes, archived copies and diagnostic reports |
-| `<root>` | Suggested destination for timestamped ECU reads, unless you choose another folder |
+| `<root>\vehicles\<id>\roms` | Timestamped ECU backups, numbered tuning and RAM captures, and indexed ROM revisions |
+| `<root>\vehicles\<id>\flash-write-evidence` | Write, restore and dry-run reports |
+| `<root>\unfiled` | Default ROM and write-report folders when no vehicle is open |
 | `%APPDATA%\RLiveTuner\sessions` | Temporary and unfiled recordings |
 | `%APPDATA%\RLiveTuner` | Application configuration, logs and audit records |
+
+Use **Vehicles → ROM revisions → Open ROM folder** to see all files, including raw backups. The revision list shows only files explicitly archived or imported with a matching ROM ID. A vehicle switch during a recording keeps that take with the original vehicle if the connection and identity still match.
 
 Back up the entire store and any separately saved ROMs with the app closed. Deleting a vehicle or revision can remove archived files. Check the target before confirming deletion. Remove owner details, VINs and personal paths from files you intend to share.

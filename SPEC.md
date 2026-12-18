@@ -75,7 +75,7 @@ verification limits and recovery requirements. This is not universal ECU support
                        │  ├─ Vehicles tab (ROM/tune/log store)    │
                        │  └─ AI chat pane (always-visible left)   │
                        └───┬─────────────┬──────────────┬───────────┘
-             snapshots (ArcSwap)   commands (mpsc)  samples (rtrb)
+             snapshots (ArcSwap)   commands (mpsc)  samples (chan)
                            │             │              │
       ┌────────────────────┴──┐   ┌──────┴───────────────┴─────────┐
       │ MCP server (thread)   │   │   CommsWorker (dedicated OS    │
@@ -119,21 +119,19 @@ async would add latency without concurrency benefit):
    re-unlock on `7F xx 33/35` NAKs.
    Hot path: send `A8 00 <addrs>` → read frames → deframe ISO-TP → decode
    bytes → **publish**:
-   - push one `SampleFrame` (fixed-length `[f64; N]` column-major slot +
-     monotonic timestamp) into an `rtrb` real-time ring buffer
-     (capacity = `sample_rate × replay_seconds ≈ 30 Hz × 600 s`),
+   - push one `SampleFrame` (one `f64` per column + monotonic timestamp)
+     and its column layout into a bounded channel (8192 frames),
    - atomically swap a latest-values `ArcSwap<ParamSnapshot>` (current
      decoded values + freshness) for gauges/chat/MCP reads.
-   The comms thread **never blocks on UI, MCP, or disk.** Ring-full drops
-   oldest frames (counted, surfaced in status bar as `drops: N`).
+   The comms thread **never blocks on UI, MCP, or disk.** When the
+   channel is full the new frame is dropped (counted, surfaced in status bar as `drops: N`).
 2. **UI thread (eframe)** — every repaint (~16 ms): `ArcSwap::load` for
-   gauges/param table; drain at most the frames produced since last paint
-   from its **own rtrb consumer index** for the strip chart. Reads are
-   wait-free; the UI can stall (window drag, resize, huge repaint) with
-   zero effect on the bus.
-3. **CSV writer thread** — independent rtrb consumer index; writes rows,
-   flushes every 10 s (PyRRhic parity), reports IO errors back via a
-   command-ack channel.
+   gauges/param table. The strip chart reads the shared in-memory history
+   under a short lock that the comms thread never takes, so a UI stall
+   (window drag, resize, huge repaint) has no effect on the bus.
+3. **Fan-out and CSV writer threads** — the fan-out thread is the only
+   consumer of the sample channel. It appends to the history and forwards
+   frames to the active CSV take, whose own thread writes the rows.
 4. **MCP server thread** — JSON-RPC 2.0. Read-only tools serve from
    snapshots/ring (no bus round-trip). Action tools enqueue a `Command` on
    a bounded mpsc consumed by CommsWorker; completion results return on a
@@ -152,8 +150,8 @@ async would add latency without concurrency benefit):
 
 Channel inventory:
 - `mpsc<Command>` → CommsWorker (bounded, 256)
-- `rtrb<SampleFrame>` → consumers: UI, CSV, (MCP `read_log_window` via a
-  4th consumer or via replay-copy from UI-neutral secondary ring)
+- bounded `SchemaSample` channel → fan-out thread → shared history (UI,
+  MCP `read_log_window`) and the active CSV take
 - `ArcSwap<ParamSnapshot>`, `ArcSwap<WorkerStatus>`, `ArcSwap<TuneSnapshot>`
 - `mpsc<ChatEvent>` ← AI thread → UI
 
@@ -420,7 +418,7 @@ per-session). Every action-tool execution appends an audit record
 
 1. On a supported physical connection, offer a fresh read into the Editor,
    a file from disk or deferral. Never start ECU traffic from the prompt.
-   Suggest a timestamped backup in the Manager root. Read completion opens
+   Suggest a timestamped backup in the open vehicle’s `roms/` folder or `unfiled/roms/` when no vehicle is open. Read completion opens
    the backup with configured definitions when there are no outstanding
    edits. Otherwise retain the path for explicit opening. Prompt for a key
    cycle and reconnect to the same ECU before live discovery.
@@ -431,7 +429,7 @@ per-session). Every action-tool execution appends an audit record
    window, reject pending or unmapped tables and copy allocated cell blocks
    into the editor image. Keep ROM-side edits outside those blocks. Warn
    about RAM loss on power interruption, disconnect and application exit.
-4. Save a numbered binary revision beside the source with exclusive creation.
+4. Save a numbered binary revision in the vehicle’s `roms/` folder with exclusive creation. Without a vehicle, save beside the source.
    Preserve the original backup. Stage the path and SHA-256 for review.
    A change of connection, editor image or live bytes requires a fresh
    review. The final write always requires the existing separate confirmation.
@@ -1134,7 +1132,7 @@ verifying.
 - On abort the operator's options, in order: retry the write (block-granular
   diff makes it idempotent), or `restore_ecu_flash` with the recorded
   fresh backup. Only after those fail is a power cycle discussed.
-- Write evidence is recorded under `<store_root>/flash-write-evidence/`
+- Write evidence is recorded under `<store_root>/vehicles/<id>/flash-write-evidence/` or `<store_root>/unfiled/flash-write-evidence/`
   (best effort, separate from the action audit). An uncertain result is not
   evidence of a successful write or of a tested recovery procedure.
 

@@ -12,10 +12,10 @@ use rt_core::logcfg::{
     generate_logcfg as build_logcfg,
 };
 use rt_core::loggerdef::LoggerDef;
-use rt_core::mapops;
 use rt_core::maps::{RomDoc, eval_formula, load_defs_for_rom};
-use rt_core::tunestore::{LogProfile, Store};
+use rt_core::tunestore::LogProfile;
 
+use crate::args::{req_bool, req_f64, req_str, req_u64};
 use crate::hub::Session;
 use crate::policy::Policy;
 
@@ -561,8 +561,10 @@ const ALWAYS_CONFIRM: &[&str] = &[
 /// from agents pass the policy gate first; when queued under Confirm
 /// the result reports the confirmation id and nothing runs yet.
 pub fn call(s: &Session, name: &str, args: &Value, caller: &str) -> Result<Value, String> {
-    if caller != "ui" && name == crate::flash_backup::TOOL_PHYSICAL
-        && args["profile"].as_str() == Some(rt_comms::ssm_can::denso_backup::BackupProfile::BUNDLED_READ)
+    if caller != "ui"
+        && name == crate::flash_backup::TOOL_PHYSICAL
+        && args["profile"].as_str()
+            == Some(rt_comms::ssm_can::denso_backup::BackupProfile::BUNDLED_READ)
     {
         return Err("Experimental bundled reads require manual selection in Diagnostics".into());
     }
@@ -731,12 +733,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             let snap = s.worker.latest.load_full();
             let mut out = Vec::new();
             for (i, (n, u)) in s.column_list().iter().enumerate() {
-                if name == "get_parameter"
-                    && args
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .map_or(true, |q| q != n)
-                {
+                if name == "get_parameter" && args["name"].as_str().map_or(true, |q| q != n) {
                     continue;
                 }
                 out.push(json!({"name": n, "unit": u, "value": snap.values.get(i).copied()}));
@@ -753,11 +750,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             }
         }
         "read_log_window" => {
-            let secs = args
-                .get("seconds")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(30.0)
-                .max(1.0);
+            let secs = args["seconds"].as_f64().unwrap_or(30.0).max(1.0);
             let h = s.history.lock().unwrap();
             let want = (secs * st.target_sample_hz as f64) as usize;
             let want = want.min(h.len());
@@ -845,10 +838,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         })),
         // ---- actions ----
         "connect" => {
-            let d = args
-                .get("driver")
-                .and_then(|v| v.as_str())
-                .ok_or("driver required")?;
+            let d = req_str(args, "driver")?;
             let label = s.connect(d)?;
             Ok(
                 json!({"interface": label, "note": "adapter attached + link attempted; press start_logging to poll on it"}),
@@ -867,14 +857,8 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             Ok(json!({"stopped": true}))
         }
         "set_param_enabled" => {
-            let n = args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .ok_or("name required")?;
-            let on = args
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .ok_or("enabled required")?;
+            let n = req_str(args, "name")?;
+            let on = req_bool(args, "enabled")?;
             if !on
                 && st
                     .dynamic_push_v2
@@ -908,12 +892,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             let (name, ecu_addr, bytes) = {
                 let g = s.rom.lock().unwrap();
                 let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
-                let ti = find_table(
-                    &rs.store.roms[rs.rom_def_idx].tables,
-                    args.get("name")
-                        .and_then(|v| v.as_str())
-                        .ok_or("name required")?,
-                )?;
+                let ti = rom_table(rs, args)?;
                 let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
                 if !(t.complete() && t.fits(&rs.doc)) {
                     return Err(format!(
@@ -968,12 +947,15 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         // bytes into the open ROM image, then save_rom to a NEW file and
         // review the saved image before flashing.
         "commit_live_tune_to_rom" => {
-            let want_pull = args.get("pull").and_then(|v| v.as_bool()).unwrap_or(true);
-            let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(3000);
+            let want_pull = args["pull"].as_bool().unwrap_or(true);
+            let wait_ms = args["wait_ms"].as_u64().unwrap_or(3000);
             let rt = ram_snapshot_for_rom(s, want_pull, wait_ms)?;
             let strict = args["require_complete"].as_bool().unwrap_or(false);
-            if strict && (!want_pull || !rt.for_connection(&s.worker.status.load())
-                || !rt.directory_verified() || rt.tables.iter().any(|t| t.pending()))
+            if strict
+                && (!want_pull
+                    || !rt.for_connection(&s.worker.status.load())
+                    || !rt.directory_verified()
+                    || rt.tables.iter().any(|t| t.pending()))
             {
                 return Err("Finish pending RAM changes and refresh the live tables before preparing a ROM.".into());
             }
@@ -1015,16 +997,21 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
                     }));
                     continue;
                 };
-                updates.push((td.name.trim().to_string(), td.addr.unwrap(), st.rom_addr, live));
+                updates.push((
+                    td.name.trim().to_string(),
+                    td.addr.unwrap(),
+                    st.rom_addr,
+                    live,
+                ));
             }
             if strict && !not_in_defs.is_empty() {
-                return Err(format!("{} RAM table(s) could not be matched. Check definitions and refresh before writing.", not_in_defs.len()));
+                return Err(format!(
+                    "{} RAM table(s) could not be matched. Check definitions and refresh before writing.",
+                    not_in_defs.len()
+                ));
             }
             for (name, offset, rom_addr, live) in updates {
-                let changed = rs
-                    .doc
-                    .set_bytes(offset, &live)
-                    .map_err(|e| e.to_string())?;
+                let changed = rs.doc.set_bytes(offset, &live).map_err(|e| e.to_string())?;
                 if changed == 0 {
                     in_sync.push(name);
                 } else {
@@ -1082,10 +1069,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             Ok(json!(s.add_log_marker(label)?))
         }
         "set_recording" => {
-            let on = args
-                .get("on")
-                .and_then(|v| v.as_bool())
-                .ok_or("on required")?;
+            let on = req_bool(args, "on")?;
             s.set_recording(on);
             Ok(json!({"recording": on, "csv_path": s.csv_path().display().to_string()}))
         }
@@ -1149,8 +1133,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             Ok(json!(s.worker.status.load().dynamic_push_v2))
         }
         "list_logging_profiles" => {
-            let store =
-                Store::open(s.store_root.lock().unwrap().as_path()).map_err(|e| e.to_string())?;
+            let store = s.store()?;
             let profiles: Vec<Value> = store
                 .list_profiles()
                 .into_iter()
@@ -1159,40 +1142,26 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             Ok(json!({"profiles": profiles, "root": store.root().display().to_string()}))
         }
         "save_logging_profile" => {
-            let store =
-                Store::open(s.store_root.lock().unwrap().as_path()).map_err(|e| e.to_string())?;
+            let store = s.store()?;
             let pr = LogProfile {
-                name: args
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                params: args
-                    .get("params")
-                    .and_then(|v| v.as_array())
+                name: args["name"].as_str().unwrap_or("").to_string(),
+                params: args["params"]
+                    .as_array()
                     .map(|a| {
                         a.iter()
                             .filter_map(|x| x.as_str().map(String::from))
                             .collect()
                     })
                     .unwrap_or_default(),
-                notes: args
-                    .get("notes")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                notes: args["notes"].as_str().unwrap_or("").to_string(),
                 created: 0,
             };
             let saved = store.save_profile(pr).map_err(|e| e.to_string())?;
             Ok(json!({"saved": saved.name, "params": saved.params}))
         }
         "apply_logging_profile" => {
-            let store =
-                Store::open(s.store_root.lock().unwrap().as_path()).map_err(|e| e.to_string())?;
-            let name = args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .ok_or("name required")?;
+            let store = s.store()?;
+            let name = req_str(args, "name")?;
             let pr = store
                 .get_profile(name)
                 .ok_or_else(|| format!("no profile named {name}"))?;
@@ -1206,23 +1175,16 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             )
         }
         "delete_logging_profile" => {
-            let store =
-                Store::open(s.store_root.lock().unwrap().as_path()).map_err(|e| e.to_string())?;
+            let store = s.store()?;
             store
-                .delete_profile(args.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+                .delete_profile(args["name"].as_str().unwrap_or(""))
                 .map_err(|e| e.to_string())?;
             Ok(json!({"deleted": args["name"]}))
         }
         // ---- ROM / map editor ----
         "open_rom" => {
-            let rp = args
-                .get("rom_path")
-                .and_then(|v| v.as_str())
-                .ok_or("rom_path required")?;
-            let dp = args
-                .get("defs_path")
-                .and_then(|v| v.as_str())
-                .ok_or("defs_path required")?;
+            let rp = req_str(args, "rom_path")?;
+            let dp = req_str(args, "defs_path")?;
             // IO happens outside the session lock
             let doc = RomDoc::load(Path::new(rp)).map_err(|e| e.to_string())?;
             let store = load_defs_for_rom(Path::new(dp), &doc).map_err(|e| e.to_string())?;
@@ -1263,11 +1225,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             let g = s.rom.lock().unwrap();
             let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
             let rd = &rs.store.roms[rs.rom_def_idx];
-            let filt = args
-                .get("filter")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
+            let filt = args["filter"].as_str().unwrap_or("").to_lowercase();
             let tables: Vec<Value> = rd
                 .tables
                 .iter()
@@ -1297,14 +1255,9 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         "get_rom_table" => {
             let g = s.rom.lock().unwrap();
             let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
-            let ti = find_table(
-                &rs.store.roms[rs.rom_def_idx].tables,
-                args.get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or("name required")?,
-            )?;
+            let ti = rom_table(rs, args)?;
             let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
-            let si = args.get("scale_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let si = args["scale_idx"].as_u64().unwrap_or(0) as usize;
             let sc = t.scaling(si);
             let d = rs.doc.decode(t).map_err(|e| e.to_string())?;
             let cell_eng = |v: f64| {
@@ -1338,19 +1291,11 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         "edit_map_cell" => {
             let mut g = s.rom.lock().unwrap();
             let rs = g.as_mut().ok_or("no ROM open (use open_rom)")?;
-            let ti = find_table(
-                &rs.store.roms[rs.rom_def_idx].tables,
-                args.get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or("name required")?,
-            )?;
-            let x = args.get("x").and_then(|v| v.as_u64()).ok_or("x required")? as usize;
-            let y = args.get("y").and_then(|v| v.as_u64()).ok_or("y required")? as usize;
-            let eng = args
-                .get("value")
-                .and_then(|v| v.as_f64())
-                .ok_or("value required")?;
-            let si = args.get("scale_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let ti = rom_table(rs, args)?;
+            let x = req_u64(args, "x")? as usize;
+            let y = req_u64(args, "y")? as usize;
+            let eng = req_f64(args, "value")?;
+            let si = args["scale_idx"].as_u64().unwrap_or(0) as usize;
             let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
             if x >= t.sizex || y >= t.sizey {
                 return Err(format!("cell ({x},{y}) outside {}x{}", t.sizex, t.sizey));
@@ -1373,335 +1318,19 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         "revert_map_table" => {
             let mut g = s.rom.lock().unwrap();
             let rs = g.as_mut().ok_or("no ROM open (use open_rom)")?;
-            let ti = find_table(
-                &rs.store.roms[rs.rom_def_idx].tables,
-                args.get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or("name required")?,
-            )?;
+            let ti = rom_table(rs, args)?;
             let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
             rs.doc.revert_table(t);
             let live_pushed = maybe_live_push(s, &*rs, t);
             Ok(json!({"reverted": t.name.trim(), "live_pushed_to_ram": live_pushed}))
         }
-        // Batch cell-grid operations over a selection (the map editor's
-        // toolbar). target "rom" (default) edits the ROM model — and
-        // auto-syncs a loaded RAM table via maybe_live_push; target
-        // "ram" patches only the ECU's staged copy (ROM untouched until
-        // copy_ram_table_to_rom / commit_live_tune_to_rom).
-        "edit_map_cells" => {
-            let name = args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .ok_or("name required")?;
-            let op_s = args
-                .get("op")
-                .and_then(|v| v.as_str())
-                .ok_or("op required")?;
-            let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("rom");
-            let si_in = args.get("scale_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let value = args.get("value").and_then(|v| v.as_f64());
-            let grid_op: Option<mapops::Op> = match op_s {
-                "set" => Some(mapops::Op::Set),
-                "add" => Some(mapops::Op::Add),
-                "multiply" => Some(mapops::Op::Multiply),
-                "interp_horizontal" => Some(mapops::Op::InterpH),
-                "interp_vertical" => Some(mapops::Op::InterpV),
-                "interp_2d" => Some(mapops::Op::Interp2D),
-                _ => None,
-            };
-            let percell = matches!(
-                op_s,
-                "increment" | "decrement" | "increment_raw" | "decrement_raw" | "revert"
-            );
-            if grid_op.is_none() && !percell {
-                return Err(format!("unknown op: {op_s}"));
-            }
-            // selection: explicit [[x,y],...] cells and/or a rect; a rect
-            // alone selects its whole area, cells alone their bounding box
-            let pts: Option<Vec<(usize, usize)>> =
-                args.get("cells").and_then(|v| v.as_array()).map(|cs| {
-                    cs.iter()
-                        .filter_map(|c| {
-                            let a = c.as_array()?;
-                            if a.len() < 2 {
-                                return None;
-                            }
-                            Some((a[0].as_u64()? as usize, a[1].as_u64()? as usize))
-                        })
-                        .collect()
-                });
-            let rect = match args.get("rect") {
-                Some(r) => {
-                    let g = |k: &str| {
-                        r.get(k)
-                            .and_then(|v| v.as_u64())
-                            .map(|v| v as usize)
-                            .ok_or_else(|| format!("rect.{k} required"))
-                    };
-                    mapops::Rect {
-                        x0: g("x0")?,
-                        y0: g("y0")?,
-                        x1: g("x1")?,
-                        y1: g("y1")?,
-                    }
-                }
-                None => match &pts {
-                    Some(ps) if !ps.is_empty() => mapops::Rect {
-                        x0: ps.iter().map(|p| p.0).min().unwrap(),
-                        x1: ps.iter().map(|p| p.0).max().unwrap(),
-                        y0: ps.iter().map(|p| p.1).min().unwrap(),
-                        y1: ps.iter().map(|p| p.1).max().unwrap(),
-                    },
-                    _ => return Err("rect or cells selection required".into()),
-                },
-            };
-
-            if target == "ram" {
-                // patch the ECU's staged copy in place (read-modify-write
-                // happens on the bus thread; this call queues the deltas)
-                let (tname, ecu_addr) = resolve_table_addr(s, args)?;
-                let (sx, sy, stt, endian, expr, to_byte) = {
-                    let g = s.rom.lock().unwrap();
-                    let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
-                    let ti = find_table(&rs.store.roms[rs.rom_def_idx].tables, name)?;
-                    let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
-                    let si = si_in.min(t.scalings.len().saturating_sub(1));
-                    (
-                        t.sizex,
-                        t.sizey,
-                        t.st,
-                        t.endian,
-                        t.scaling(si).expr.clone(),
-                        t.scaling(si).to_byte.clone(),
-                    )
-                };
-                let rt = s.worker.ramtune.load_full();
-                let entry = rt
-                    .tables
-                    .iter()
-                    .find(|x| x.rom_addr == ecu_addr)
-                    .ok_or_else(|| {
-                        format!("{tname} is not registered in the RAM live-tune window")
-                    })?;
-                if !entry.allocated {
-                    return Err(format!(
-                        "{tname} has no RAM slot (ramtune_load_table first)"
-                    ));
-                }
-                let base = entry
-                    .staged
-                    .clone()
-                    .or_else(|| entry.live.clone())
-                    .ok_or_else(|| format!("{tname} has no staged/live bytes on the ECU"))?;
-                let n = stt.size();
-                if base.len() != sx * sy * n {
-                    return Err(format!(
-                        "staged bytes {} != {}x{}x{}",
-                        base.len(),
-                        sx,
-                        sy,
-                        n
-                    ));
-                }
-                let raws: Vec<f64> = (0..sx * sy)
-                    .map(|i| stt.decode(&base[i * n..i * n + n], endian))
-                    .collect();
-                let engs: Vec<f64> = raws
-                    .iter()
-                    .map(|r| eval_formula(&expr, *r).unwrap_or(f64::NAN))
-                    .collect();
-                let cellset: Vec<usize> = match &pts {
-                    Some(ps) => ps
-                        .iter()
-                        .map(|(x, y)| y * sx + x)
-                        .filter(|i| *i < sx * sy)
-                        .collect(),
-                    None => (rect.y0.min(sy - 1)..=rect.y1.min(sy - 1))
-                        .flat_map(|y| {
-                            (rect.x0.min(sx - 1)..=rect.x1.min(sx - 1)).map(move |x| y * sx + x)
-                        })
-                        .collect(),
-                };
-                // original ROM bytes for revert
-                let rombytes: Option<Vec<u8>> = if op_s == "revert" {
-                    let g = s.rom.lock().unwrap();
-                    let rs = g.as_ref().ok_or("no ROM open")?;
-                    let ti = find_table(&rs.store.roms[rs.rom_def_idx].tables, name)?;
-                    let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
-                    t.addr
-                        .and_then(|a| rs.doc.get(a, sx * sy * n))
-                        .map(|b| b.to_vec())
-                } else {
-                    None
-                };
-                let mut new_raws: Vec<(usize, f64)> = Vec::new();
-                match op_s {
-                    "revert" => {
-                        let rb =
-                            rombytes.ok_or("table not addressable in the ROM; cannot revert")?;
-                        for &i in &cellset {
-                            if i * n + n <= rb.len() {
-                                new_raws.push((i, stt.decode(&rb[i * n..i * n + n], endian)));
-                            }
-                        }
-                    }
-                    "increment" | "decrement" => {
-                        let d = if op_s == "increment" { 1.0 } else { -1.0 };
-                        for &i in &cellset {
-                            let e = engs[i] + d;
-                            if e.is_finite() {
-                                if let Ok(r) = eval_formula(&to_byte, e) {
-                                    new_raws.push((i, r));
-                                }
-                            }
-                        }
-                    }
-                    "increment_raw" | "decrement_raw" => {
-                        let d = if op_s == "increment_raw" { 1.0 } else { -1.0 };
-                        for &i in &cellset {
-                            new_raws.push((i, raws[i] + d));
-                        }
-                    }
-                    _ => {
-                        let opv = grid_op.unwrap();
-                        let need_v = matches!(op_s, "set" | "add" | "multiply");
-                        let v = if need_v {
-                            value.ok_or_else(|| format!("value required for op {op_s}"))?
-                        } else {
-                            0.0
-                        };
-                        let mut writes = mapops::apply(opv, v, &engs, sx, sy, rect);
-                        if pts.is_some() {
-                            let keep: std::collections::HashSet<usize> =
-                                cellset.iter().copied().collect();
-                            writes.retain(|(i, _)| keep.contains(i));
-                        }
-                        for (i, e) in writes {
-                            if let Ok(r) = eval_formula(&to_byte, e) {
-                                new_raws.push((i, r));
-                            }
-                        }
-                    }
-                }
-                let patches: Vec<(usize, Vec<u8>)> = new_raws
-                    .iter()
-                    .map(|(i, r)| (i * n, stt.encode(*r, endian)))
-                    .collect();
-                let sample: Vec<Value> = new_raws.iter().take(4).map(|(i, r)| {
-                    json!({"x": i % sx, "y": i / sx,
-                           "new": (eval_formula(&expr, *r).unwrap_or(f64::NAN) * 100.0).round() / 100.0})
-                }).collect();
-                if patches.is_empty() {
-                    return Err(
-                        "op produced no writable cells (check value / scale conversion)".into(),
-                    );
-                }
-                s.command(WorkerCommand::RamTunePatchCells {
-                    rom_addr: ecu_addr,
-                    patches,
-                });
-                return Ok(json!({"op": op_s, "target": "ram", "table": tname,
-                                 "applied": new_raws.len(), "queued": true, "sample": sample,
-                                 "note": "staged on the ECU next bus cycle; ROM not changed (copy_ram_table_to_rom to bring back)"}));
-            }
-
-            // ROM target (default)
-            let mut g = s.rom.lock().unwrap();
-            let rs = g.as_mut().ok_or("no ROM open (use open_rom)")?;
-            let ti = find_table(&rs.store.roms[rs.rom_def_idx].tables, name)?;
-            let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
-            let si = si_in.min(t.scalings.len().saturating_sub(1));
-            let (sx, sy) = (t.sizex, t.sizey);
-            let rect = rect.clamp(sx, sy);
-            let d = rs.doc.decode(t).map_err(|e| e.to_string())?;
-            let engs: Vec<f64> = d
-                .cells
-                .iter()
-                .map(|r| eval_formula(&t.scaling(si).expr, *r).unwrap_or(f64::NAN))
-                .collect();
-            let cellset: Vec<usize> = match &pts {
-                Some(ps) => ps
-                    .iter()
-                    .map(|(x, y)| y * sx + x)
-                    .filter(|i| *i < sx * sy)
-                    .collect(),
-                None => (rect.y0..=rect.y1)
-                    .flat_map(|y| (rect.x0..=rect.x1).map(move |x| y * sx + x))
-                    .collect(),
-            };
-            let mut applied = 0usize;
-            match op_s {
-                "revert" => {
-                    for &i in &cellset {
-                        if rs.doc.revert_cell(t, i / sx, i % sx) {
-                            applied += 1;
-                        }
-                    }
-                }
-                "increment" | "decrement" | "increment_raw" | "decrement_raw" => {
-                    let dlt = if op_s.starts_with("decrement") {
-                        -1.0
-                    } else {
-                        1.0
-                    };
-                    let raw_op = op_s.ends_with("_raw");
-                    for &i in &cellset {
-                        let v = if raw_op { dlt } else { engs[i] + dlt };
-                        if !v.is_finite() {
-                            continue;
-                        }
-                        let r = if raw_op {
-                            v
-                        } else {
-                            eval_formula(&t.scaling(si).to_byte, v).map_err(|e| e.to_string())?
-                        };
-                        rs.doc
-                            .edit_cell_raw(t, i / sx, i % sx, r)
-                            .map_err(|e| e.to_string())?;
-                        applied += 1;
-                    }
-                }
-                _ => {
-                    let opv = grid_op.unwrap();
-                    let need_v = matches!(op_s, "set" | "add" | "multiply");
-                    let v = if need_v {
-                        value.ok_or_else(|| format!("value required for op {op_s}"))?
-                    } else {
-                        0.0
-                    };
-                    let mut writes = mapops::apply(opv, v, &engs, sx, sy, rect);
-                    if pts.is_some() {
-                        let keep: std::collections::HashSet<usize> =
-                            cellset.iter().copied().collect();
-                        writes.retain(|(i, _)| keep.contains(i));
-                    }
-                    for (i, e) in writes {
-                        rs.doc
-                            .edit_cell(t, i / sx, i % sx, e, si)
-                            .map_err(|er| er.to_string())?;
-                        applied += 1;
-                    }
-                }
-            }
-            let live_pushed = maybe_live_push(s, &*rs, t);
-            let sample: Vec<Value> = rs.doc.decode(t).map(|d| {
-                cellset.iter().take(4).map(|&i| json!({
-                    "x": i % sx, "y": i / sx,
-                    "new": (eval_formula(&t.scaling(si).expr, d.cells[i]).unwrap_or(f64::NAN) * 100.0).round() / 100.0
-                })).collect()
-            }).unwrap_or_default();
-            Ok(json!({"op": op_s, "target": "rom", "table": t.name.trim(),
-                      "applied": applied, "live_pushed_to_ram": live_pushed,
-                      "sample": sample,
-                      "note": "in-memory; call save_rom to persist"}))
-        }
+        "edit_map_cells" => crate::map_edit::execute(s, args),
         // Single-table RAM -> ROM copy (the per-table counterpart of
         // commit_live_tune_to_rom): fresh pull, bake live bytes into the
         // ROM model, leave every other table alone.
         "copy_ram_table_to_rom" => {
-            let want_pull = args.get("pull").and_then(|v| v.as_bool()).unwrap_or(true);
-            let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(3000);
+            let want_pull = args["pull"].as_bool().unwrap_or(true);
+            let wait_ms = args["wait_ms"].as_u64().unwrap_or(3000);
             let (tname, ecu_addr) = resolve_table_addr(s, args)?;
             let rt = ram_snapshot_for_rom(s, want_pull, wait_ms)?;
             let entry = rt
@@ -1719,12 +1348,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             })?;
             let mut g = s.rom.lock().unwrap();
             let rs = g.as_mut().ok_or("no ROM open (use open_rom)")?;
-            let ti = find_table(
-                &rs.store.roms[rs.rom_def_idx].tables,
-                args.get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or("name required")?,
-            )?;
+            let ti = rom_table(rs, args)?;
             let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
             if t.sizex * t.sizey * t.st.size() != live.len() {
                 return Err(format!(
@@ -1743,12 +1367,19 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         "save_rom" => {
             let g = s.rom.lock().unwrap();
             let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
-            let path: std::path::PathBuf = match args.get("path").and_then(|v| v.as_str()) {
+            let path: std::path::PathBuf = match args["path"].as_str() {
                 Some(p) => p.into(),
                 None => rs.doc.path.clone().ok_or("ROM has no path; supply one")?,
             };
-            if path.to_string_lossy().to_ascii_lowercase().ends_with(".ecu-flash.bin") && path.exists() {
-                return Err("Preserve the original ECU backup. Use Save as with a new filename.".into());
+            if path
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".ecu-flash.bin")
+                && path.exists()
+            {
+                return Err(
+                    "Preserve the original ECU backup. Use Save as with a new filename.".into(),
+                );
             }
             if rs.doc.edited.is_empty() {
                 return Err("nothing edited to save".into());
@@ -1759,29 +1390,15 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         "edit_map_axis" => {
             let mut g = s.rom.lock().unwrap();
             let rs = g.as_mut().ok_or("no ROM open (use open_rom)")?;
-            let ti = find_table(
-                &rs.store.roms[rs.rom_def_idx].tables,
-                args.get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or("name required")?,
-            )?;
-            let axis_s = args
-                .get("axis")
-                .and_then(|v| v.as_str())
-                .ok_or("axis required")?;
+            let ti = rom_table(rs, args)?;
+            let axis_s = req_str(args, "axis")?;
             let is_x = match axis_s.to_ascii_lowercase().as_str() {
                 "x" => true,
                 "y" => false,
                 _ => return Err("axis must be 'x' or 'y'".into()),
             };
-            let idx = args
-                .get("index")
-                .and_then(|v| v.as_u64())
-                .ok_or("index required")? as usize;
-            let eng = args
-                .get("value")
-                .and_then(|v| v.as_f64())
-                .ok_or("value required")?;
+            let idx = req_u64(args, "index")? as usize;
+            let eng = req_f64(args, "value")?;
             let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
             let len = if is_x { t.sizex } else { t.sizey };
             if idx >= len {
@@ -1947,10 +1564,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         }
         "compare_csv_logs" => crate::log_tools::compare_csv_logs(args),
         "read_csv_log" => {
-            let p = args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .ok_or("path required")?;
+            let p = req_str(args, "path")?;
             let ld = read_log_csv(Path::new(p)).map_err(|e| e.to_string())?;
             let duration_s = ld
                 .markers
@@ -1958,24 +1572,14 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
                 .map(|m| m.time_ms)
                 .fold(ld.times_ms.last().copied().unwrap_or(0.0), f64::max)
                 / 1000.0;
-            let start_ms = args
-                .get("start_s")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0)
-                .max(0.0)
-                * 1000.0;
-            let end_ms = args
-                .get("end_s")
-                .and_then(|v| v.as_f64())
+            let start_ms = args["start_s"].as_f64().unwrap_or(0.0).max(0.0) * 1000.0;
+            let end_ms = args["end_s"]
+                .as_f64()
                 .map(|s| s * 1000.0)
                 .unwrap_or(f64::INFINITY);
-            let max_rows = args
-                .get("max_rows")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(80)
-                .clamp(1, 500) as usize;
+            let max_rows = args["max_rows"].as_u64().unwrap_or(80).clamp(1, 500) as usize;
 
-            let col_indices: Vec<usize> = match args.get("columns").and_then(|v| v.as_array()) {
+            let col_indices: Vec<usize> = match args["columns"].as_array() {
                 Some(req) if !req.is_empty() => {
                     let wanted: Vec<String> = req
                         .iter()
@@ -2073,8 +1677,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             }))
         }
         "list_vehicles" => {
-            let store =
-                Store::open(s.store_root.lock().unwrap().as_path()).map_err(|e| e.to_string())?;
+            let store = s.store()?;
             let vehicles: Vec<Value> = store
                 .list_vehicles()
                 .into_iter()
@@ -2092,12 +1695,8 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             Ok(json!({"root": store.root().display().to_string(), "vehicles": vehicles}))
         }
         "get_vehicle" => {
-            let store =
-                Store::open(s.store_root.lock().unwrap().as_path()).map_err(|e| e.to_string())?;
-            let vid = args
-                .get("vehicle_id")
-                .and_then(|v| v.as_str())
-                .ok_or("vehicle_id required")?;
+            let store = s.store()?;
+            let vid = req_str(args, "vehicle_id")?;
             let v = store
                 .get_vehicle(vid)
                 .ok_or_else(|| format!("no vehicle with id {vid}"))?;
@@ -2136,108 +1735,41 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             }))
         }
         "create_vehicle" => {
-            let store =
-                Store::open(s.store_root.lock().unwrap().as_path()).map_err(|e| e.to_string())?;
-            let make = args
-                .get("make")
-                .and_then(|v| v.as_str())
-                .ok_or("make required")?;
-            let model = args
-                .get("model")
-                .and_then(|v| v.as_str())
-                .ok_or("model required")?;
-            let year = args
-                .get("year")
-                .and_then(|v| v.as_str())
-                .ok_or("year required")?;
+            let store = s.store()?;
+            let make = req_str(args, "make")?;
+            let model = req_str(args, "model")?;
+            let year = req_str(args, "year")?;
             let mut v = store.create_vehicle(make, model, year);
-            if let Some(x) = args.get("owner").and_then(|v| v.as_str()) {
-                v.owner = x.into();
-            }
-            if let Some(x) = args.get("ecu_id").and_then(|v| v.as_str()) {
-                v.ecu_id = x.into();
-            }
-            if let Some(x) = args.get("rom_id").and_then(|v| v.as_str()) {
-                v.rom_id = x.into();
-            }
-            if let Some(x) = args.get("vin").and_then(|v| v.as_str()) {
-                v.vin = x.trim().to_ascii_uppercase();
-            }
-            if let Some(x) = args.get("mileage").and_then(|v| v.as_str()) {
-                v.mileage = x.into();
-            }
-            if let Some(x) = args.get("notes").and_then(|v| v.as_str()) {
-                v.notes = x.into();
-            }
-            if let Some(arr) = args.get("mods").and_then(|v| v.as_array()) {
-                v.mods = arr
-                    .iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect();
-            }
+            set_vehicle_fields(&mut v, args);
             let saved = store.update_vehicle(v).map_err(|e| e.to_string())?;
             Ok(
                 json!({"created": true, "id": saved.id, "make": saved.make, "model": saved.model, "year": saved.year}),
             )
         }
         "update_vehicle" => {
-            let store =
-                Store::open(s.store_root.lock().unwrap().as_path()).map_err(|e| e.to_string())?;
-            let vid = args
-                .get("vehicle_id")
-                .and_then(|v| v.as_str())
-                .ok_or("vehicle_id required")?;
+            let store = s.store()?;
+            let vid = req_str(args, "vehicle_id")?;
             let mut v = store
                 .get_vehicle(vid)
                 .ok_or_else(|| format!("no vehicle with id {vid}"))?;
-            if let Some(x) = args.get("make").and_then(|v| v.as_str()) {
+            if let Some(x) = args["make"].as_str() {
                 v.make = x.into();
             }
-            if let Some(x) = args.get("model").and_then(|v| v.as_str()) {
+            if let Some(x) = args["model"].as_str() {
                 v.model = x.into();
             }
-            if let Some(x) = args.get("year").and_then(|v| v.as_str()) {
+            if let Some(x) = args["year"].as_str() {
                 v.year = x.into();
             }
-            if let Some(x) = args.get("owner").and_then(|v| v.as_str()) {
-                v.owner = x.into();
-            }
-            if let Some(x) = args.get("ecu_id").and_then(|v| v.as_str()) {
-                v.ecu_id = x.into();
-            }
-            if let Some(x) = args.get("rom_id").and_then(|v| v.as_str()) {
-                v.rom_id = x.into();
-            }
-            if let Some(x) = args.get("vin").and_then(|v| v.as_str()) {
-                v.vin = x.trim().to_ascii_uppercase();
-            }
-            if let Some(x) = args.get("mileage").and_then(|v| v.as_str()) {
-                v.mileage = x.into();
-            }
-            if let Some(x) = args.get("notes").and_then(|v| v.as_str()) {
-                v.notes = x.into();
-            }
-            if let Some(arr) = args.get("mods").and_then(|v| v.as_array()) {
-                v.mods = arr
-                    .iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect();
-            }
+            set_vehicle_fields(&mut v, args);
             let saved = store.update_vehicle(v).map_err(|e| e.to_string())?;
             Ok(json!({"updated": true, "id": saved.id}))
         }
         "file_log_to_vehicle" => {
-            let store =
-                Store::open(s.store_root.lock().unwrap().as_path()).map_err(|e| e.to_string())?;
-            let vid = args
-                .get("vehicle_id")
-                .and_then(|v| v.as_str())
-                .ok_or("vehicle_id required")?;
-            let csv_path = args
-                .get("csv_path")
-                .and_then(|v| v.as_str())
-                .ok_or("csv_path required")?;
-            let note = args.get("note").and_then(|v| v.as_str()).unwrap_or("");
+            let store = s.store()?;
+            let vid = req_str(args, "vehicle_id")?;
+            let csv_path = req_str(args, "csv_path")?;
+            let note = args["note"].as_str().unwrap_or("");
             let status = s.worker.status.load_full();
             if store
                 .get_vehicle(vid)
@@ -2245,9 +1777,8 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             {
                 return Err("ECU-reported VIN differs from the saved vehicle".into());
             }
-            let ecu_id = args
-                .get("ecu_id")
-                .and_then(|v| v.as_str())
+            let ecu_id = args["ecu_id"]
+                .as_str()
                 .map(String::from)
                 .unwrap_or_else(|| status.ecu_id.clone());
             let entry = store
@@ -2264,25 +1795,14 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         }
         "list_logcfg_params" => {
             let def = resolve_logger_def(s, args)?;
-            let ecu_id = args
-                .get("ecu_id")
-                .and_then(|v| v.as_str())
+            let ecu_id = args["ecu_id"]
+                .as_str()
                 .map(String::from)
                 .unwrap_or_else(|| s.worker.status.load().ecu_id.clone());
             let ecu_lower = ecu_id.trim().to_ascii_lowercase();
-            let filt = args
-                .get("filter")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let inc_calc = args
-                .get("include_calc")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let inc_sw = args
-                .get("include_switches")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+            let filt = args["filter"].as_str().unwrap_or("").to_ascii_lowercase();
+            let inc_calc = args["include_calc"].as_bool().unwrap_or(true);
+            let inc_sw = args["include_switches"].as_bool().unwrap_or(true);
 
             let mut params: Vec<Value> = Vec::new();
             for p in &def.params {
@@ -2342,10 +1862,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             let opts = parse_logcfg_args(s, args)?;
             let out = build_logcfg(&def, &opts);
             if name == "save_logcfg" {
-                let path = args
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .ok_or("path required")?;
+                let path = req_str(args, "path")?;
                 std::fs::write(path, &out.text).map_err(|e| format!("write {path}: {e}"))?;
                 Ok(json!({
                     "saved": path,
@@ -2366,8 +1883,44 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
     }
 }
 
+/// Optional vehicle fields shared by create_vehicle and update_vehicle.
+fn set_vehicle_fields(v: &mut rt_core::tunestore::Vehicle, args: &Value) {
+    if let Some(x) = args["owner"].as_str() {
+        v.owner = x.into();
+    }
+    if let Some(x) = args["ecu_id"].as_str() {
+        v.ecu_id = x.into();
+    }
+    if let Some(x) = args["rom_id"].as_str() {
+        v.rom_id = x.into();
+    }
+    if let Some(x) = args["vin"].as_str() {
+        v.vin = x.trim().to_ascii_uppercase();
+    }
+    if let Some(x) = args["mileage"].as_str() {
+        v.mileage = x.into();
+    }
+    if let Some(x) = args["notes"].as_str() {
+        v.notes = x.into();
+    }
+    if let Some(arr) = args["mods"].as_array() {
+        v.mods = arr
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect();
+    }
+}
+
+/// Index of the opened ROM's table named by the call's `name` argument.
+fn rom_table(rs: &crate::hub::RomState, args: &Value) -> Result<usize, String> {
+    find_table(
+        &rs.store.roms[rs.rom_def_idx].tables,
+        req_str(args, "name")?,
+    )
+}
+
 /// case-insensitive, whitespace-tolerant table lookup by name
-fn find_table(tables: &[rt_core::maps::TableDef], q: &str) -> Result<usize, String> {
+pub(crate) fn find_table(tables: &[rt_core::maps::TableDef], q: &str) -> Result<usize, String> {
     let ql = q.trim().to_lowercase();
     tables
         .iter()
@@ -2382,7 +1935,7 @@ fn find_table(tables: &[rt_core::maps::TableDef], q: &str) -> Result<usize, Stri
 
 /// ECU flash address + byte length of a table's *cell block* (defs store
 /// file offsets; the MerpMod header needs the 24-bit flash address).
-fn ecu_cell_addr(
+pub(crate) fn ecu_cell_addr(
     rs: &crate::hub::RomState,
     t: &rt_core::maps::TableDef,
 ) -> Result<(u32, usize), String> {
@@ -2449,12 +2002,7 @@ fn required_ram_refresh_never_uses_a_cached_snapshot() {
 fn resolve_table_addr(s: &Session, args: &Value) -> Result<(String, u32), String> {
     let g = s.rom.lock().unwrap();
     let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
-    let ti = find_table(
-        &rs.store.roms[rs.rom_def_idx].tables,
-        args.get("name")
-            .and_then(|v| v.as_str())
-            .ok_or("name required")?,
-    )?;
+    let ti = rom_table(rs, args)?;
     let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
     let (ecu_addr, _) = ecu_cell_addr(rs, t)?;
     Ok((t.name.trim().to_string(), ecu_addr))
@@ -2463,7 +2011,11 @@ fn resolve_table_addr(s: &Session, args: &Value) -> Result<(String, u32), String
 /// If the table's RAM copy is live on the ECU, push the ROM doc's current
 /// cell bytes to it (edit_map_cell / revert_map_table stay in sync with a
 /// running table). Returns true when a live push was queued.
-fn maybe_live_push(s: &Session, rs: &crate::hub::RomState, t: &rt_core::maps::TableDef) -> bool {
+pub(crate) fn maybe_live_push(
+    s: &Session,
+    rs: &crate::hub::RomState,
+    t: &rt_core::maps::TableDef,
+) -> bool {
     let Ok((ecu_addr, len)) = ecu_cell_addr(rs, t) else {
         return false;
     };
@@ -2488,7 +2040,7 @@ fn maybe_live_push(s: &Session, rs: &crate::hub::RomState, t: &rt_core::maps::Ta
     }
 }
 
-fn round2(v: f64) -> f64 {
+pub(crate) fn round2(v: f64) -> f64 {
     if v.is_finite() {
         (v * 100.0).round() / 100.0
     } else {
@@ -2497,11 +2049,7 @@ fn round2(v: f64) -> f64 {
 }
 
 fn resolve_logger_def(s: &Session, args: &Value) -> Result<std::sync::Arc<LoggerDef>, String> {
-    if let Some(p) = args
-        .get("logger_xml")
-        .and_then(|v| v.as_str())
-        .filter(|p| !p.trim().is_empty())
-    {
+    if let Some(p) = args["logger_xml"].as_str().filter(|p| !p.trim().is_empty()) {
         let def = LoggerDef::load(Path::new(p)).map_err(|e| format!("load logger_xml: {e}"))?;
         return Ok(std::sync::Arc::new(def));
     }
@@ -2511,16 +2059,11 @@ fn resolve_logger_def(s: &Session, args: &Value) -> Result<std::sync::Arc<Logger
 }
 
 fn parse_logcfg_args(s: &Session, args: &Value) -> Result<LogCfgOptions, String> {
-    let ecu_id = args
-        .get("ecu_id")
-        .and_then(|v| v.as_str())
+    let ecu_id = args["ecu_id"]
+        .as_str()
         .map(String::from)
         .unwrap_or_else(|| s.worker.status.load().ecu_id.clone());
-    let protocol = match args
-        .get("protocol")
-        .and_then(|v| v.as_str())
-        .unwrap_or("ssmcan")
-    {
+    let protocol = match args["protocol"].as_str().unwrap_or("ssmcan") {
         "ssmcan" => LogCfgProtocol::SsmCan,
         "ssmk" => LogCfgProtocol::SsmK,
         other => {
@@ -2529,11 +2072,7 @@ fn parse_logcfg_args(s: &Session, args: &Value) -> Result<LogCfgOptions, String>
             ));
         }
     };
-    let trigger = match args
-        .get("trigger")
-        .and_then(|v| v.as_str())
-        .unwrap_or("defogger")
-    {
+    let trigger = match args["trigger"].as_str().unwrap_or("defogger") {
         "defogger" => LogCfgTrigger::Defogger,
         "engine_running" => LogCfgTrigger::EngineRunning,
         "always_on" => LogCfgTrigger::AlwaysOn,
@@ -2543,10 +2082,7 @@ fn parse_logcfg_args(s: &Session, args: &Value) -> Result<LogCfgOptions, String>
             ));
         }
     };
-    let arr = args
-        .get("params")
-        .and_then(|v| v.as_array())
-        .ok_or("params array required")?;
+    let arr = args["params"].as_array().ok_or("params array required")?;
     let mut selected = Vec::with_capacity(arr.len());
     for item in arr {
         let id = item
@@ -2575,18 +2111,9 @@ fn parse_logcfg_args(s: &Session, args: &Value) -> Result<LogCfgOptions, String>
         ecu_id,
         protocol,
         trigger,
-        zero_sample_count: args
-            .get("zero_sample_count")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
-        zero_time_count: args
-            .get("zero_time_count")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
-        debug_noout: args
-            .get("debug_noout")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
+        zero_sample_count: args["zero_sample_count"].as_bool().unwrap_or(true),
+        zero_time_count: args["zero_time_count"].as_bool().unwrap_or(true),
+        debug_noout: args["debug_noout"].as_bool().unwrap_or(false),
         selected,
     })
 }

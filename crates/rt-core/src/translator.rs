@@ -93,10 +93,6 @@ impl Translator {
         }
     }
 
-    pub fn param_names(&self) -> Vec<String> {
-        self.set.params.iter().map(|p| p.def.name.clone()).collect()
-    }
-
     /// Append a broadcast-fed virtual column (name/unit owned by the
     /// broadcast layout). Returns its column index. The address and
     /// dtype are placeholders: virtual columns never enter the request

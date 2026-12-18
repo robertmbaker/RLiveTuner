@@ -57,7 +57,8 @@ pub(super) struct FlashBackupPanel {
     open_saved_read: bool,
     staged_epoch: Option<u64>,
     staged_live: bool,
-    physical_connection: Option<u64>,
+    physical_connection: Option<(u64, u64)>,
+    destination_error: Option<String>,
     choice: Option<Choice>,
     kernel_filter: String,
     selection_target: Option<(u64, String, Option<&'static str>)>,
@@ -68,7 +69,7 @@ pub(super) struct FlashBackupPanel {
     physical_result: Option<Result<Value, String>>,
 
     // physical DensoCAN kernel WRITE (SPEC §14; bench, always gated)
-    write_connection: Option<u64>,
+    write_connection: Option<(u64, u64)>,
     write_image: String,
     write_sha: Option<String>,
     write_sha_pending: Option<mpsc::Receiver<String>>,
@@ -397,16 +398,46 @@ impl FlashBackupPanel {
         self.show_physical(ui, session, &status, true);
     }
 
-    pub(super) fn begin_editor_read(&mut self, session: &Session, id: &str) {
+    pub(super) fn begin_editor_read(&mut self) {
         self.physical_confirmed = false;
         self.physical_result = None;
-        let root = session.store_root.lock().unwrap().clone();
-        let time = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-        if id.bytes().all(|c| c.is_ascii_hexdigit()) && root.is_absolute() && root.is_dir() {
-            self.physical_path = root
-                .join(format!("{id}-{time}.ecu-flash.bin"))
-                .display()
-                .to_string();
+        self.physical_connection = None;
+        self.physical_path.clear();
+    }
+
+    fn refresh_destination(&mut self, session: &Session, status: &rt_core::snapshot::WorkerStatus) {
+        let target = (status.connected && status.denso_backup.is_some())
+            .then(|| (status.connection_epoch, session.vehicle_epoch()));
+        if self.physical_connection == target {
+            return;
+        }
+        self.physical_connection = target;
+        self.physical_confirmed = false;
+        self.physical_path.clear();
+        self.destination_error = None;
+        if target.is_none() {
+            return;
+        }
+        let id = &status.ecu_id;
+        if id.is_empty() || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return;
+        }
+        let dir = session.vehicle_rom_dir(status).and_then(|dir| {
+            if let Some(dir) = dir {
+                return Ok(dir);
+            }
+            let root = session.store_root.lock().unwrap().clone();
+            let dir = root.join("unfiled").join("roms");
+            std::fs::create_dir_all(&dir).and_then(|_| std::path::absolute(dir))
+                .map_err(|e| format!("Cannot prepare unfiled ROM folder: {e}"))
+        });
+        match dir {
+            Ok(dir) => {
+                let time = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+                self.physical_path = dir.join(format!("{id}-{time}.ecu-flash.bin"))
+                    .display().to_string();
+            }
+            Err(e) => self.destination_error = Some(e),
         }
     }
 
@@ -440,10 +471,7 @@ impl FlashBackupPanel {
         use std::sync::atomic::Ordering::Relaxed;
         let physical =
             (status.connected && status.denso_backup.is_some()).then_some(status.connection_epoch);
-        if physical != self.physical_connection {
-            self.physical_confirmed = false;
-            self.physical_connection = physical;
-        }
+        self.refresh_destination(session, status);
         ui.separator();
         ui.heading("Full ECU backup (physical, read-only)");
         ui.label(
@@ -454,29 +482,40 @@ impl FlashBackupPanel {
             ui.label(
                 "Not available: this connection did not complete the DensoCAN backup handshake.",
             );
+        } else if let Some(error) = &self.destination_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            if ui.button("Refresh vehicle folder").clicked() {
+                self.physical_connection = None;
+            }
         } else if let Some(profile) = self.selected_profile(status) {
             ui.add_enabled_ui(
                 self.physical_pending.is_none() && self.write_pending.is_none() && !status.running,
                 |ui| {
                     ui.horizontal(|ui| {
+                        let current = std::path::Path::new(&self.physical_path);
                         if ui.button("Choose destination…").clicked()
                             && let Some(path) = rfd::FileDialog::new()
-                                .set_file_name("ecu.ecu-flash.bin")
+                                .set_directory(current.parent().unwrap_or(std::path::Path::new(".")))
+                                .set_file_name(current.file_name()
+                                    .and_then(|name| name.to_str()).unwrap_or("ecu.ecu-flash.bin"))
                                 .save_file()
                         {
                             if let Some(path) = path.to_str() {
                                 self.physical_path = path.to_owned();
+                                self.physical_confirmed = false;
                             } else {
                                 self.physical_result =
                                     Some(Err("Choose a backup path representable as text.".into()));
                             }
                         }
                     });
-                    ui.add(
+                    if ui.add(
                         egui::TextEdit::singleline(&mut self.physical_path)
                             .desired_width(f32::INFINITY)
                             .hint_text("Absolute path ending in .ecu-flash.bin"),
-                    );
+                    ).changed() {
+                        self.physical_confirmed = false;
+                    }
                     ui.checkbox(
                         &mut self.physical_confirmed,
                         "Bench ECU only. Logging is stopped. I will keep power connected until the read finishes, then cycle the ignition and reconnect.",
@@ -557,6 +596,12 @@ impl FlashBackupPanel {
                     report["profile"].as_str().unwrap_or_default()
                 ));
                 ui.label(report["path"].as_str().unwrap_or_default());
+                if let Some(path) = report["archive_path"].as_str() {
+                    ui.label(format!("Vehicle copy: {path}"));
+                }
+                if let Some(error) = report["archive_error"].as_str() {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
                 ui.monospace(format!(
                     "SHA-256: {}",
                     report["sha256"].as_str().unwrap_or_default()
@@ -593,7 +638,7 @@ impl FlashBackupPanel {
         let writable = self
             .selected_profile(status)
             .is_some_and(|p| p.spec().writable);
-        let write_connection = writable.then_some(status.connection_epoch);
+        let write_connection = writable.then(|| (status.connection_epoch, session.vehicle_epoch()));
         if write_connection != self.write_connection {
             self.write_confirmed = false;
             self.write_connection = write_connection;
@@ -830,13 +875,8 @@ impl FlashBackupPanel {
         self.write_sha = None;
         self.write_sha_pending = Some(rx);
         std::thread::spawn(move || {
-            use sha2::{Digest, Sha256};
             if let Ok(bytes) = std::fs::read(path) {
-                let sha = Sha256::digest(&bytes)
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                let _ = tx.send(sha);
+                let _ = tx.send(rt_core::sha256_hex(&bytes));
             }
         });
     }
@@ -900,6 +940,60 @@ impl FlashBackupPanel {
 #[cfg(test)]
 mod kernel_tests {
     use super::*;
+
+    #[test]
+    fn read_destination_tracks_vehicle_store_and_identity() {
+        use rt_core::{snapshot::{VehicleInfo, WorkerStatus}, tunestore::Store};
+        use std::path::Path;
+        let root = std::env::temp_dir().join(format!("rt-read-dir-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let session = Session::start(30, None);
+        *session.store_root.lock().unwrap() = root.clone();
+        let mut panel = FlashBackupPanel::default();
+        let mut status = WorkerStatus {
+            connected: true,
+            ecu_id: "52125A5007".into(),
+            denso_backup: Some(BackupProfile::NAME_SH7058),
+            ..Default::default()
+        };
+        let a = store.create_vehicle("Subaru", "Legacy", "2008");
+        let mut b = store.create_vehicle("Subaru", "Legacy", "2008");
+        b.ecu_id = status.ecu_id.clone();
+        b.vin = "12345678901234567".into();
+        let b = store.update_vehicle(b).unwrap();
+        for id in [&a.id, &b.id] {
+            session.set_dtc_vehicle(Some(id));
+            panel.refresh_destination(&session, &status);
+            let dir = root.join("vehicles").join(id).join("roms");
+            assert_eq!(Path::new(&panel.physical_path).parent(), Some(dir.as_path()));
+            assert!(panel.physical_path.ends_with(".ecu-flash.bin"));
+            assert!(!panel.physical_confirmed);
+            panel.physical_confirmed = true;
+            panel.physical_path = "custom".into();
+            panel.refresh_destination(&session, &status);
+            assert_eq!(panel.physical_path, "custom");
+        }
+        status.vehicle_info = Some(VehicleInfo {
+            vin: Ok("12345678901234568".into()),
+            calibration_ids: vec![], cvns: vec![],
+        });
+        status.connection_epoch += 1;
+        panel.refresh_destination(&session, &status);
+        assert!(panel.destination_error.as_ref().unwrap().contains("VIN"));
+        assert!(panel.physical_path.is_empty());
+        status.vehicle_info = None;
+        status.ecu_id = "52125A5008".into();
+        assert!(session.vehicle_rom_dir(&status).unwrap_err().contains("ECU ID"));
+        session.set_dtc_vehicle(None);
+        panel.refresh_destination(&session, &status);
+        assert!(Path::new(&panel.physical_path).starts_with(root.join("unfiled/roms")));
+        session.set_dtc_vehicle(Some("../other"));
+        assert!(session.vehicle_rom_dir(&status).is_err());
+        session.set_dtc_vehicle(Some(&a.id));
+        *session.store_root.lock().unwrap() = root.join("other");
+        assert!(session.vehicle_rom_dir(&status).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn selection_requires_current_target_and_fresh_confirmations() {

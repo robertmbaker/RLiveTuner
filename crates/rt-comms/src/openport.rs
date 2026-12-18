@@ -713,16 +713,6 @@ impl<T: OpenportTransport> AtEngine<T> {
             .map(|_| ())
     }
 
-    /// `arg<p> <param> <val> <seq>`
-    pub fn get_config(
-        &mut self,
-        proto: u8,
-        param: u32,
-    ) -> std::result::Result<Option<u32>, AtError> {
-        let r = self.cmd(&format!("atg{proto} {param}"), None, 5000)?;
-        Ok(r.split_whitespace().nth(2).and_then(|s| s.parse().ok()))
-    }
-
     /// `atf<p> <type> <txflags> <msg_len> <seq>` + payload of whole
     /// `msg_len`-byte messages (mask, pattern, [flow] big-endian CAN ids
     /// for a FLOW_CONTROL_FILTER); `msg_len` is the length of ONE

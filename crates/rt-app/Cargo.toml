@@ -5,23 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-arc-swap.workspace = true
 chrono = "0.4.45"
 crossbeam-channel.workspace = true
 eframe = "0.37.0"
 egui = "0.37.0"
-egui_extras = "0.37.0"
 env_logger.workspace = true
 log.workspace = true
 rfd = "0.15"
 rt-agent.workspace = true
 rt-comms.workspace = true
 rt-core.workspace = true
-rtrb.workspace = true
-sha2 = "0.11.1"
-serde.workspace = true
 serde_json.workspace = true
-toml = "1.1.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }

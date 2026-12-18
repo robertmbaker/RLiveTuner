@@ -27,8 +27,8 @@ use rt_comms::ssm_can::denso_write::{
 };
 use rt_comms::worker::WorkerCommand;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
+use crate::args::{dry_run, flash_target};
 use crate::hub::PublishedBackup;
 use crate::hub::Session;
 
@@ -51,9 +51,7 @@ fn load_image(path: &Path, expected_len: usize) -> Result<(Vec<u8>, String), Str
         ));
     }
     let image = fs::read(path).map_err(|e| format!("read image: {e}"))?;
-    let mut h = Sha256::new();
-    h.update(&image);
-    let sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let sha = rt_core::sha256_hex(&image);
     Ok((image, sha))
 }
 
@@ -142,6 +140,9 @@ fn run_write(
     image_sha: &str,
     backup_note: Option<String>,
 ) -> Result<Value, String> {
+    // Pin the destination before entering the kernel. The operator may
+    // switch vehicles while the worker is still writing or verifying.
+    let evidence_dir = evidence_directory(s)?;
     // SPEC §14.3 quad checksum gate. An edited ROM whose edits broke
     // the quad is REPAIRED IN MEMORY by default (`fix_checksum`, the
     // default): the ECU application rejects a bad-checksum cal, and
@@ -153,12 +154,13 @@ fn run_write(
     // hard refusal.
     let mut image = image;
     let mut repair: Option<(u32, u32)> = None;
+    let mut written_sha = image_sha.to_string();
     match a2tb_quad_checksum(&image) {
         None => return Err("image too small for the profile checksum rule".into()),
         Some((true, _, _)) => {}
         Some((false, stored, required)) => {
             if !fix_checksum {
-                record_evidence(s, &json!({"gate":"checksum","ok":false,"image_sha256":image_sha,
+                record_evidence(&evidence_dir, &json!({"gate":"checksum","ok":false,"image_sha256":image_sha,
                     "checksum_stored":format!("{stored:08X}"),"checksum_required":format!("{required:08X}")}));
                 return Err(format!(
                     "image quad checksum does not close: stored {stored:08X}, required {required:08X}; refusing to write (pass fix_checksum=true for in-memory correction)"
@@ -167,26 +169,17 @@ fn run_write(
             if a2tb_fix_quad_checksum(&mut image).is_none() {
                 return Err("internal: checksum repair reported no progress on a broken quad".into());
             }
-            let mut h = Sha256::new();
-            h.update(&image);
-            let repaired_sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            record_evidence(s, &json!({"gate":"checksum","ok":true,"repaired":true,
-                "source_image_sha256":image_sha,"written_image_sha256":repaired_sha,
+            written_sha = rt_core::sha256_hex(&image);
+            record_evidence(&evidence_dir, &json!({"gate":"checksum","ok":true,"repaired":true,
+                "source_image_sha256":image_sha,"written_image_sha256":written_sha,
                 "checksum_stored":format!("{stored:08X}"),"checksum_required":format!("{required:08X}")}));
             log::warn!(
                 "flash write: edited image quad checksum REPAIRED in memory \
-                 {stored:08X} -> {required:08X}; source {image_sha}, bytes written {repaired_sha}"
+                 {stored:08X} -> {required:08X}; source {image_sha}, bytes written {written_sha}"
             );
             repair = Some((stored, required));
         }
     }
-    let written_sha = if repair.is_some() {
-        let mut h = Sha256::new();
-        h.update(&image);
-        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-    } else {
-        image_sha.to_string()
-    };
     let progress = Arc::new(WriteProgress::default());
     *s.denso_write_progress.lock().unwrap() = Some(progress.clone());
     let started = Instant::now();
@@ -209,7 +202,7 @@ fn run_write(
         Ok(Ok(rep)) => rep,
         Ok(Err(e)) => {
             let msg = e.to_string();
-            record_evidence(s, &json!({
+            record_evidence(&evidence_dir, &json!({
                 "gate":"complete","ok":false,"image_sha256":written_sha,"source_image_sha256":image_sha,
                 "dry_run":dry_run,
                 "seconds":started.elapsed().as_secs_f64(),"error":msg,
@@ -221,7 +214,7 @@ fn run_write(
             let msg = format!(
                 "flash write did not complete: {e}; the kernel stays resident — do NOT power-cycle before checking bus state"
             );
-            record_evidence(s, &json!({
+            record_evidence(&evidence_dir, &json!({
                 "gate":"complete","ok":false,"image_sha256":written_sha,"source_image_sha256":image_sha,
                 "dry_run":dry_run,
                 "seconds":started.elapsed().as_secs_f64(),"error":msg,
@@ -234,7 +227,7 @@ fn run_write(
         let msg =
             "Resident readback hash missing or different from corrected image; do NOT power-cycle";
         record_evidence(
-            s,
+            &evidence_dir,
             &json!({"gate":"readback","ok":false,"image_sha256":written_sha,"readback_sha256":readback,"error":msg}),
         );
         return Err(msg.into());
@@ -260,7 +253,7 @@ fn run_write(
         })
         .collect();
     record_evidence(
-        s,
+        &evidence_dir,
         &json!({
             "gate":"complete","ok":true,"image_sha256":written_sha,"source_image_sha256":image_sha,
             "dry_run":dry_run,
@@ -302,25 +295,28 @@ fn run_write(
     }))
 }
 
-/// Evidence trail (SPEC §14.5): one JSON file per write attempt under
-/// `<store_root>/flash-write-evidence/`, never overwritten.
-fn record_evidence(s: &Session, record: &Value) {
-    let dir = {
-        let root = s.store_root.lock().unwrap().clone();
-        root.join("flash-write-evidence")
-    };
+fn evidence_directory(s: &Session) -> Result<PathBuf, String> {
+    let root = s.vehicle_artifact_root(&s.worker.status.load())?
+        .unwrap_or_else(|| s.store_root.lock().unwrap().join("unfiled"));
+    Ok(root.join("flash-write-evidence"))
+}
+
+/// One JSON file per write attempt, never overwritten.
+fn record_evidence(dir: &Path, record: &Value) {
     let ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let path = dir.join(format!("write-{ns}.json"));
-    let _ = fs::create_dir_all(&dir);
-    match fs::OpenOptions::new().create_new(true).write(true).open(&path) {
-        Ok(mut f) => {
-            use std::io::Write;
-            let _ = f.write_all(record.to_string().as_bytes());
-            log::info!("flash write evidence recorded: {}", path.display());
-        }
+    let save = || -> std::io::Result<()> {
+        use std::io::Write;
+        fs::create_dir_all(dir)?;
+        let mut file = fs::File::create_new(&path)?;
+        file.write_all(record.to_string().as_bytes())?;
+        file.sync_all()
+    };
+    match save() {
+        Ok(()) => log::info!("flash write evidence recorded: {}", path.display()),
         Err(e) => log::warn!("flash write evidence {} not recorded: {e}", path.display()),
     }
 }
@@ -334,20 +330,12 @@ pub(crate) fn execute(s: &Session, args: &Value) -> Result<Value, String> {
             return Err(format!("{k} is required"));
         }
     }
-    if let Some(d) = fields.get("dry_run") && !d.is_boolean() {
-        return Err("dry_run must be a boolean when present".into());
-    }
-    let dry_run = fields.get("dry_run").map(|v| v.as_bool().unwrap()).unwrap_or(true);
+    let dry_run = dry_run(args)?;
     let profile = match args["profile"].as_str() {
         Some(BackupProfile::NAME_SH7058) => BackupProfile::Sh7058DensoCan1MiB,
         _ => return Err(format!("explicitly select the {} profile", BackupProfile::NAME_SH7058)),
     };
-    let expected_ecu_id = args["expected_ecu_id"]
-        .as_str()
-        .ok_or("expected_ecu_id is required")?;
-    let connection_epoch = args["connection_epoch"]
-        .as_u64()
-        .ok_or("connection_epoch is required")?;
+    let (expected_ecu_id, connection_epoch) = flash_target(args)?;
     let (gated_profile, epoch, backup_record) = gates(s, expected_ecu_id, connection_epoch)?;
     if gated_profile != profile {
         return Err(format!(
@@ -409,17 +397,8 @@ pub(crate) fn execute_restore(s: &Session, args: &Value) -> Result<Value, String
     let fields = args
         .as_object()
         .ok_or("expected an object of tool arguments")?;
-    for k in ["expected_ecu_id", "connection_epoch"] {
-        if !fields.contains_key(k) {
-            return Err(format!("{k} is required"));
-        }
-    }
-    if let Some(d) = fields.get("dry_run") && !d.is_boolean() {
-        return Err("dry_run must be a boolean when present".into());
-    }
-    let dry_run = fields.get("dry_run").map(|v| v.as_bool().unwrap()).unwrap_or(true);
-    let expected_ecu_id = args["expected_ecu_id"].as_str().unwrap_or("");
-    let connection_epoch = args["connection_epoch"].as_u64().unwrap_or(0);
+    let dry_run = dry_run(args)?;
+    let (expected_ecu_id, connection_epoch) = flash_target(args)?;
     let (profile, _epoch, backup_record) = gates(s, expected_ecu_id, connection_epoch)?;
     let backup_record = backup_record.ok_or(
         "backup gate: restore_ecu_flash writes a recorded backup — run backup_ecu_flash first (SPEC §14.3)",
@@ -458,6 +437,25 @@ pub(crate) fn execute_restore(s: &Session, args: &Value) -> Result<Value, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evidence_stays_with_the_vehicle_selected_at_start() {
+        let root = std::env::temp_dir().join(format!("rt-evidence-{}", std::process::id()));
+        let store = rt_core::tunestore::Store::open(&root).unwrap();
+        let a = store.create_vehicle("Subaru", "Legacy", "2008");
+        let b = store.create_vehicle("Subaru", "Legacy", "2008");
+        let s = Session::start(30, None);
+        *s.store_root.lock().unwrap() = root.clone();
+        assert_eq!(evidence_directory(&s).unwrap(), root.join("unfiled/flash-write-evidence"));
+        s.set_dtc_vehicle(Some(&a.id));
+        let dir = evidence_directory(&s).unwrap();
+        s.set_dtc_vehicle(Some(&b.id));
+        record_evidence(&dir, &json!({"dry_run": true}));
+        assert_eq!(dir, root.join("vehicles").join(&a.id).join("flash-write-evidence"));
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        assert!(!evidence_directory(&s).unwrap().exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn restore_args_require_identity_and_epoch() {

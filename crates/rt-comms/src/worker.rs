@@ -456,11 +456,7 @@ fn spawn_worker_inner(
     let (cmd_tx, cmd_rx) = bounded::<WorkerCommand>(64);
     let latest = Arc::new(ArcSwap::from_pointee(ParamSnapshot::default()));
     let status = Arc::new(ArcSwap::from_pointee(WorkerStatus::default()));
-    let ramtune = Arc::new(ArcSwap::from_pointee(RamTuneSnapshot {
-        window_start: DEFAULT_START_ADDR,
-        window_end: DEFAULT_END_ADDR,
-        ..Default::default()
-    }));
+    let ramtune = Arc::new(ArcSwap::from_pointee(empty_ramtune()));
     let shutdown = Arc::new(AtomicBool::new(false));
 
     let latest_c = latest.clone();
@@ -592,6 +588,55 @@ fn probe_merpmod(client: &mut SsmCan, st: &mut WorkerStatus, cal: Option<&str>) 
     });
     for row in &catalog(st, &RamTuneSnapshot::default())[2..] {
         log::info!("MerpMod {}: {} ({})", row.id, row.status.label(), row.evidence);
+    }
+}
+
+/// Everything the identified ECU and its adapter support.
+fn record_identity(st: &mut WorkerStatus, client: &mut SsmCan) {
+    st.ecu_id = client.ecu_id.clone().unwrap_or_default();
+    st.simulated_diagnostics = client.diagnostic_fixture().is_some();
+    st.obd_candidate = client.obd_candidate();
+    st.mock_flash_backup = client.supports_mock_flash();
+    st.denso_backup = client.denso_backup_profile().map(|s| s.name);
+}
+
+/// Forget everything learned about the previous adapter and its ECU.
+fn clear_link(st: &mut WorkerStatus) {
+    st.connected = false;
+    st.ecu_id.clear();
+    st.vehicle_info = None;
+    st.simulated_diagnostics = false;
+    st.obd_candidate = false;
+    st.mock_flash_backup = false;
+    st.denso_backup = None;
+    st.security_unlocked = false;
+    st.merpmod = Default::default();
+    st.push_hz = 0.0;
+}
+
+/// A flash kernel suspends the SSM application and its RAM. Whatever the
+/// outcome, drop app-level session state and re-probe the link: the ECU may
+/// stay in kernel mode until power-cycled. The caller resets RAM tuning.
+fn after_kernel(client: Option<&mut SsmCan>, st: &mut WorkerStatus, action: &str) {
+    st.merpmod = Default::default();
+    st.security_unlocked = false;
+    let Some(client) = client else { return };
+    match client.ecu_init() {
+        Ok(_) => {
+            if client.ecu_id.as_ref() != Some(&st.ecu_id) {
+                st.vehicle_info = None;
+            }
+            record_identity(st, client);
+        }
+        Err(e) => {
+            client.ecu_id = None;
+            st.ecu_id.clear();
+            st.vehicle_info = None;
+            st.denso_backup = None;
+            log::warn!(
+                "ECU unresponsive after flash {action} ({e}); if it is still in kernel mode, power-cycle the ECU (ignition off, then on) to start the application"
+            );
+        }
     }
 }
 
@@ -885,11 +930,7 @@ fn run_worker(
     // MerpMod RAM live-tune engine (created lazily on first command)
     let mut lt: Option<MerpModLiveTune> = None;
     let mut lt_names: BTreeMap<u32, String> = BTreeMap::new();
-    let mut rt = RamTuneSnapshot {
-        window_start: DEFAULT_START_ADDR,
-        window_end: DEFAULT_END_ADDR,
-        ..Default::default()
-    };
+    let mut rt = empty_ramtune();
     let mut push_rx = false;
     let mut last_a8: Option<SampleFrame> = None;
     let mut external = crate::wideband::Columns::new(analysis);
@@ -1054,10 +1095,7 @@ fn run_worker(
                     // (SPEC §14.3): only a SUCCESSFUL full read on the
                     // current epoch satisfies the fresh-backup gate.
                     if profile.spec().writable && let Ok(img) = &result {
-                        use sha2::{Digest, Sha256};
-                        let mut h = Sha256::new();
-                        h.update(img);
-                        let sha: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                        let sha = rt_core::sha256_hex(img);
                         log::info!(
                             "denso backup complete: {} bytes sha256 {sha}",
                             img.len()
@@ -1072,35 +1110,9 @@ fn run_worker(
                                 .unwrap_or(0),
                         });
                     }
-                    st.merpmod = Default::default();
-                    // the kernel suspends the SSM application and its RAM;
-                    // whatever the outcome, drop app-level session state and
-                    // re-probe the link (the ECU may still be in kernel mode
-                    // until power-cycled)
                     ramtune_invalidate(&mut lt, &mut lt_names, &mut rt, None);
                     ramtune_store.store(Arc::new(rt.clone()));
-                    st.security_unlocked = false;
-                    if let Some(c) = client.as_mut() {
-                        match c.ecu_init() {
-                            Ok(_) => {
-                                if c.ecu_id.as_ref() != Some(&st.ecu_id) {
-                                    st.vehicle_info = None;
-                                }
-                                st.ecu_id = c.ecu_id.clone().unwrap_or_default();
-                                st.mock_flash_backup = c.supports_mock_flash();
-                                st.denso_backup = c.denso_backup_profile().map(|s| s.name);
-                            }
-                            Err(e) => {
-                                c.ecu_id = None;
-                                st.ecu_id.clear();
-                                st.vehicle_info = None;
-                                st.denso_backup = None;
-                                log::warn!(
-                                    "ECU unresponsive after flash backup ({e}); if it is still in kernel mode, power-cycle the ECU (ignition off, then on) to restore the application"
-                                );
-                            }
-                        }
-                    }
+                    after_kernel(client.as_mut(), &mut st, "backup");
                     let _ = reply.send(result);
                 }
                 WorkerCommand::FlashEcuImage {
@@ -1177,33 +1189,9 @@ fn run_worker(
                         ),
                         Err(e) => log::error!("denso write attempt failed: {e}"),
                     }
-                    // Same post-kernel teardown as backup: the kernel
-                    // (old or rewritten app) decides what ecu_init sees.
-                    st.merpmod = Default::default();
                     ramtune_invalidate(&mut lt, &mut lt_names, &mut rt, None);
                     ramtune_store.store(Arc::new(rt.clone()));
-                    st.security_unlocked = false;
-                    if let Some(c) = client.as_mut() {
-                        match c.ecu_init() {
-                            Ok(_) => {
-                                if c.ecu_id.as_ref() != Some(&st.ecu_id) {
-                                    st.vehicle_info = None;
-                                }
-                                st.ecu_id = c.ecu_id.clone().unwrap_or_default();
-                                st.mock_flash_backup = c.supports_mock_flash();
-                                st.denso_backup = c.denso_backup_profile().map(|s| s.name);
-                            }
-                            Err(e) => {
-                                c.ecu_id = None;
-                                st.ecu_id.clear();
-                                st.vehicle_info = None;
-                                st.denso_backup = None;
-                                log::warn!(
-                                    "ECU unresponsive after flash write ({e}); if it is still in kernel mode, power-cycle the ECU (ignition off, then on) to start the written application"
-                                );
-                            }
-                        }
-                    }
+                    after_kernel(client.as_mut(), &mut st, "write");
                     let _ = reply.send(result);
                 }
                 WorkerCommand::ReadFlashSpans {
@@ -1530,37 +1518,33 @@ fn run_worker(
                         RtOp::PatchCells { rom_addr, patches },
                     );
                 }
-                WorkerCommand::Connect { phy, label } => {
+                cmd @ (WorkerCommand::Connect { .. } | WorkerCommand::Disconnect) => {
+                    // one adapter at a time: either way the old PHY is
+                    // dropped (cable closed) and everything learned from
+                    // it (security, ecu id, RAM-tune window) is stale
                     gauges.lock().unwrap().clear();
                     marker_tracker.reset(&markers);
                     markers.switches.store(Arc::default());
-                    // one adapter at a time: attaching replaces (drops)
-                    // whatever was connected; any ECU state from the old
-                    // PHY (security, ecu id, RAM-tune window) is stale
                     push2.reset();
                     push_rx = false;
                     push2_rate_win = None;
-                    st.push_hz = 0.0;
                     last_a8 = None;
-                    client = Some(SsmCan::new(phy, Endpoint::Ecu));
-                    st.interface = label.clone();
-                    st.connected = false;
-                    st.vehicle_info = None;
-                    st.simulated_diagnostics = false;
-                    st.obd_candidate = false;
-                    st.mock_flash_backup = false;
-                    st.denso_backup = None;
-                    st.security_unlocked = false;
-                    st.ecu_id.clear();
+                    consecutive_timeouts = 0;
+                    clear_link(&mut st);
                     lt = None;
                     lt_names.clear();
-                    rt = RamTuneSnapshot {
-                        window_start: DEFAULT_START_ADDR,
-                        window_end: DEFAULT_END_ADDR,
-                        ..Default::default()
-                    };
+                    rt = empty_ramtune();
                     ramtune_store.store(Arc::new(rt.clone()));
-                    consecutive_timeouts = 0;
+
+                    let WorkerCommand::Connect { phy, label } = cmd else {
+                        client = None;
+                        st.interface.clear();
+                        st.state = if running { "NO_ADAPTER" } else { "STOPPED" };
+                        log::info!("adapter disconnected");
+                        continue;
+                    };
+                    client = Some(SsmCan::new(phy, Endpoint::Ecu));
+                    st.interface = label.clone();
                     // connecting IS the link-up gesture: establish the
                     // session now so the UI shows connected without
                     // also needing Start (logging stays a separate act)
@@ -1572,11 +1556,7 @@ fn run_worker(
                                 {
                                     last_identify = Some(Instant::now());
                                 }
-                                st.ecu_id = c.ecu_id.clone().unwrap_or_default();
-                                st.simulated_diagnostics = c.diagnostic_fixture().is_some();
-                                st.obd_candidate = c.obd_candidate();
-                                st.mock_flash_backup = c.supports_mock_flash();
-                                st.denso_backup = c.denso_backup_profile().map(|s| s.name);
+                                record_identity(&mut st, c);
                                 let ecu = st.ecu_id.clone();
                                 let cal = connection_cal(c, &ecu);
                                 st.vehicle_info = c.vehicle_info();
@@ -1602,39 +1582,6 @@ fn run_worker(
                         "CONNECT_RETRY"
                     };
                     log::info!("adapter connected: {label}");
-                }
-                WorkerCommand::Disconnect => {
-                    gauges.lock().unwrap().clear();
-                    marker_tracker.reset(&markers);
-                    markers.switches.store(Arc::default());
-                    // detach fully: the PHY is dropped (cable closed),
-                    // no path to a bus remains while disconnected
-                    push2.reset();
-                    push_rx = false;
-                    push2_rate_win = None;
-                    st.push_hz = 0.0;
-                    last_a8 = None;
-                    client = None;
-                    st.connected = false;
-                    st.vehicle_info = None;
-                    st.simulated_diagnostics = false;
-                    st.obd_candidate = false;
-                    st.mock_flash_backup = false;
-                    st.denso_backup = None;
-                    st.security_unlocked = false;
-                    st.ecu_id.clear();
-                    st.interface = String::new();
-                    lt = None;
-                    lt_names.clear();
-                    rt = RamTuneSnapshot {
-                        window_start: DEFAULT_START_ADDR,
-                        window_end: DEFAULT_END_ADDR,
-                        ..Default::default()
-                    };
-                    ramtune_store.store(Arc::new(rt.clone()));
-                    consecutive_timeouts = 0;
-                    st.state = if running { "NO_ADAPTER" } else { "STOPPED" };
-                    log::info!("adapter disconnected");
                 }
                 WorkerCommand::Shutdown => {
                     gauges.lock().unwrap().clear();
@@ -1681,11 +1628,7 @@ fn run_worker(
                             {
                                 last_identify = Some(Instant::now());
                             }
-                            st.ecu_id = client.ecu_id.clone().unwrap_or_default();
-                            st.simulated_diagnostics = client.diagnostic_fixture().is_some();
-                            st.obd_candidate = client.obd_candidate();
-                            st.mock_flash_backup = client.supports_mock_flash();
-                            st.denso_backup = client.denso_backup_profile().map(|s| s.name);
+                            record_identity(&mut st, client);
                             st.state = "LOGGING";
                             consecutive_timeouts = 0;
                             let ecu = st.ecu_id.clone();
@@ -2149,6 +2092,15 @@ fn ramtune_window(client: &mut SsmCan) -> Result<(u32, u32)> {
     Ok(bounds)
 }
 
+/// Nothing probed yet, with the default window.
+fn empty_ramtune() -> RamTuneSnapshot {
+    RamTuneSnapshot {
+        window_start: DEFAULT_START_ADDR,
+        window_end: DEFAULT_END_ADDR,
+        ..Default::default()
+    }
+}
+
 fn ramtune_invalidate(
     lt: &mut Option<MerpModLiveTune>,
     names: &mut BTreeMap<u32, String>,
@@ -2190,12 +2142,8 @@ fn ramtune_handle(
             Ok(_) => {
                 st.connected = true;
                 st.connection_epoch += 1;
-                st.ecu_id = client.ecu_id.clone().unwrap_or_default();
+                record_identity(st, client);
                 st.vehicle_info = client.vehicle_info();
-                st.simulated_diagnostics = client.diagnostic_fixture().is_some();
-                st.obd_candidate = client.obd_candidate();
-                st.mock_flash_backup = client.supports_mock_flash();
-                st.denso_backup = client.denso_backup_profile().map(|s| s.name);
                 if st.ecu_id == "52125A5007" && !st.simulated_diagnostics {
                     let cal = client.read_consecutive(0x2000, 8).ok();
                     probe_merpmod(client, st, cal.as_deref().and_then(|b| std::str::from_utf8(b).ok()));
@@ -2673,6 +2621,34 @@ mod tests {
     use crate::ecusim::EcuSim;
     use crate::mockphy::MockCanPhy;
     use rt_core::defs::builtin_param_set;
+
+    #[test]
+    fn clearing_the_link_forgets_every_ecu_specific_field() {
+        let mut st = WorkerStatus {
+            connected: true,
+            ecu_id: "52125A5007".into(),
+            connection_epoch: 3,
+            simulated_diagnostics: true,
+            obd_candidate: true,
+            mock_flash_backup: true,
+            denso_backup: Some("profile"),
+            security_unlocked: true,
+            push_hz: 100.0,
+            ..Default::default()
+        };
+        let probe = rt_core::patch_catalog::MerpModProbe::read(&st, Some("A2TBAM16"), |a| {
+            Some(vec![0; a.len()])
+        });
+        assert_ne!(probe, Default::default());
+        st.merpmod = probe;
+        clear_link(&mut st);
+        assert!(!st.connected && st.ecu_id.is_empty() && st.vehicle_info.is_none());
+        assert!(!st.simulated_diagnostics && !st.obd_candidate && !st.mock_flash_backup);
+        assert!(st.denso_backup.is_none() && !st.security_unlocked && st.push_hz == 0.0);
+        assert_eq!(st.merpmod, Default::default());
+        // the epoch only moves forward, so old confirmations stay invalid
+        assert_eq!(st.connection_epoch, 3);
+    }
 
     #[test]
     fn marker_rows_do_not_interrupt_the_numeric_series() {

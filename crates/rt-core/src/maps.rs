@@ -42,7 +42,8 @@ pub enum ST {
 impl ST {
     pub fn parse(s: &str) -> Option<ST> {
         Some(match s.trim().to_ascii_lowercase().as_str() {
-            "uint8" | "int8" => ST::U8,
+            "uint8" => ST::U8,
+            "int8" => ST::I8,
             "uint16" => ST::U16,
             "uint32" => ST::U32,
             "int16" => ST::I16,
@@ -83,35 +84,28 @@ impl ST {
         }
     }
 
+    /// Integers round to nearest and stop at the storage type's limits.
     pub fn encode(self, v: f64, e: Endian) -> Vec<u8> {
-        match self {
-            ST::F32 => match e {
-                Endian::Big => (v as f32).to_be_bytes().to_vec(),
-                Endian::Little => (v as f32).to_le_bytes().to_vec(),
-            },
-            _ => {
-                let iv = v.round() as i64;
-                match self {
-                    ST::U8 => vec![iv.clamp(0, 255) as u8],
-                    ST::I8 => vec![(iv.clamp(-128, 127) as i8) as u8],
-                    ST::U16 | ST::I16 => {
-                        let u = (iv as i16) as u16;
-                        match e {
-                            Endian::Big => u.to_be_bytes().to_vec(),
-                            Endian::Little => u.to_le_bytes().to_vec(),
-                        }
-                    }
-                    ST::U32 | ST::I32 => {
-                        let u = (iv as i32) as u32;
-                        match e {
-                            Endian::Big => u.to_be_bytes().to_vec(),
-                            Endian::Little => u.to_le_bytes().to_vec(),
-                        }
-                    }
-                    ST::F32 => unreachable!(),
-                }
+        let (lo, hi) = match self {
+            ST::F32 => {
+                return match e {
+                    Endian::Big => (v as f32).to_be_bytes().to_vec(),
+                    Endian::Little => (v as f32).to_le_bytes().to_vec(),
+                };
             }
+            ST::U8 => (0, u8::MAX as i64),
+            ST::U16 => (0, u16::MAX as i64),
+            ST::U32 => (0, u32::MAX as i64),
+            ST::I8 => (i8::MIN as i64, i8::MAX as i64),
+            ST::I16 => (i16::MIN as i64, i16::MAX as i64),
+            ST::I32 => (i32::MIN as i64, i32::MAX as i64),
+        };
+        let bytes = (v.round() as i64).clamp(lo, hi).to_be_bytes();
+        let mut out = bytes[bytes.len() - self.size()..].to_vec();
+        if e == Endian::Little {
+            out.reverse();
         }
+        out
     }
 }
 
@@ -1863,18 +1857,6 @@ impl RomDoc {
             None => false,
         }
     }
-
-    pub fn axis_edited(&self, def: &TableDef, is_x: bool, idx: usize) -> bool {
-        let Some(ax) = (if is_x { def.x.as_ref() } else { def.y.as_ref() }) else {
-            return false;
-        };
-        match ax.addr {
-            Some(a) => self
-                .edited
-                .contains(&(a + idx as u32 * ax.st.size() as u32)),
-            None => false,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1896,6 +1878,43 @@ mod tests {
             for e in [Endian::Big, Endian::Little] {
                 let b = st.encode(v, e);
                 assert!((st.decode(&b, e) - v).abs() < 1e-3, "{st:?} {e:?} {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn declared_storage_types_keep_their_sign() {
+        for (name, negative) in [
+            ("uint8", 255.0),
+            ("int8", -1.0),
+            ("uint16", 65535.0),
+            ("int16", -1.0),
+            ("uint32", u32::MAX as f64),
+            ("int32", -1.0),
+        ] {
+            let st = ST::parse(name).unwrap();
+            assert_eq!(st.decode(&[0xFF; 4], Endian::Big), negative, "{name}");
+        }
+        assert_eq!(ST::parse("int8").unwrap().encode(-10.0, Endian::Big), [0xF6]);
+    }
+
+    #[test]
+    fn integer_encoding_saturates_at_the_storage_limits() {
+        for (st, lo, hi) in [
+            (ST::U8, 0.0, 255.0),
+            (ST::I8, -128.0, 127.0),
+            (ST::U16, 0.0, 65535.0),
+            (ST::I16, -32768.0, 32767.0),
+            (ST::U32, 0.0, u32::MAX as f64),
+            (ST::I32, i32::MIN as f64, i32::MAX as f64),
+        ] {
+            for e in [Endian::Big, Endian::Little] {
+                let store = |v: f64| st.decode(&st.encode(v, e), e);
+                assert_eq!(store(lo), lo, "{st:?}");
+                assert_eq!(store(hi), hi, "{st:?}");
+                assert_eq!(store(lo - 1.0), lo, "{st:?}");
+                assert_eq!(store(hi * 1.2), hi, "{st:?}");
+                assert_eq!(store(99.6), 100.0, "{st:?}");
             }
         }
     }

@@ -104,8 +104,6 @@ pub struct EcuSim {
     dynamic: bool,
     sim: HashMap<u32, u8>,
     t0: Instant,
-    #[allow(dead_code)]
-    last_write: HashMap<u32, Instant>,
     capabilities: Vec<u8>,
 }
 
@@ -153,7 +151,6 @@ impl EcuSim {
             dynamic,
             sim: HashMap::new(),
             t0: Instant::now(),
-            last_write: HashMap::new(),
             capabilities: default_capabilities(),
         }
     }
@@ -462,6 +459,7 @@ impl EcuSim {
     ];
 
     /// all waypoint tables, for the cyclic-continuity test
+    #[cfg(test)]
     const ALL_CURVES: &'static [&'static [(f64, f64)]] = &[
         Self::RPM_PTS,
         Self::MAP_PTS,
@@ -884,7 +882,6 @@ impl EcuSim {
         }
         let base = (addr - self.ramtune_start) as usize;
         self.ramtune[base..base + data.len()].copy_from_slice(&data);
-        self.last_write.insert(addr, Instant::now());
         // ack: service + addr echo + byte count (ecu_sim.py:373)
         [
             &[RESP_WRITE_BLOCK][..],
@@ -918,7 +915,6 @@ impl EcuSim {
         }
         let base = (addr - self.ramtune_start) as usize;
         self.ramtune[base..base + data.len()].copy_from_slice(data);
-        self.last_write.insert(addr, Instant::now());
         vec![RESP_WRITE_RAMTUNE, (data.len() - 1) as u8]
     }
 
@@ -940,7 +936,6 @@ impl EcuSim {
         }
         let base = (addr - self.ramtune_start) as usize;
         self.ramtune[base..base + data.len()].copy_from_slice(&data);
-        self.last_write.insert(addr, Instant::now());
         // ack: service + addr echo + byte count (ecu_sim.py:390)
         [
             &[RESP_WRITE_ADDRESSES][..],

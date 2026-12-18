@@ -52,6 +52,6 @@ Remove-Item Env:RLIVETUNER_OPENPORT_PORT
 
 ## Record a reproducible report
 
-Include the application build stamp, Windows version, selected adapter, simulated or physical mode, relevant firmware/definition versions, steps, expected result and exact error. State whether an issue reproduces with mock. The newest application log is under `%APPDATA%\RLiveTuner\logs`. Look for write evidence under `<Manager root>\flash-write-evidence` when available.
+Include the application build stamp, Windows version, selected adapter, simulated or physical mode, relevant firmware/definition versions, steps, expected result and exact error. State whether an issue reproduces with mock. The newest application log is under `%APPDATA%\RLiveTuner\logs`. Look for write evidence under `<Manager root>\vehicles\<id>\flash-write-evidence`, or `<Manager root>\unfiled\flash-write-evidence` if no vehicle was open. Older versions used `<Manager root>\flash-write-evidence`.
 
 Review logs for personal paths, VINs, vehicle information and provider data before sharing. Never post credentials, private ROMs or proprietary definition packs. Report issues through the [project repository](https://github.com/robertmbaker/RLiveTuner/issues).
