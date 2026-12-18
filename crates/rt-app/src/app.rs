@@ -34,6 +34,8 @@ const ACTIVITY_BUCKETS: usize = 480;
 use crate::session::Session;
 use crate::theme;
 
+#[path = "map_surface.rs"]
+mod map_surface;
 #[path = "active_dtc_ui.rs"]
 mod active_dtc_ui;
 #[path = "diagnostics_ui.rs"]
@@ -247,6 +249,7 @@ pub struct RtApp {
     // editor tab
     pub rom_path_text: String,
     pub defs_path_text: String,
+    defs_dirty: bool,
     editor_note: String,
     rom_compare: rom_compare_ui::ComparePanel,
     diagnostics: diagnostics_ui::DiagnosticsPanel,
@@ -259,6 +262,7 @@ pub struct RtApp {
     scale_sel: std::collections::HashMap<usize, usize>,
     /// per-table grid data source: false = ROM image, true = live ECU RAM
     grid_ram: std::collections::HashMap<usize, bool>,
+    surfaces: std::collections::HashMap<usize, map_surface::View>,
     /// tables currently loading into ECU RAM (keyed by 24-bit ECU table addr):
     /// holds the FIFO barrier receiver queued right after RamTuneAllocate so
     /// the spinner clears as soon as the worker finishes (success or error)
@@ -305,6 +309,7 @@ pub struct RtApp {
     mgr_sel: Option<String>,
     mgr_vehicle: Option<String>,
     mgr_vehicle_name: String,
+    mgr_saved_vin: String,
     mgr_draft: VehicleDraft,
     mgr_new_open: bool,
     mgr_new: VehicleDraft,
@@ -437,9 +442,11 @@ impl RtApp {
                     .unwrap_or(false)
             });
         session.set_dtc_vehicle(mgr_vehicle.as_deref());
-        let mgr_vehicle_name = mgr_vehicle
+        let saved = mgr_vehicle
             .as_ref()
-            .and_then(|id| mgr_store.as_ref().and_then(|s| s.get_vehicle(id)))
+            .and_then(|id| mgr_store.as_ref()?.get_vehicle(id));
+        let mgr_draft = saved.as_ref().map(VehicleDraft::from_v).unwrap_or_default();
+        let mgr_vehicle_name = saved
             .map(|v| {
                 format!("{} {} {}", v.year, v.make, v.model)
                     .trim()
@@ -501,7 +508,8 @@ impl RtApp {
             enabled: vec![false; ncols],
             parameter_filter: String::new(),
             rom_path_text: String::new(),
-            defs_path_text: std::env::var("RLIVETUNER_DEFS").unwrap_or_default(),
+            defs_path_text: default_defs_path(cfg.as_ref()).unwrap_or_default(),
+            defs_dirty: false,
             editor_note: "open a ROM image (.hex/.bin) and its MeRp/RomRaider defs (a defs repo folder or a single XML)".into(),
             rom_compare: Default::default(),
             diagnostics: Default::default(),
@@ -512,6 +520,7 @@ impl RtApp {
             table_sel: None,
             scale_sel: Default::default(),
             grid_ram: Default::default(),
+            surfaces: Default::default(),
             ram_loading: Default::default(),
             ram_connection_epoch,
             ram_sync_rx: None,
@@ -538,7 +547,8 @@ impl RtApp {
             mgr_sel: mgr_vehicle.clone(),
             mgr_vehicle,
             mgr_vehicle_name,
-            mgr_draft: VehicleDraft::default(),
+            mgr_saved_vin: mgr_draft.vin.clone(),
+            mgr_draft,
             mgr_new_open: false,
             mgr_new: VehicleDraft::default(),
             mgr_tune_label: String::new(),
@@ -660,6 +670,30 @@ impl RtApp {
             };
             ui.colored_label(c, &self.mgr_note);
         }
+        let status = self.session.worker.status.load_full();
+        if let Some(info) = &status.vehicle_info {
+            ui.horizontal_wrapped(|ui| {
+                match &info.vin {
+                    Ok(vin) => {
+                        ui.strong(format!("ECU-reported VIN: {vin}"));
+                    }
+                    Err(reason) => {
+                        ui.label(format!(
+                            "ECU-reported VIN unavailable ({reason}). Select a vehicle manually."
+                        ));
+                    }
+                }
+                if !info.calibration_ids.is_empty() {
+                    ui.label(format!(
+                        "Calibration IDs: {}",
+                        info.calibration_ids.join(", ")
+                    ));
+                }
+                if !info.cvns.is_empty() {
+                    ui.label(format!("CVNs: {}", info.cvns.join(", ")));
+                }
+            });
+        }
         // view selection: no store -> hint; no open vehicle -> picker;
         // open vehicle -> its detail (files tunes + logs)
         let vid = self.mgr_vehicle.clone();
@@ -686,6 +720,42 @@ impl RtApp {
     /// in the main UI; every tune/log is filed under the open vehicle
     fn vehicle_picker(&mut self, ui: &mut Ui) {
         ui.heading("ROM / tune manager");
+        let vehicles = self
+            .mgr_store
+            .as_ref()
+            .map(Store::list_vehicles)
+            .unwrap_or_default();
+        let status = self.session.worker.status.load_full();
+        if let Some(vin) = status.reported_vin() {
+            let matches = status.matching_vehicles(&vehicles);
+            ui.horizontal_wrapped(|ui| {
+                match matches.len() {
+                    0 => {
+                        ui.label("No saved vehicle matches this VIN.");
+                        if ui.button("New vehicle with this VIN").clicked() {
+                            self.mgr_new_open = true;
+                            self.mgr_new.vin = vin.to_owned();
+                        }
+                    }
+                    1 => {
+                        ui.label("VIN match:");
+                    }
+                    _ => {
+                        ui.label("Shared VIN. Choose a profile:");
+                    }
+                }
+                let shared = matches.len() > 1;
+                for v in matches {
+                    let mut text = format!("Open {} {} {} {}", v.year, v.make, v.model, v.owner);
+                    if shared {
+                        text.push_str(&format!(" ({})", v.id));
+                    }
+                    if ui.button(text).clicked() {
+                        self.open_vehicle(&v.id);
+                    }
+                }
+            });
+        }
         ui.label(
             "Pick the vehicle whose ROM you are working on, or create it first. \
              Every tune revision and log is filed under the open vehicle.",
@@ -741,7 +811,7 @@ impl RtApp {
                                 &self.mgr_new.year,
                             );
                             v.owner = self.mgr_new.owner.trim().to_string();
-                            v.vin = self.mgr_new.vin.trim().to_string();
+                            v.vin = self.mgr_new.vin.trim().to_ascii_uppercase();
                             v.mileage = self.mgr_new.mileage.trim().to_string();
                             if !(v.owner.is_empty() && v.vin.is_empty() && v.mileage.is_empty()) {
                                 s.update_vehicle(v.clone()).ok();
@@ -763,7 +833,7 @@ impl RtApp {
             .mgr_store
             .as_ref()
             .map(|s| {
-                s.list_vehicles()
+                vehicles
                     .into_iter()
                     .map(|v| {
                         (
@@ -839,6 +909,7 @@ impl RtApp {
         self.mgr_vehicle_name = format!("{} {} {}", v.year, v.make, v.model)
             .trim()
             .to_string();
+        self.mgr_saved_vin = v.vin.clone();
         self.mgr_draft = VehicleDraft::from_v(&v);
         self.mgr_sel = Some(vid.to_string());
         self.mgr_confirm = None;
@@ -854,10 +925,25 @@ impl RtApp {
             None => return,
         };
         // ECU id currently identified on the bus ($AA identify)
-        let bus = self.session.worker.status.load_full().ecu_id.clone();
+        let status = self.session.worker.status.load_full();
+        let bus = status.ecu_id.clone();
+        self.mgr_saved_vin.clone_from(&v.vin);
+        let conflict = status.vin_conflict(&v.vin);
+        if conflict {
+            ui.colored_label(theme::BAD, "VIN mismatch. Check for a donor ECU or use Switch vehicle to review matches. Log filing and DTC capture are paused.");
+        } else if v.vin.trim().is_empty() {
+            if let Some(vin) = status.reported_vin() {
+                if ui
+                    .button("Copy ECU-reported VIN into vehicle details")
+                    .clicked()
+                {
+                    self.mgr_draft.vin = vin.to_owned();
+                }
+            }
+        }
         // workflow rule (SPEC.md §8.1): when a vehicle is connected the
         // identified ECU is added to the vehicle definition on first contact
-        if !bus.is_empty() && v.ecu_id.is_empty() {
+        if status.connected && !conflict && !bus.is_empty() && v.ecu_id.is_empty() {
             if let Some(s) = self.mgr_store.as_ref() {
                 let mut x = v.clone();
                 x.ecu_id = bus.clone();
@@ -902,6 +988,8 @@ impl RtApp {
                     theme::MUTED,
                     "ECU not identified \u{2014} connect to the vehicle",
                 );
+            } else if conflict {
+                ui.colored_label(theme::WARN, format!("Saved ECU ID {}", v.ecu_id));
             } else if !bus.is_empty() && bus != v.ecu_id {
                 ui.colored_label(
                     theme::BAD,
@@ -1010,7 +1098,7 @@ impl RtApp {
                     nv.owner = self.mgr_draft.owner.trim().to_string();
                     nv.rom_id = self.mgr_draft.rom_id.trim().to_ascii_uppercase();
                     nv.ecu_id = self.mgr_draft.ecu_id.trim().to_ascii_uppercase();
-                    nv.vin = self.mgr_draft.vin.trim().to_string();
+                    nv.vin = self.mgr_draft.vin.trim().to_ascii_uppercase();
                     nv.mileage = self.mgr_draft.mileage.trim().to_string();
                     nv.mods = self
                         .mgr_draft
@@ -1024,6 +1112,7 @@ impl RtApp {
                     if let Some(s) = self.mgr_store.as_ref() {
                         match s.update_vehicle(nv) {
                             Ok(vv) => {
+                                self.mgr_saved_vin = vv.vin.clone();
                                 self.mgr_vehicle_name =
                                     format!("{} {} {}", vv.year, vv.make, vv.model)
                                         .trim()
@@ -1373,13 +1462,21 @@ impl RtApp {
         let Some(store) = self.mgr_store.as_ref() else {
             return;
         };
+        let status = self.session.worker.status.load_full();
+        if store
+            .get_vehicle(&vid)
+            .is_some_and(|v| status.vin_conflict(&v.vin))
+        {
+            self.rec_shown = Some(tmp.to_path_buf());
+            self.rec_note = "not filed: VIN mismatch".into();
+            return;
+        }
         let note = if self.mgr_log_note.trim().is_empty() {
             "session recording".to_string()
         } else {
             std::mem::take(&mut self.mgr_log_note)
         };
-        let ecu = self.session.worker.status.load_full().ecu_id.clone();
-        match file_take(store, &vid, tmp, &note, &ecu) {
+        match file_take(store, &vid, tmp, &note, &status.ecu_id) {
             Ok(dest) => {
                 let _ = std::fs::remove_file(tmp);
                 self.rec_shown = Some(dest);
@@ -1408,11 +1505,21 @@ impl RtApp {
                         .set_title("File a log under this vehicle")
                         .pick_file()
                     {
-                        let ecu = self.session.worker.status.load_full().ecu_id.clone();
+                        let status = self.session.worker.status.load_full();
+                        if self
+                            .mgr_store
+                            .as_ref()
+                            .and_then(|s| s.get_vehicle(vid))
+                            .is_some_and(|v| status.vin_conflict(&v.vin))
+                        {
+                            self.mgr_note = "log import failed: VIN mismatch".into();
+                            return;
+                        }
+                        let ecu = &status.ecu_id;
                         let res = self
                             .mgr_store
                             .as_ref()
-                            .map(|s| s.add_log(vid, &p, &self.mgr_log_note, &ecu));
+                            .map(|s| s.add_log(vid, &p, &self.mgr_log_note, ecu));
                         match res {
                             Some(Ok(_)) => {
                                 self.mgr_log_note.clear();
@@ -1496,6 +1603,16 @@ impl RtApp {
 
     /// persist manager.root + last_vehicle into config.json (merging
     /// with whatever else the file holds — never drops the ai block)
+    fn save_defs_if_changed(&mut self) {
+        if std::mem::take(&mut self.defs_dirty) {
+            let path = rt_agent::hub::app_dir().join("config.json");
+            if let Err(e) = save_defs_path(&path, &self.defs_path_text) {
+                self.editor_note = format!("Could not remember definitions: {e}");
+                log::warn!("{}", self.editor_note);
+            }
+        }
+    }
+
     fn save_manager_cfg(&self) {
         let mut cfg = rt_agent::hub::config().unwrap_or_else(|| json!({}));
         if !cfg.is_object() {
@@ -1565,7 +1682,11 @@ impl RtApp {
             }
             // open vehicle context (manager tab) — every tune/log filed
             // from here belongs to this vehicle (SPEC.md §8.1)
-            if !self.mgr_vehicle_name.is_empty() {
+            if self.mgr_vehicle.is_some() && st.vin_conflict(&self.mgr_saved_vin) {
+                if ui.button(egui::RichText::new("VIN mismatch - check Vehicles").color(theme::BAD)).clicked() {
+                    self.tab = Tab::Manager;
+                }
+            } else if !self.mgr_vehicle_name.is_empty() {
                 ui.colored_label(theme::GOOD, &self.mgr_vehicle_name);
             }
             ui.separator();
@@ -1650,6 +1771,7 @@ impl RtApp {
                         if attached {
                             self.ram_loading.clear();
                             self.grid_ram.clear();
+                            self.surfaces.clear();
                             self.ram_sync_rx = None;
                             self.adapter_note = "disconnected".to_string();
                         } else {
@@ -2258,6 +2380,7 @@ impl RtApp {
                         self.close_map_windows();
                         self.scale_sel.clear();
                         self.grid_ram.clear();
+                        self.surfaces.clear();
                         self.ram_loading.clear();
                         if !self.startup_map.is_empty() {
                             // --map NAME: pop the table straight into its
@@ -2336,11 +2459,16 @@ impl RtApp {
         ui.horizontal(|ui| {
             ui.label("Defs:");
             let w = (ui.available_width() - 236.0).max(140.0);
-            ui.add_sized(
+            let field = ui.add_sized(
                 [w, 20.0],
                 egui::TextEdit::singleline(&mut self.defs_path_text)
-                    .hint_text("MeRp / RomRaider defs XML"),
+                    .hint_text("Subaru definitions XML or folder"),
             );
+            self.defs_dirty |= field.changed();
+            if !field.has_focus() {
+                self.save_defs_if_changed();
+            }
+            field.on_hover_text("RLiveTuner remembers this file or folder between sessions.");
             if ui.button("Browse…").clicked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter("Definitions XML", &["xml"])
@@ -2348,6 +2476,8 @@ impl RtApp {
                     .pick_file()
                 {
                     self.defs_path_text = p.display().to_string();
+                    self.defs_dirty = true;
+                    self.save_defs_if_changed();
                 }
             }
             if ui.button("Browse folder…").clicked() {
@@ -2356,6 +2486,8 @@ impl RtApp {
                     .pick_folder()
                 {
                     self.defs_path_text = p.display().to_string();
+                    self.defs_dirty = true;
+                    self.save_defs_if_changed();
                 }
             }
         });
@@ -2388,6 +2520,7 @@ impl RtApp {
                     self.close_map_windows();
                     self.scale_sel.clear();
                     self.grid_ram.clear();
+                    self.surfaces.clear();
                     self.ram_loading.clear();
                     self.editor_note = "ROM closed".into();
                 }
@@ -2714,8 +2847,18 @@ impl RtApp {
         })
     }
 
-    fn map_controls(&mut self, ui: &mut Ui, gd: &Grid, cur_si: usize) {
+    fn map_controls(&mut self, ui: &mut Ui, gd: &Grid, cur_si: usize, surface: bool) {
         ui.horizontal_wrapped(|ui| {
+            if gd.sizex > 1 && gd.sizey > 1 {
+                let view = self.surfaces.entry(gd.ti).or_default();
+                ui.selectable_value(&mut view.enabled, false, "Grid");
+                ui.selectable_value(&mut view.enabled, true, "3D Surface")
+                    .on_hover_text("Rotate, zoom and inspect this map in 3D");
+                ui.separator();
+            } else {
+                ui.add_enabled(false, egui::Button::new("3D Surface"))
+                    .on_disabled_hover_text("Requires at least two rows and two columns");
+            }
             ui.heading(&gd.name);
             ui.colored_label(
                 theme::MUTED,
@@ -2767,6 +2910,10 @@ impl RtApp {
                 }
             }
         });
+        if surface {
+            self.surfaces.get_mut(&gd.ti).unwrap().controls(ui, gd);
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             // MerpMod RAM live-tune: state chip + actions for this table
             {
@@ -3043,14 +3190,23 @@ impl RtApp {
     fn map_grid(&mut self, ui: &mut Ui, gd: &Grid) {
         let cur_si =
             (*self.scale_sel.get(&gd.ti).unwrap_or(&0)).min(gd.scale_names.len().saturating_sub(1));
-        let (cw, ch) = cell_metrics(ui.ctx(), gd);
+        // Finish the current frame (including pending focus-loss commits)
+        // before switching views.
+        let surface = gd.sizex > 1 && gd.sizey > 1
+            && self.surfaces.get(&gd.ti).is_some_and(|v| v.enabled);
         // Keep a usable grid even when controls wrap in a short window.
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
         egui::ScrollArea::vertical()
             .id_salt(("map_controls", gd.ti))
             .max_height(ui.available_height() * 0.55)
             .auto_shrink([false, true])
-            .show(ui, |ui| self.map_controls(ui, gd, cur_si));
+            .show(ui, |ui| self.map_controls(ui, gd, cur_si, surface));
+
+        if surface {
+            self.surfaces.get_mut(&gd.ti).unwrap().draw(ui, gd);
+            return;
+        }
+        let (cw, ch) = cell_metrics(ui.ctx(), gd);
 
         let selyx = self.sel.get(&gd.ti).copied();
         // Preserve readable cell widths. Reserve real space for each needed
@@ -4967,6 +5123,7 @@ impl RtApp {
         if self.ram_connection_epoch != epoch {
             self.ram_loading.clear();
             self.grid_ram.clear();
+            self.surfaces.clear();
             self.ram_sync_rx = None;
             self.ram_connection_epoch = epoch;
             self.workflow.reset_match();
@@ -5135,12 +5292,17 @@ impl RtApp {
             for ti in closed {
                 self.open_maps.retain(|&t| t != ti);
 
+                self.surfaces.remove(&ti);
                 self.map_placement.remove(&ti);
             }
         }
     }
 }
 impl eframe::App for RtApp {
+    fn on_exit(&mut self) {
+        self.save_defs_if_changed();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.main_placement.on_open(ui.ctx());
         self.draw_frame(ui);
@@ -5181,6 +5343,38 @@ fn map_field(
         ui.data_mut(|data| data.insert_temp(id, (frame, text)));
     }
     (response, None)
+}
+
+/// A user-selected path takes priority over the environment default.
+pub fn default_defs_path(config: Option<&Value>) -> Option<String> {
+    config
+        .and_then(|c| c["editor"]["defs_path"].as_str())
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .or_else(|| std::env::var("RLIVETUNER_DEFS").ok())
+}
+
+fn save_defs_path(path: &std::path::Path, selection: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    let mut cfg: Value = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e),
+    };
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid editor configuration");
+    let editor = cfg.as_object_mut().ok_or_else(invalid)?
+        .entry("editor").or_insert_with(|| json!({}))
+        .as_object_mut().ok_or_else(invalid)?;
+    let selection = selection.trim();
+    if selection.is_empty() {
+        editor.remove("defs_path");
+    } else {
+        editor.insert("defs_path".into(), json!(selection));
+    }
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&temp, serde_json::to_vec_pretty(&cfg)?)?;
+    std::fs::rename(temp, path)
 }
 
 /// owned snapshot of everything a map grid needs (see RtApp::grid_snapshot)

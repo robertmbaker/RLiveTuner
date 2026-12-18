@@ -27,6 +27,11 @@ pub enum Framing {
 }
 
 pub trait Phy: Send + std::any::Any {
+    /// Physical engine diagnostics over an initialized ISO15765 channel.
+    fn supports_vehicle_info(&self) -> bool {
+        false
+    }
+
     fn initialize(&mut self) -> Result<()>;
     fn terminate(&mut self);
     /// Framing mode this PHY delivers.

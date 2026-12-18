@@ -88,7 +88,17 @@ def package():
              ".gitignore", ".gitattributes", "tools/package_desktop.py",
              "LICENSES/Apache-2.0.txt", "LICENSES/BSL-1.0.txt", "LICENSES/GPL-3.0.txt"]
     # Use only tracked source paths, never a recursive copy of the working directory.
-    files.extend(f"docs/guide/{name}.md" for name in GUIDES)
+    # Include only PNGs linked by a published guide, once per shared screenshot.
+    screenshots = set()
+    for name in GUIDES:
+        guide = f"docs/guide/{name}.md"
+        files.append(guide)
+        markdown = (ROOT / guide).read_text(encoding="utf-8")
+        for image in re.findall(r"!\[[^\]\n]*\]\(([^)\n]+)\)", markdown):
+            if not re.fullmatch(r"images/[a-z0-9-]+\.png", image):
+                raise ValueError(f"Unexpected screenshot path in {guide}: {image}")
+            screenshots.add(f"docs/guide/{image}")
+    files.extend(sorted(screenshots))
     files += [p for p in run("git", "ls-files", "--", "crates").splitlines()
               if re.fullmatch(r"crates/rt-(agent|app|comms|core)/(Cargo\.toml|(src|tests)/.+\.rs)", p)]
     if "crates/rt-app/src/main.rs" not in files:

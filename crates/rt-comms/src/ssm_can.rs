@@ -11,6 +11,7 @@
 pub mod denso_backup;
 pub mod denso_write;
 mod obd;
+mod vehicle_info;
 
 use std::time::{Duration, Instant};
 

@@ -7,9 +7,15 @@ RLiveTuner was developed with AI assistance. The optional runtime copilot can in
 ## Try a read-only question
 
 1. Start with **mock**, select **read-only** in the left pane and record a short log.
+
+   ![Read-only selected with the local MCP address and an offline copilot.](images/automation-policy.png)
 2. Configure a trusted OpenAI-compatible chat provider as described below and restart if needed. Check the model shown in the pane.
 3. Enter a question and click **Send**. Try “Which channels have samples, what units do they use, and where are the gaps?” Check the answer against Telemetry.
+
+   ![An unsent question asking which channels have samples.](images/automation-question.png)
 4. In Logger, describe a task and click **Ask copilot** to put a proposed profile request into chat. Review it before pressing **Send**. Saving or applying a profile needs action permission. **Draft copilot narration** in log comparison can summarize the report. Validate interpretations yourself before taking action.
+
+   ![Logger task field with Monitor a cold start beside Ask copilot.](images/logging-profile.png)
 
 Provider requests can include prompts, session context and tool results such as sample data, paths and vehicle details. Confirm the endpoint and data-handling terms first. Keep credentials out of prompts, reports, screenshots and the repository.
 
@@ -39,6 +45,10 @@ The policies apply to copilot and MCP requests. Direct desktop actions have thei
 | **unattended** | Allows many actions without per-call review. Physical writes, restores, general ECM reset, confirmed fault clearing and wideband configuration still require approval. |
 
 A queued request has not executed. Check the resulting state and logs after approval. Deny stale requests after switching a vehicle, reconnecting or changing the open image. The application keeps an action audit at `%APPDATA%\RLiveTuner\audit.jsonl`.
+
+In this example, the request would save only RPM, TPS and CLT in the Warm-up profile. If you expected more channels, choose **Deny** and revise the request.
+
+![Confirm policy with a pending save_logging_profile request and Approve and Deny buttons.](images/automation-confirm.png)
 
 ## Connect a local MCP client
 

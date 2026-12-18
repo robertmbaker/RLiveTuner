@@ -924,7 +924,7 @@ impl OpenPortIso15765<SerialTransport> {
             flags: 0,
             ioctl: vec![(30, 0), (31, 0)], // ISO15765_BS / ISO15765_STMIN
             flow_filter: (
-                0xFFFF_FFFF,
+                0x7FF, // standard 11-bit CAN ID
                 rt_core::ssm::CAN_RESP_ECU,
                 rt_core::ssm::CAN_REQ_PHYSICAL_ECU,
             ),
@@ -951,7 +951,7 @@ impl<T: OpenportTransport> OpenPortIso15765<T> {
             flags: 0,
             ioctl: vec![(30, 0), (31, 0)],
             flow_filter: (
-                0xFFFF_FFFF,
+                0x7FF, // standard 11-bit CAN ID
                 rt_core::ssm::CAN_RESP_ECU,
                 rt_core::ssm::CAN_REQ_PHYSICAL_ECU,
             ),
@@ -1241,6 +1241,13 @@ impl<T: OpenportTransport> OpenPortIso15765<T> {
                 id: msg.can_id,
                 data: body[2..2 + body[1] as usize].to_vec(),
             });
+        } else if (1..=7).contains(&b0) && body.len() > b0 as usize {
+            // Classic CAN single frame with one-byte PCI and optional padding.
+            self.partial = None;
+            out.push(CanFrame {
+                id: msg.can_id,
+                data: body[1..=b0 as usize].to_vec(),
+            });
         } else if b0 >= 0x40 {
             // PCI already stripped by the driver: pass through
             out.push(CanFrame {
@@ -1269,6 +1276,10 @@ fn send_push_control<T: OpenportTransport>(
 }
 
 impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
+    fn supports_vehicle_info(&self) -> bool {
+        true
+    }
+
     fn battery_mv(&mut self) -> Option<u32> {
         self.read_battery_mv().ok()
     }
@@ -1699,6 +1710,7 @@ mod tests {
         next_filter_id: u32,
         next_periodic_id: u32,
         bus_partner: bool,
+        scripted: std::collections::VecDeque<Vec<(u32, Vec<u8>)>>,
         auto_responder: Option<Box<dyn FnMut(u32, &[u8]) -> Option<Vec<u8>> + Send>>,
         fail_next: HashMap<String, u16>,
         ts: u32,
@@ -1722,6 +1734,7 @@ mod tests {
                 next_filter_id: 0,
                 next_periodic_id: 0,
                 bus_partner: false,
+                scripted: Default::default(),
                 auto_responder: None,
                 fail_next: HashMap::new(),
                 ts: 1000,
@@ -1963,6 +1976,11 @@ mod tests {
                         // field is four zero bytes instead of the CAN id
                         self.push_record(5, 0x20, self.ts, 0, &[]);
                     }
+                    if let Some(records) = self.scripted.pop_front() {
+                        for (id, frame) in records {
+                            self.push_record(proto, 0, self.ts, id, &frame);
+                        }
+                    }
                     if self.auto_responder.is_some() {
                         let reply =
                             (self.auto_responder.as_mut().unwrap())(can_id.unwrap_or(0), data);
@@ -2129,7 +2147,7 @@ mod tests {
             .find(|(l, _)| l.starts_with("atf6 3 64 4 "))
             .map(|(_, p)| p.clone().unwrap_or_default())
             .expect("no atf6 flow filter");
-        let expect: Vec<u8> = [0xFF_u8, 0xFF, 0xFF, 0xFF]
+        let expect: Vec<u8> = [0_u8, 0, 7, 0xFF]
             .into_iter()
             .chain(0x7E8u32.to_be_bytes())
             .chain(0x7E0u32.to_be_bytes())
@@ -2417,6 +2435,137 @@ mod tests {
         // PCI stripped: service byte first (deviation from Python, where
         // this strip lives in SSM_CAN._iso_tp_reassemble)
         assert_eq!(msgs[0].data, vec![0xE8, 0x0C]);
+    }
+
+    #[test]
+    fn mode09_worker_forgets_previous_vehicle() {
+        use crate::worker::{WorkerCommand, spawn_worker};
+        use rt_core::{defs::builtin_param_set, translator::Translator};
+        let worker = spawn_worker(
+            None,
+            Translator::new(builtin_param_set()),
+            "",
+            20,
+            None,
+            None,
+            Default::default(),
+        );
+        for epoch in 1..=2 {
+            let cable = Arc::new(Mutex::new(FakeCable::new()));
+            let phy = init_phy(&cable);
+            {
+                let mut c = cable.lock().unwrap();
+                c.bus_partner = true;
+                c.auto_responder = Some(Box::new(move |_, req| {
+                    Some(match req {
+                        [0xAA] => vec![0xEA, 0, 0, 0, 1, 2, 3, 4, 5],
+                        [0xA8, ..] => b"\xE8A2TB000N".to_vec(),
+                        [9, 0] => vec![0x49, 0, 0x40, 0, 0, 0],
+                        [9, 2] if epoch == 1 => b"\x49\x02\x014S3BL676586000001".to_vec(),
+                        _ => vec![0x7f, req[0], 0x11],
+                    })
+                }));
+            }
+            worker
+                .send(WorkerCommand::Connect {
+                    phy: Box::new(phy),
+                    label: "fake".into(),
+                })
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while worker.status.load().connection_epoch != epoch {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let status = worker.status.load_full();
+            assert!(status.connected);
+            assert_eq!(status.ecu_id, "0102030405");
+            assert_eq!(
+                status.reported_vin(),
+                (epoch == 1).then_some("4S3BL676586000001")
+            );
+            worker.send(WorkerCommand::Disconnect).unwrap();
+            while worker.status.load().connected {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(worker.status.load().vehicle_info.is_none());
+        }
+    }
+
+    #[test]
+    fn mode09_serial_identification() {
+        use crate::ssm_can::{Endpoint, SsmCan};
+        let cable = Arc::new(Mutex::new(FakeCable::new()));
+        let phy = init_phy(&cable);
+        {
+            let mut c = cable.lock().unwrap();
+            c.bus_partner = true;
+            c.scripted.push_back(vec![
+                (0x7E0, vec![]),
+                (0x7E8, vec![6, 0x49, 0, 0x55, 0, 0, 0, 0]),
+            ]);
+            c.scripted.push_back(vec![
+                (0x7E8, vec![]),
+                (0x7E9, vec![0x49, 2, 0]),
+                (0x7E8, vec![0x48, 2, 0]),
+                (0x7E8, vec![0x49, 4, 0]),
+                (0x7E8, vec![0x7F, 9, 0x78]),
+                (0x7E8, b"\x10\x14\x49\x02\x014S3".to_vec()),
+                (0x7E8, b"\x21BL67658".to_vec()),
+                (0x7E8, b"\x226000001".to_vec()),
+            ]);
+            let mut cal = vec![0x49, 4, 2];
+            for id in [b"A2TB000N", b"33092304"] {
+                cal.extend(id);
+                cal.extend([0; 8]);
+            }
+            c.scripted.push_back(vec![(0x7E8, cal)]);
+            c.scripted.push_back(vec![(
+                0x7E8,
+                vec![0, 7, 0x49, 6, 1, 0xE0, 0xC6, 0x28, 0x80],
+            )]);
+        }
+        let mut client = SsmCan::new(Box::new(phy), Endpoint::Ecu);
+        let info = client.vehicle_info().unwrap();
+        assert_eq!(info.vin.unwrap(), "4S3BL676586000001");
+        assert_eq!(info.calibration_ids, ["A2TB000N", "33092304"]);
+        assert_eq!(info.cvns, ["E0C62880"]);
+        let c = cable.lock().unwrap();
+        let requests: Vec<_> = c
+            .commands
+            .iter()
+            .filter(|(line, _)| line.starts_with("att6 6 64 "))
+            .map(|(_, p)| p.clone().unwrap())
+            .collect();
+        assert_eq!(
+            requests,
+            [0, 2, 4, 6].map(|pid| vec![0, 0, 7, 0xE0, 9, pid])
+        );
+        drop(c);
+        client.set_endpoint(Endpoint::Tcu);
+        assert!(client.vehicle_info().is_none());
+    }
+
+    #[test]
+    fn mode09_negative_and_pending_timeout() {
+        use crate::ssm_can::{Endpoint, SsmCan};
+        let cable = Arc::new(Mutex::new(FakeCable::new()));
+        let phy = init_phy(&cable);
+        {
+            let mut c = cable.lock().unwrap();
+            c.bus_partner = true;
+            for code in [0x12, 0x78] {
+                c.scripted
+                    .push_back(vec![(0x7E8, vec![0x49, 0, 0x40, 0, 0, 0])]);
+                c.scripted.push_back(vec![(0x7E8, vec![0x7F, 9, code])]);
+            }
+        }
+        let mut client = SsmCan::new(Box::new(phy), Endpoint::Ecu);
+        assert_eq!(client.vehicle_info().unwrap().vin, Err("unsupported"));
+        let start = Instant::now();
+        assert_eq!(client.vehicle_info().unwrap().vin, Err("timeout"));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

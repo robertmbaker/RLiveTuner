@@ -13,9 +13,17 @@ cargo build --locked --release -p rt-app
 
 On startup, **Vehicles** opens with the previously selected vehicle remembered. The adapter list prefers a detected OpenPort 2.0 and otherwise selects mock. Explicit `--driver` and `--tab` options override those defaults. No connection starts automatically.
 
+![Vehicles selected on the tab bar alongside Logger, Telemetry, Editor, Diagnostics and SD LogCfg.](images/start-tabs.png)
+
 1. For a trial, use a separate practice vehicle or leave the vehicle unselected. A saved vehicle can acquire the connected ECU ID.
+
+   ![Bottom bar with mock selected, no adapter connected and Connect available.](images/start-connect.png)
 2. Confirm **mock** in the bottom bar. Choose **Connect** and check the interface and ECU ID.
+
+   ![Attached mock ECU with ID 52125A5007 and zero samples before starting Logger.](images/start-attached.png)
 3. Open **Logger**, select channels and choose **Start**. The sample count should increase. **REC** starts a separate file. See [recording a session](logging.md).
+
+   ![Active recording with a CSV filename, Add Marker and REC highlighted.](images/logging-record.png)
 4. End REC, wait for the save message, then **Stop** and **Disconnect**. The adapter can remain selected while disconnected.
 
 The simulated ECU supports test data, diagnostics and RAM tuning with matching test definitions. A mock flash backup is synthetic and cannot recover a vehicle.
@@ -42,6 +50,6 @@ Replace both example paths. Without `--open`, the paths just populate the Editor
 
 ## Connect a bench ECU
 
-Close other utilities using the adapter. Verify the Windows COM port, wiring, supply and intended vehicle record. Select **openport**, then **Connect**. Compare the reported ID to your records. If automatic detection fails, see [adapter troubleshooting](troubleshooting.md).
+Close other utilities using the adapter. Verify the Windows COM port, wiring, supply and intended vehicle record. Select **openport**, then **Connect**. Compare the ECU ID and [ECU-reported VIN](vehicles.md#identify-a-vehicle-with-openport) to your records. If automatic detection fails, see [adapter troubleshooting](troubleshooting.md).
 
 On a supported connection, **Read ECU into Editor** is the recommended first step. **Open file instead** uses an existing image. Choose **Later** for logging or diagnostics. Read [the bench workflow](tuning.md) before starting a full read. It temporarily stops the ECU application.

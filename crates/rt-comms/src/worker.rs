@@ -1083,6 +1083,9 @@ fn run_worker(
                     if let Some(c) = client.as_mut() {
                         match c.ecu_init() {
                             Ok(_) => {
+                                if c.ecu_id.as_ref() != Some(&st.ecu_id) {
+                                    st.vehicle_info = None;
+                                }
                                 st.ecu_id = c.ecu_id.clone().unwrap_or_default();
                                 st.mock_flash_backup = c.supports_mock_flash();
                                 st.denso_backup = c.denso_backup_profile().map(|s| s.name);
@@ -1090,6 +1093,7 @@ fn run_worker(
                             Err(e) => {
                                 c.ecu_id = None;
                                 st.ecu_id.clear();
+                                st.vehicle_info = None;
                                 st.denso_backup = None;
                                 log::warn!(
                                     "ECU unresponsive after flash backup ({e}); if it is still in kernel mode, power-cycle the ECU (ignition off, then on) to restore the application"
@@ -1182,6 +1186,9 @@ fn run_worker(
                     if let Some(c) = client.as_mut() {
                         match c.ecu_init() {
                             Ok(_) => {
+                                if c.ecu_id.as_ref() != Some(&st.ecu_id) {
+                                    st.vehicle_info = None;
+                                }
                                 st.ecu_id = c.ecu_id.clone().unwrap_or_default();
                                 st.mock_flash_backup = c.supports_mock_flash();
                                 st.denso_backup = c.denso_backup_profile().map(|s| s.name);
@@ -1189,6 +1196,7 @@ fn run_worker(
                             Err(e) => {
                                 c.ecu_id = None;
                                 st.ecu_id.clear();
+                                st.vehicle_info = None;
                                 st.denso_backup = None;
                                 log::warn!(
                                     "ECU unresponsive after flash write ({e}); if it is still in kernel mode, power-cycle the ECU (ignition off, then on) to start the written application"
@@ -1537,6 +1545,7 @@ fn run_worker(
                     client = Some(SsmCan::new(phy, Endpoint::Ecu));
                     st.interface = label.clone();
                     st.connected = false;
+                    st.vehicle_info = None;
                     st.simulated_diagnostics = false;
                     st.obd_candidate = false;
                     st.mock_flash_backup = false;
@@ -1570,6 +1579,7 @@ fn run_worker(
                                 st.denso_backup = c.denso_backup_profile().map(|s| s.name);
                                 let ecu = st.ecu_id.clone();
                                 let cal = connection_cal(c, &ecu);
+                                st.vehicle_info = c.vehicle_info();
                                 upgrade_logger_defs_for_ecu(&mut logger, &ecu, cal.as_deref());
                                 apply_logger_defs(&logger, &ecu, translator, &columns, &mut st);
                                 markers
@@ -1606,6 +1616,7 @@ fn run_worker(
                     last_a8 = None;
                     client = None;
                     st.connected = false;
+                    st.vehicle_info = None;
                     st.simulated_diagnostics = false;
                     st.obd_candidate = false;
                     st.mock_flash_backup = false;
@@ -1679,6 +1690,7 @@ fn run_worker(
                             consecutive_timeouts = 0;
                             let ecu = st.ecu_id.clone();
                             let cal = connection_cal(client, &ecu);
+                            st.vehicle_info = client.vehicle_info();
                             upgrade_logger_defs_for_ecu(&mut logger, &ecu, cal.as_deref());
                             apply_logger_defs(&logger, &ecu, translator, &columns, &mut st);
                             markers
@@ -1818,6 +1830,7 @@ fn run_worker(
                                     st.last_poll_error.as_deref().unwrap_or_default()
                                 );
                                 st.connected = false;
+                                st.vehicle_info = None;
                                 st.simulated_diagnostics = false;
                                 st.obd_candidate = false;
                                 st.mock_flash_backup = false;
@@ -1832,6 +1845,7 @@ fn run_worker(
                             log::warn!("{detail}");
                             st.last_poll_error = Some(detail);
                             st.connected = false;
+                            st.vehicle_info = None;
                             st.simulated_diagnostics = false;
                             st.obd_candidate = false;
                             st.mock_flash_backup = false;
@@ -1907,6 +1921,7 @@ fn run_worker(
                 // Connect button (not Start) is what opens a bus
                 st.state = "NO_ADAPTER";
                 st.connected = false;
+                st.vehicle_info = None;
                 st.simulated_diagnostics = false;
                 st.obd_candidate = false;
                 st.mock_flash_backup = false;
@@ -2176,6 +2191,7 @@ fn ramtune_handle(
                 st.connected = true;
                 st.connection_epoch += 1;
                 st.ecu_id = client.ecu_id.clone().unwrap_or_default();
+                st.vehicle_info = client.vehicle_info();
                 st.simulated_diagnostics = client.diagnostic_fixture().is_some();
                 st.obd_candidate = client.obd_candidate();
                 st.mock_flash_backup = client.supports_mock_flash();

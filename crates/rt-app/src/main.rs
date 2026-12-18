@@ -80,7 +80,8 @@ fn main() -> Result<(), eframe::Error> {
         .unwrap_or(30);
     log::info!("rlivetuner starting: adapter={driver} (not connected until Connect) hz={hz}");
 
-    let defs = flag(&args, "--defs").or_else(|| std::env::var("RLIVETUNER_DEFS").ok());
+    let defs = flag(&args, "--defs")
+        .or_else(|| rt_app::app::default_defs_path(rt_agent::hub::config().as_ref()));
     let logger = defs.as_deref()
         .and_then(|root| rt_core::loggerdef::find_logger_defs(std::path::Path::new(root)))
         .and_then(|p| {

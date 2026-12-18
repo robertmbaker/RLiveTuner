@@ -2161,7 +2161,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
                 v.rom_id = x.into();
             }
             if let Some(x) = args.get("vin").and_then(|v| v.as_str()) {
-                v.vin = x.into();
+                v.vin = x.trim().to_ascii_uppercase();
             }
             if let Some(x) = args.get("mileage").and_then(|v| v.as_str()) {
                 v.mileage = x.into();
@@ -2209,7 +2209,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
                 v.rom_id = x.into();
             }
             if let Some(x) = args.get("vin").and_then(|v| v.as_str()) {
-                v.vin = x.into();
+                v.vin = x.trim().to_ascii_uppercase();
             }
             if let Some(x) = args.get("mileage").and_then(|v| v.as_str()) {
                 v.mileage = x.into();
@@ -2238,11 +2238,18 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
                 .and_then(|v| v.as_str())
                 .ok_or("csv_path required")?;
             let note = args.get("note").and_then(|v| v.as_str()).unwrap_or("");
+            let status = s.worker.status.load_full();
+            if store
+                .get_vehicle(vid)
+                .is_some_and(|v| status.vin_conflict(&v.vin))
+            {
+                return Err("ECU-reported VIN differs from the saved vehicle".into());
+            }
             let ecu_id = args
                 .get("ecu_id")
                 .and_then(|v| v.as_str())
                 .map(String::from)
-                .unwrap_or_else(|| s.worker.status.load().ecu_id.clone());
+                .unwrap_or_else(|| status.ecu_id.clone());
             let entry = store
                 .add_log(vid, Path::new(csv_path), note, &ecu_id)
                 .map_err(|e| e.to_string())?;

@@ -2,19 +2,47 @@
 
 [User guide](README.md) · [Logger and gauges](logging.md)
 
-RLiveTuner can receive one independent serial wideband stream. Physical controller qualification is still pending. Verify readings against the controller before relying on them.
+Open **Logger** and expand **External wideband** below the logging profile. RLiveTuner can receive one independent serial stream, read a wideband signal through the ECU, or compare the two.
+
+**Physical controller qualification is still pending.** Verify readings against the controller before relying on them. The examples below use the built-in simulator and a demo vehicle. No physical controller was connected.
 
 ## Try the simulator first
 
-1. Select **mock**, connect, and open **Logger → External wideband**. Leave the COM port empty.
-2. Choose a protocol, **TGV left**, **Serial primary** and the **disagreement** scenario. Keep the default voltage conversion for this exercise.
-3. Choose **Simulate wideband**, then **Start** logging. Look for channels prefixed with `SIM`. Plot serial and ECU values together.
-4. Try **delayed**. Compare target lookback of 0 and 200 ms in separate takes. The synthetic measurement lags its target by 200 ms.
-5. End REC before changing settings. A simulation tests the decoder and analysis, without verifying physical sensors.
+1. Select **mock** in the bottom bar and choose **Connect**. Return to **Logger → External wideband**. The scenario menu appears once the mock ECU connects.
+2. Choose **AEM UEGO AFR · 9600** and leave the port at **Select port**. The simulator needs no serial device.
+3. Select **Serial primary**, **TGV left** and **disagreement**. Keep the default voltage conversion and the **0.050 λ** disagreement threshold.
+
+![External wideband setup with no port selected, Serial primary, TGV left and the disagreement scenario.](images/wideband-simulator.png)
+
+Choose **Simulate wideband**, then **Start** in the bottom bar to begin logging. The header should say **SIMULATED**. In this scenario, the red warning is expected.
+
+![Simulated stream reporting lambda 1.000, 14.70 AFR and a warning that the serial and ECU readings disagree.](images/wideband-disagreement.png)
+
+### Read the comparison
+
+Look for channels prefixed with `SIM` in the gauge dashboard. The simulator sends **1.00 λ** over serial and **0.80 λ** through the ECU input. The difference of **0.20 λ** exceeds the **0.05 λ** threshold, so **WB Disagreement** reads **1**.
+
+![Simulated gauges showing WB ECU at 0.80, WB Measured and WB Aligned Target at 1.00, WB Error at zero and WB Disagreement at 1.](images/wideband-gauges.png)
+
+**Why is WB Error zero?** The selected primary reading matches the target. The disagreement flag compares the two sensors, so it can still be set. Plot **SIM External Wideband Lambda** and **SIM WB ECU** together in [Telemetry](telemetry.md) to compare them over time.
+
+### Try a delayed measurement
+
+1. End **REC** if it is running. Choose **Stop**, then **Disconnect wideband** to return to the setup controls. Leave the mock ECU connected.
+2. Choose **delayed** and set **Target lookback** to **0 ms**. Choose **Simulate wideband**, then **Start** and **REC**. Record a few cycles.
+3. End the recording and repeat with **200 ms** as shown below. Compare **SIM WB Measured**, **SIM WB Aligned Target** and **SIM WB Error** across the two takes.
+
+![Delayed scenario with Target lookback set to 200 ms and Serial primary selected.](images/wideband-lookback.png)
+
+The simulated measurement trails the target by 200 ms. The second take should show a smaller error because RLiveTuner compares each measurement with an earlier target. Lookback leaves the recorded timestamps unchanged. The simulator tests decoding and analysis only.
 
 ## Connect a controller
 
-Use **Scan ports** and select the controller's dedicated port. Identified OpenPort adapters are excluded. Match the controller's configured output format and display scale. All serial modes use 8 data bits, no parity and one stop bit.
+End any simulation and disconnect the mock ECU. Open the intended vehicle. In **Logger → External wideband**, choose **Scan ports** and select the controller's dedicated port. RLiveTuner excludes identified OpenPort adapters. **COM7** is an example. Use the port assigned to your controller.
+
+![Controller setup showing AEM UEGO AFR at 9600 baud, example port COM7, Stoich AFR 14.70, Save for vehicle and Connect wideband.](images/wideband-controller.png)
+
+Match the controller's configured output format and display scale. All serial modes use 8 data bits, no parity and one stop bit.
 
 | Format | Baud | Expected data |
 | --- | ---: | --- |
@@ -31,10 +59,18 @@ Check the values and sample age in the header. Start ECU logging for gauges, Tel
 
 Select the matching TGV or verified MerpMod channel in Poll or Push. Check the actual sensor wiring, firmware assignment and units. The open-ROM assignment display describes a file. An unused connector or a field called lambda is insufficient evidence of a valid measurement.
 
-Choose the primary source, configure the secondary source if used and select **Start analysis**. For ECU-only analog data use **ECU primary**. Check the preset against the programmed analog output or enter 2–16 ascending voltage points with the correct correction. The converter does not extrapolate beyond the defined range. Save the analysis settings separately from the port.
+1. Connect the ECU and enable the source channels in **Logger**. Choosing a source in **Analysis** does not start polling it.
+2. Choose **Serial primary** to use the connected controller as the measurement, or **ECU primary** for an ECU-only analog setup. Select the wired ECU input when comparing both sources.
+3. For an analog input, expand **Voltage calibration · V → λ**. Check the **LC-1 output 2** or **AEM X-Series** preset against the controller's programmed analog output. For a custom curve, use **+ point** to enter 2–16 points in ascending voltage order. **Add offset** adjusts the voltage before conversion. Readings outside the curve produce gaps.
+
+![ECU primary with TGV left, the closed-loop comparison enabled and voltage calibration expanded to show the preset buttons and two voltage points.](images/wideband-calibration.png)
+
+The example uses **ECU primary** and **TGV left**. Enable the closed-loop comparison only if you also log `Closed Loop Fueling Target (4-byte)*`. Choose **Save analysis** to keep these settings separately from the serial port settings. Choose **Start analysis**, then **Start** logging.
+
+### Interpret the channels
 
 - **WB Serial Minus ECU** is the signed lambda difference. **WB Disagreement** becomes 1 above the configured absolute tolerance.
 - **WB Error** subtracts the selected target from measured lambda. Positive values mean leaner than that reference. Percent error divides the difference by the target and multiplies by 100.
-- Target lookback selects an earlier target sample. It does not shift recorded rows. Interpret the closed-loop fueling target only during closed-loop operation. It cannot represent all commanded fueling modes.
+- **WB Aligned Target** is the target selected using **Target lookback**. Interpret the closed-loop fueling target only during closed-loop operation. It cannot represent all commanded fueling modes.
 
 The software performs no automatic mixture correction. Stop analysis and check the source if the two measurements disagree.

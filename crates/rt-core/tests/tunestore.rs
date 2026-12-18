@@ -170,3 +170,40 @@ fn default_root_is_under_documents() {
         "default root: {s}"
     );
 }
+
+#[test]
+fn reported_vin_matches_profiles_without_guessing_from_firmware() {
+    use rt_core::snapshot::{VehicleInfo, WorkerStatus};
+    let store = tmp_store("vin");
+    let mut status = WorkerStatus {
+        connected: true,
+        vehicle_info: Some(VehicleInfo {
+            vin: Ok("4S3BL676586000001".into()),
+            calibration_ids: vec!["A2TB000N".into()],
+            cvns: vec![],
+        }),
+        ..Default::default()
+    };
+    let mut car = store.create_vehicle("Subaru", "Legacy GT", "2008");
+    car.rom_id = "A2TB000N".into();
+    car.vin = "4S3BL676586".into();
+    store.update_vehicle(car.clone()).unwrap();
+    assert!(status.matching_vehicles(&store.list_vehicles()).is_empty());
+    assert!(status.vin_conflict(&car.vin));
+    assert!(!status.vin_conflict(" "));
+    car.vin = " 4s3bl676586000001 ".into();
+    store.update_vehicle(car.clone()).unwrap();
+    assert!(!status.vin_conflict(&car.vin));
+    assert_eq!(
+        status.matching_vehicles(&store.list_vehicles())[0].id,
+        car.id
+    );
+    let mut bench = store.create_vehicle("Bench", "Donor", "");
+    bench.vin = car.vin.clone();
+    store.update_vehicle(bench).unwrap();
+    assert_eq!(status.matching_vehicles(&store.list_vehicles()).len(), 2);
+    status.vehicle_info.as_mut().unwrap().vin = Err("timeout");
+    assert!(status.matching_vehicles(&store.list_vehicles()).is_empty());
+    assert!(!status.vin_conflict("different"));
+    fs::remove_dir_all(store.root()).unwrap();
+}

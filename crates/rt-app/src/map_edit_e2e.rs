@@ -8,8 +8,12 @@ fn fixture(tag: &str) -> (RtApp, std::path::PathBuf) {
     std::fs::create_dir_all(&root).unwrap();
     let rom = root.join("test.bin");
     let defs = root.join("test.xml");
-    std::fs::write(&rom, b"TEST0001\x0a").unwrap();
-    std::fs::write(&defs, r#"<rom><romid><xmlid>test</xmlid><internalidaddress>0</internalidaddress><internalidstring>TEST0001</internalidstring></romid><scaling name="scaled" units="psi" toexpr="x*2" frexpr="x/2" storagetype="uint8" endian="big"/><table name="Test Boost" type="1D" address="8" scaling="scaled"/></rom>"#).unwrap();
+    std::fs::write(&rom, b"TEST0001\x0a\x0a\x14\x1e\x28\x01\x02\x03\x04").unwrap();
+    std::fs::write(&defs, r#"<rom><romid><xmlid>test</xmlid><internalidaddress>0</internalidaddress><internalidstring>TEST0001</internalidstring></romid><scaling name="scaled" units="psi" toexpr="x*2" frexpr="x/2" storagetype="uint8" endian="big"/><table name="Test Boost" type="1D" address="8" scaling="scaled"/>
+    <table name="Test Surface" type="3D" address="9" scaling="scaled">
+        <table name="Load" type="X Axis" elements="2" address="d" scaling="scaled"/>
+        <table name="RPM" type="Y Axis" elements="2" address="f" scaling="scaled"/>
+    </table></rom>"#).unwrap();
     let s = Session::start(30, None);
     registry::call(
         &s,
@@ -248,5 +252,115 @@ fn both_scrollbars_reach_the_last_map_cell() {
         visible(&end),
         "last cell not visible after using both bars: {bars:?}"
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn surface_switch_commits_draft_and_displays_scaled_values() {
+    let (mut app, root) = fixture("surface");
+    let ctx = Context::default();
+    let frame = |app: &mut RtApp, events| {
+        labels(&paint(&ctx, egui::vec2(900., 600.), events, |ui| {
+            let grid = app.grid_snapshot(1).unwrap();
+            app.map_grid(ui, &grid);
+        }))
+    };
+    let find = |app: &mut RtApp, name: &str| {
+        frame(app, vec![])
+            .into_iter()
+            .find(|(s, _)| s == name)
+            .unwrap()
+            .1
+    };
+    for _ in 0..3 {
+        frame(&mut app, vec![]);
+    }
+    let pos = find(&mut app, "20");
+    click(&mut app, pos, frame);
+    frame(&mut app, vec![Event::Text("32".into())]);
+    let pos = find(&mut app, "3D Surface");
+    click(&mut app, pos, frame);
+    assert_eq!(app.grid_snapshot(1).unwrap().cell_eng, [32., 40., 60., 80.]);
+    let surface = frame(&mut app, vec![]);
+    assert!(surface.iter().any(|(s, _)| s == "80 psi"));
+    assert!(!surface.iter().any(|(s, _)| s == "Revert table"));
+    let center = Pos2::new(450., 350.);
+    frame(&mut app, vec![Event::PointerMoved(center)]);
+    frame(&mut app, vec![Event::Zoom(1.5)]);
+    find(&mut app, "150%");
+    let pos = find(&mut app, "Reset view");
+    click(&mut app, pos, frame);
+    find(&mut app, "100%");
+    let pos = find(&mut app, "Grid");
+    click(&mut app, pos, frame);
+    find(&mut app, "32");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn surface_handles_flat_and_missing_samples() {
+    let (app, root) = fixture("surface-values");
+    let mut grid = app.grid_snapshot(1).unwrap();
+    let ctx = Context::default();
+    let mut view = super::map_surface::View::default();
+    grid.cell_eng.fill(20.);
+    grid.heat_max = 20.;
+    for missing in 0..=4 {
+        grid.cell_eng[..missing].fill(f64::NAN);
+        if missing == 4 {
+            grid.heat_min = f64::INFINITY;
+            grid.heat_max = f64::NEG_INFINITY;
+        }
+        let out = paint(&ctx, egui::vec2(500., 400.), vec![], |ui| {
+            view.draw(ui, &grid)
+        });
+        let mut triangles = 0;
+        for shape in &out.shapes {
+            if let Shape::Mesh(mesh) = &shape.shape {
+                assert!(
+                    mesh.vertices
+                        .iter()
+                        .all(|v| v.pos.is_finite() && v.color == super::heat_tint(0.5))
+                );
+                triangles += mesh.indices.len() / 3;
+            }
+        }
+        assert_eq!(triangles, 2usize.saturating_sub(missing));
+        assert_eq!(
+            labels(&out)
+                .iter()
+                .any(|(s, _)| s == "No finite values to plot"),
+            missing == 4
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn definitions_preference_round_trips_without_overwriting_other_settings() {
+    let root = std::env::temp_dir().join(format!("rt-defs-pref-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("config.json");
+    let read =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+    super::save_defs_path(&path, "SubaruDefs/subaru standard").unwrap();
+    assert_eq!(
+        super::default_defs_path(Some(&read())).as_deref(),
+        Some("SubaruDefs/subaru standard")
+    );
+    let original = json!({"manager":{"last_vehicle":"demo"}, "editor":{"zoom": 2}});
+    std::fs::write(&path, original.to_string()).unwrap();
+    for selection in ["C:/Subaru Definitions", "C:/Subaru Definitions/demo.xml"] {
+        super::save_defs_path(&path, selection).unwrap();
+        assert_eq!(
+            super::default_defs_path(Some(&read())).as_deref(),
+            Some(selection)
+        );
+    }
+    super::save_defs_path(&path, " ").unwrap();
+    assert_eq!(read(), original);
+    std::fs::write(&path, "{invalid").unwrap();
+    assert!(super::save_defs_path(&path, "demo.xml").is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{invalid");
     std::fs::remove_dir_all(root).unwrap();
 }

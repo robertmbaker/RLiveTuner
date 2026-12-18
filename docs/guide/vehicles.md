@@ -2,24 +2,73 @@
 
 [User guide](README.md) · [ROM editor](editor.md) · [Diagnostics](diagnostics.md)
 
+Use **Vehicles** to keep each car's ROM revisions, recordings and diagnostic history together. The screenshots show a demo archive with a fictional VIN and simulated ECU responses.
+
 ## Set up the archive
 
-1. Open **Vehicles**. Check the Manager root before creating records. Use **Browse** and **Apply** to change the active store. Changing the root opens another store and leaves existing data in its original location.
-2. Choose **+ New vehicle**, enter make, model and year, then **Create**. Add owner, VIN, mileage, modifications and notes as needed. Use one modification per line and select **Save vehicle details**.
-3. Select the record and **Open vehicle** to continue to Logger. Use **Switch vehicle** to change records. The last selection is remembered on the next launch.
-4. Verify the ECU ID and ROM ID before filing data. Keep simulated testing in a separate record.
+1. Open **Vehicles** and check **Store root**. To use another folder, choose **Browse** and then **Apply**. Existing files stay in their original folder.
+2. If a profile is already open, save your edits and choose **Switch vehicle**.
+3. Choose **+ New vehicle**. Enter the make, model and year, then choose **Create**. Owner, VIN and mileage are optional.
+
+![New vehicle form with Subaru, Legacy GT Limited and 2008 entered. Create is at the right end of the row.](images/vehicles-new.png)
+
+Select the saved record and choose **Open vehicle**. RLiveTuner takes you to **Logger** and remembers the profile for the next launch. Return to **Vehicles** to add modifications, one per line, and notes. Choose **Save vehicle details**.
+
+![Saved Legacy profile showing ECU and ROM IDs, modifications, notes and the Save vehicle details button.](images/vehicles-profile.png)
+
+Verify both IDs before filing data. Keep simulated testing in a separate record.
 
 **ECU ID** identifies the controller on the bus. With the vehicle page open, a first connection can fill a blank ID. A mismatch blocks log filing. **ROM ID** identifies the calibration in the image. Enter it, use **use open ROM ID**, or let the first identified revision establish it. Later revisions must match. Investigate mismatches before changing either ID.
+
+## Identify a vehicle with OpenPort
+
+Choose **Connect** on the **Vehicles** tab. After Subaru ECU identification, RLiveTuner asks the engine controller for OBD-II Mode 09 data over the existing OpenPort serial connection. No 32-bit J2534 DLL or PowerShell helper is needed. The simulator does not supply a VIN.
+
+Check **ECU-reported VIN** against the vehicle or bench record. A replacement or cloned ECU may still report the donor VIN. If a vehicle is already open, save any edits before choosing **Switch vehicle** to see the matching profiles.
+
+![A single VIN match offers an Open button for the saved Legacy above the vehicle list.](images/vehicles-match.png)
+
+| What you see | What to do |
+| --- | --- |
+| One VIN match | Open the suggested profile. RLiveTuner leaves the choice to you. |
+| Shared VIN | Choose the correct record using the owner and profile ID. |
+| No match | Choose **New vehicle with this VIN**, enter the vehicle details, then **Create** and **Open vehicle**. |
+| Open profile has no VIN | Verify the vehicle, choose **Copy ECU-reported VIN into vehicle details**, then **Save vehicle details**. |
+| VIN mismatch | Review the selected profile. Automatic ECU ID assignment, log filing and active DTC capture pause while the VIN conflicts. A finished recording stays at the path shown by REC. |
+| VIN unavailable | Select the vehicle manually. Some ECUs omit the VIN or return invalid data. Disconnect and reconnect to try again. |
+
+In this example, the ECU reports a VIN ending in **002** and the open profile ends in **001**. Check the physical vehicle or bench label before changing the saved VIN. Use **Switch vehicle** to look for the correct record.
+
+![Red VIN mismatch warning above the saved Legacy profile, with Switch vehicle on the right.](images/vehicles-mismatch.png)
+
+Matching uses the entire 17-character VIN. Saved entries ignore surrounding spaces and letter case. RLiveTuner keeps the live result in memory until disconnect. Saving a VIN to a vehicle writes it to the local archive. Redact VINs from screenshots and shared vehicle records. This feature never writes a VIN to the ECU.
+
+**Calibration IDs** and **CVNs** (calibration verification numbers) appear separately when available. The ECU may report several of each. They do not populate the archive ROM ID or establish compatibility for flashing. Reconnect after a reflash to refresh these values.
+
+### Check the serial connection on the bench
+
+1. Record the expected VIN, calibration IDs and CVNs from a trusted scan. Close that tool so it releases the adapter.
+2. With stable bench power, select **openport** and **Connect**. Compare all 17 characters and each calibration record. On the reference Legacy ECU the expected IDs are `A2TB000N` and `33092304`, with CVN `E0C62880`.
+3. Choose **Later** if prompted for a ROM read. Verify the suggested profile or check the new vehicle form. No flash operation is needed.
+4. Start logging briefly and confirm that samples arrive. Stop and disconnect. The ECU-reported values should disappear while saved profile details remain. Reconnect and check that the values return.
 
 ## Save a revision
 
 Use **Import ROM revision** for an existing file. To archive changes from Editor, use **Archive open ROM as revision**. Supply a meaningful label and notes, for example `Baseline before sensor replacement`. The archive stores a copy, origin, size and SHA-256 digest. Identical files are rejected as duplicates.
 
-Use **Open in Editor** to load a stored copy, **Compare previous** to inspect differences, or **Edit** to revise the notes. Use **Save as** for changes to a stored copy so the original stays intact. A numbered file produced by the tuning workflow is separate from a filed revision. Import it if you want it listed under the vehicle.
+![ROM revisions listed newest first, with Compare previous beside Revision 01 and the original read below.](images/vehicles-revisions.png)
+
+Choose **Compare previous** on **Revision 01** to see what changed from **Original read**. Use **Open in Editor** to load a stored copy or **Edit** to revise its label and notes. Use **Save as** for changes to a stored copy so the original stays intact. A numbered file produced by the tuning workflow is separate from a filed revision. Import it if you want it listed under the vehicle.
 
 ## Find recordings and reports
 
-A completed recording is filed automatically when the open vehicle and connected ECU match. Wait for the **filed to vehicle** message before disconnecting. If filing fails, follow the path beside REC. To file an existing recording, use **Import log file** with the matching ECU connected. Use **Compare** to open a log comparison. Diagnostic history is available from Diagnostics even when disconnected.
+A completed recording is filed automatically when the open vehicle and connected ECU match. Wait for the **filed to vehicle** message before disconnecting. If filing fails, follow the path beside REC.
+
+![Logs section showing two idle recordings, their notes, and a Compare button beside each file.](images/vehicles-logs.png)
+
+To file an existing recording, use **Import log file** with the matching ECU connected. Select **Compare** beside a recording to open a log comparison. **Open logs folder** shows the archived files. Diagnostic history is available from **Diagnostics** even when disconnected.
+
+## Back up the archive
 
 | Location | Contents |
 | --- | --- |

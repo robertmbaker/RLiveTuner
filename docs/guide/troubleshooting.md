@@ -14,6 +14,14 @@
 | Stored DTCs show unavailable | Save the report. Check physical coverage and logger definitions. Unavailable data cannot confirm a clean scan. |
 | Copilot is offline | Check the configured endpoint and model, then restart. An MCP client can still use the local server without a model. |
 
+**Connected with zero samples.** Here the mock ECU is attached, but the counter still reads zero. Select channels in **Logger** and choose **Start**. Watch for the count to increase.
+
+![Attached mock ECU showing 0.0 out of 30 Hz and zero samples.](images/start-attached.png)
+
+**No fresh sample.** This example shows the gauges after sampling stopped. The dashes mean the reading is unknown, even for a channel that can legitimately read zero.
+
+![RPM, throttle, coolant temperature and voltage all displaying No fresh sample.](images/troubleshooting-stale.png)
+
 If the correct OpenPort COM port is known but discovery fails, an explicit override is available. Replace the example port with the confirmed device. Clear the override when it is no longer needed.
 
 ```powershell
@@ -24,7 +32,15 @@ Remove-Item Env:RLIVETUNER_OPENPORT_PORT
 
 ## ROM work
 
+**File not found.** Check both the ROM and **Defs** paths before investigating calibration IDs. In this example, `missing.xml` could not be opened. Browse to the correct file or folder and choose **Open ROM** again.
+
+![Editor showing a missing definitions path and Windows error 2.](images/troubleshooting-path.png)
+
 **No definitions match.** Confirm the calibration ID and the complete XML inheritance chain. The vehicle's ECU ID is different from the ROM's internal calibration ID. Never change an ID to force a match. A saved read remains usable after you locate matching definitions.
+
+**Trace has no cursor.** Check the warning below the table controls. Start logging channels that match both axes, then check [Trace](editor.md#trace-a-table) again.
+
+![Trace warning for unmatched X and Y channels.](images/editor-trace.png)
 
 **Backup fails before reading.** Stop logging. Check that the destination is absolute, new, writable, on a file system supporting hard links and ends in `.ecu-flash.bin`. Confirm the supported ECU and adapter. A filename collision needs a new destination.
 

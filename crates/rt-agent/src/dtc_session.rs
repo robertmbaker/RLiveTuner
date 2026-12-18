@@ -138,6 +138,8 @@ impl Session {
             Some("Save an identified ECU ID on the vehicle profile before scanning.")
         } else if !st.connected || st.ecu_id.is_empty() {
             Some("Connect to an identified ECU to read DTCs.")
+        } else if st.vin_conflict(&vehicle.vin) {
+            Some("The ECU-reported VIN differs from the saved vehicle.")
         } else if st.obd_candidate && st.running {
             Some("Stop logging before scanning active and stored DTCs.")
         } else if !vehicle.ecu_id.eq_ignore_ascii_case(&st.ecu_id) {
@@ -214,7 +216,7 @@ impl Session {
         }
         let store = Store::open_existing(&root).map_err(|e| e.to_string())?;
         let car = store.saved_vehicle(&id).map_err(|e| e.to_string())?;
-        if !car.ecu_id.eq_ignore_ascii_case(ecu) {
+        if st.vin_conflict(&car.vin) || !car.ecu_id.eq_ignore_ascii_case(ecu) {
             return Err("identified ECU does not match the saved vehicle".into());
         }
         let (reply, rx) = mpsc::channel();

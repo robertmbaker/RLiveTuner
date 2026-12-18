@@ -130,9 +130,26 @@ pub struct ExtraStatus {
     pub switches: Vec<(String, bool)>,
 }
 
+/// Read-only Mode 09 data for one connection. Never used for flash eligibility.
+#[derive(Clone, PartialEq)]
+pub struct VehicleInfo {
+    pub vin: Result<String, &'static str>,
+    pub calibration_ids: Vec<String>,
+    pub cvns: Vec<String>,
+}
+
+impl std::fmt::Debug for VehicleInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VehicleInfo")
+            .field("vin", &self.vin.as_ref().map(|_| "[redacted]"))
+            .finish_non_exhaustive()
+    }
+}
+
 /// Worker lifecycle/health for the status bar + `worker_status` tool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkerStatus {
+    pub vehicle_info: Option<VehicleInfo>,
     pub merpmod: crate::patch_catalog::MerpModProbe,
     /// where the live parameter list came from: built-in defaults or
     /// the RomRaider logger definitions resolved for the connected ECU
@@ -247,9 +264,36 @@ pub struct DynamicPushV2A8 {
     pub failure_phase: Option<&'static str>,
 }
 
+impl WorkerStatus {
+    pub fn reported_vin(&self) -> Option<&str> {
+        self.vehicle_info.as_ref()?.vin.as_deref().ok()
+    }
+
+    pub fn matching_vehicles<'a>(
+        &self,
+        vehicles: &'a [crate::tunestore::Vehicle],
+    ) -> Vec<&'a crate::tunestore::Vehicle> {
+        let Some(vin) = self.reported_vin() else {
+            return Vec::new();
+        };
+        vehicles
+            .iter()
+            .filter(|v| vin.eq_ignore_ascii_case(v.vin.trim()))
+            .collect()
+    }
+
+    pub fn vin_conflict(&self, saved: &str) -> bool {
+        !saved.trim().is_empty()
+            && self
+                .reported_vin()
+                .is_some_and(|vin| !vin.eq_ignore_ascii_case(saved.trim()))
+    }
+}
+
 impl Default for WorkerStatus {
     fn default() -> Self {
         Self {
+            vehicle_info: None,
             state: "INITIALIZED",
             running: false,
             connected: false,
