@@ -1,9 +1,6 @@
 //! Only two airflow table families may be trialled. No caller-supplied
 //! address, target AFR, cell, gain or cap crosses this boundary.
-use super::{
-    MAX_GAP_US, MIN_SAMPLES, Sample, Signal::*, Stage, envelope, hazard, report::median, steady,
-    trim,
-};
+use super::{MAX_GAP_US, Sample, Signal::*, Stage, envelope, hazard, report::median, steady, trim};
 use crate::maps::{Endian, RomDef, RomDoc, ST, TableDef};
 use crate::snapshot::RamTuneSnapshot;
 use serde::Serialize;
@@ -13,7 +10,7 @@ pub const CAL_ID: &[u8] = b"A2TB000N.A2TBAM16.250724";
 pub const CAL_ADDR: u32 = 0xe1e30;
 pub const APPROVAL_US: i64 = 30_000_000;
 pub const TRIAL_US: i64 = 30_000_000;
-const MAX_CELLS: usize = 4;
+pub const MIN_CELL_HITS: usize = 10;
 const VE_SCALE: f64 = 0.0000457763672;
 
 #[derive(Clone, Debug, Serialize)]
@@ -493,7 +490,8 @@ pub fn propose(
     for ((x, y), values) in bins {
         // Only count qualifying intervals. Leaving the bin cannot supply
         // the missing dwell time between two brief visits.
-        if values.len() < MIN_SAMPLES || values.iter().skip(1).map(|v| v.0).sum::<i64>() < 2_000_000
+        if values.len() < MIN_CELL_HITS
+            || values.iter().skip(1).map(|v| v.0).sum::<i64>() < 2_000_000
         {
             continue;
         }
@@ -507,13 +505,12 @@ pub fn propose(
         }
         if let Some(cell) = p.candidate(x, y, values.len(), error) {
             p.review.cells.push(cell);
-            if p.review.cells.len() == MAX_CELLS {
-                break;
-            }
         }
     }
     if p.review.cells.is_empty() {
-        return Err("No eligible cells. Need at least 20 steady samples across 2 s near one breakpoint, consistent +2 to +8% trim and room under the cumulative cap.".into());
+        return Err(format!(
+            "No eligible cells. Each needs at least {MIN_CELL_HITS} steady hits spanning 2 s near its breakpoint, consistent +2 to +8% trim and room under the cumulative cap."
+        ));
     }
     p.validate_table()?;
     let material = serde_json::to_vec(&(

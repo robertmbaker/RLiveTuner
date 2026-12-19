@@ -10,7 +10,7 @@ use rt_agent::{
     tune_assist::{self, ACCEPT, Analysis, REQUEST, REVERT},
 };
 use rt_comms::worker::assist::Phase;
-use rt_core::assist::{Range, Review, STAGES, Stage};
+use rt_core::assist::{MIN_CELL_HITS, Range, Review, STAGES, Stage};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 #[cfg(test)]
@@ -436,6 +436,19 @@ pub(super) fn review_details(ui: &mut Ui, p: &Review) {
         "{} s RAM only  ·  +{}% maximum per cell",
         p.trial_seconds, p.cap_pct
     ));
+    let count = p.cells.len();
+    ui.label(format!(
+        "{count} eligible cells · minimum {MIN_CELL_HITS} steady hits spanning 2 s per cell"
+    ));
+    let seconds = count * 2;
+    let hint = format!(
+        "Keep requires revisiting every cell for at least {seconds} s total, plus transitions."
+    );
+    if seconds >= p.trial_seconds as usize {
+        ui.colored_label(theme::WARN, format!("{hint} This exceeds the trial window. Analyze a shorter log segment before starting."));
+    } else {
+        ui.weak(hint);
+    }
     for c in &p.cells {
         ui.separator();
         let axis = match c.rpm {
@@ -445,7 +458,7 @@ pub(super) fn review_details(ui: &mut Ui, p: &Review) {
         ui.horizontal_wrapped(|ui| {
             ui.strong(axis);
             ui.label(format!(
-                "{} samples · {:+.2}% median trim",
+                "{} steady hits · {:+.2}% median trim",
                 c.samples, c.trim_pct
             ));
         });

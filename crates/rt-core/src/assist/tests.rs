@@ -376,15 +376,33 @@ fn table_and_calibration_changes_fail_closed() {
 }
 
 #[test]
-fn proposal_size_is_bounded_and_sensor_movement_does_not_fill_bins() {
+fn every_qualified_cell_is_included_and_transitions_do_not_count() {
     let mut f = Setup::new(false);
-    f.rows = observations(false, 180);
+    f.rows = observations(false, 190);
     for (i, r) in f.rows.iter_mut().enumerate() {
         r.set(MafV, 1. + (i / 30) as f64 * 0.1);
     }
     let p = f.plan().unwrap();
-    assert_eq!(p.review().cells.len(), 4);
-    assert!(p.review().cells.iter().all(|c| c.samples == 29));
+    // Six fully observed cells and one short visit to a seventh.
+    let cells = &p.review().cells;
+    assert_eq!(cells.len(), 6);
+    for (i, c) in cells.iter().enumerate() {
+        assert_eq!((c.y, c.samples), (10 + i, 29));
+    }
+}
+
+#[test]
+fn ten_steady_hits_qualify_but_nine_over_two_seconds_do_not() {
+    for sd in [false, true] {
+        let mut f = Setup::new(sd);
+        f.rows = observations(sd, 11);
+        for (i, r) in f.rows.iter_mut().enumerate() {
+            r.t_us = i as i64 * 250_000;
+        }
+        assert_eq!(f.plan().unwrap().review().cells[0].samples, 10);
+        f.rows.pop();
+        assert!(f.plan().unwrap_err().contains("10 steady hits"));
+    }
 }
 
 #[test]
