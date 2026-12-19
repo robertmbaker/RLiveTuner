@@ -1,13 +1,13 @@
 # RLiveTuner — Application Specification
 
-**Status:** v0.2 (2026-11-21) · **Language:** Rust (64-bit, x86_64-pc-windows-msvc) · **Origin:** feature-for-feature rewrite of PyRRhic (AGPL-3.0, Shamit Som) — protocol logic carried over deliberately; keep the resulting code AGPL-3.0-clean-room friendly (see §11).
+**Status:** AIClosedLoop branch snapshot (2026-12-19) · **Language:** Rust (64-bit, x86_64-pc-windows-msvc) · **Origin:** feature-for-feature rewrite of PyRRhic (AGPL-3.0, Shamit Som) — protocol logic carried over deliberately; keep the resulting code AGPL-3.0-clean-room friendly (see §11).
 
 ---
 
 ## 1. What it is
 
 RLiveTuner is a Subaru ECU live-logging and live-tuning workstation for
-SH7058-era Denso ECUs (SSM protocol over CAN / K-Line), rebuilt from the
+SH7058-era Denso ECUs (live SSM over CAN), rebuilt from the
 ground up in Rust with **AI as a first-class citizen**:
 
 1. **In-app AI chat panel** — a persistent conversational agent inside the
@@ -15,19 +15,16 @@ ground up in Rust with **AI as a first-class citizen**:
    telemetry, analyze logged sessions, explain DTCs, and propose/apply ROM
    & RAM tune changes through a *guarded tool registry* (same tools the
    external agents use).
-2. **MCP server built in** — the app exposes its entire instrument stack as
-   MCP (Model Context Protocol) tools over stdio and/or localhost TCP, so
-   external agents (Hermes, Claude Desktop, Cursor, custom scripts) drive
-   the same capability surface the chat panel uses.
-3. **AI-assisted configuration** — device setup, parameter selection,
-   logger query construction, definition/map loading, and RAM-tune table
-   staging are all reachable by the models through those tools; a human
-   confirms anything that touches the ECU (configurable policy).
+2. **MCP server** — external clients use the same tool registry as chat over
+   localhost TCP. See §7 for transport and approval limits.
+3. **AI-assisted configuration** — the copilot can inspect interfaces,
+   propose logging profiles, open ROMs with definitions and request RAM
+   operations. Logger definition selection and guided setup remain open.
 
-Everything PyRRhic already does correctly is preserved: SSM CAN + K-Line
-transport, ISO-TP reassembly, 0x27 security access (A2TB000N keymat),
-MerpMod RAM-tune live tuning, CSV logging, DTC status monitoring, switch
-bit parsing, and the native OpenPort 2.0 COM phy (no J2534 DLL).
+The live path implements SSM CAN, ISO-TP, security access, MerpMod RAM
+tuning, CSV logging, diagnostics, switch parsing and native OpenPort COM.
+Standalone SD configuration also supports K-Line. See §12 for milestones,
+§13 for feature status and §14 for physical flash acceptance criteria.
 
 ### MerpMod is the foundation
 RLiveTuner's advanced side is a **paired product**: host software + our
@@ -80,7 +77,7 @@ verification limits and recovery requirements. This is not universal ECU support
       ┌────────────────────┴──┐   ┌──────┴───────────────┴─────────┐
       │ MCP server (thread)   │   │   CommsWorker (dedicated OS    │
       │ JSON-RPC 2.0          │◄──┤   thread): init → poll loop →  │
-      │ stdio + TCP 127.0.0.1 │   │   decode → publish             │
+      │ TCP 127.0.0.1         │   │   decode → publish             │
       ├───────────────────────┤   ├────────────────────────────────┤
       │ AI agent loop (thread)│   │ PHY layer:                     │
       │ OpenAI-compatible API │   │  MockDriver │ OpenportCOM │    │
@@ -95,8 +92,8 @@ Crate layout (Cargo workspace `C:\Users\rbaker\source\repos\RLiveTuner`):
 | crate | contents |
 |---|---|
 | `rt-core` | config, parameter/dtype model, definitions loading, DTC/switch model, formulas, security (seed/key), SSM framing, ISO-TP deframe/frame, translator |
-| `rt-comms` | `Phy` trait, MockDriver (in-proc ECU emulator), OpenportCOM AT engine + ISO15765/ISO9141 phys, CommsWorker thread state machine, live-tune (MerpMod) engine |
-| `rt-agent` | tool registry (single source of truth), MCP server (JSON-RPC 2.0 over stdio/TCP), AI client (OpenAI-compatible chat + tool-use loop) |
+| `rt-comms` | `Phy` trait, MockDriver (in-proc ECU emulator), OpenportCOM AT engine + ISO15765 CAN transport, CommsWorker thread state machine, live-tune (MerpMod) engine |
+| `rt-agent` | tool registry (single source of truth), MCP server (JSON-RPC 2.0 over localhost TCP), AI client (OpenAI-compatible chat + tool-use loop) |
 | `rt-app` | eframe/egui application: layout, tabs, widgets, windows, status bar; binary entry |
 
 Dependency direction: `rt-app → rt-agent → rt-comms → rt-core`. Tests live
@@ -179,7 +176,7 @@ decoded sample rate and inter-sample gaps rather than relying on UI refresh.
 pub trait Phy: Send {
     fn initialize(&mut self) -> Result<()>;
     fn terminate(&mut self);
-    /// CAN-style: returns frames (id + payload). K-Line impl returns raw stream.
+    /// CAN-style: returns frames (id + payload). Raw K-Line streaming is a proposed extension.
     fn read(&mut self, num_msgs: usize, timeout_ms: u32) -> Vec<CanFrame>;
     fn write(&mut self, can_id: u32, payload: &[u8], timeout_ms: u32) -> Result<()>;
     fn clear_buffers(&mut self);
@@ -199,10 +196,13 @@ pub trait Phy: Send {
 - `check_receive_buffer` normalizes: data-only payload; NAKs and F0/F8
   write-acks keep their service byte for the worker's state machine
 
-### 4.3 SSM over K-Line (`SSM_ISO9141`)
+### 4.3 SSM over K-Line (`SSM_ISO9141`) — proposed
+
+Only the SD LogCfg generator offers `ssmk`. The desktop has no live
+K-Line connection path. The proposed transport would use the following.
+
 - header `80 <dest> F0 <len> <cmd> <data> <sum>`; resp validate
-  `req_cmd ^ resp_cmd == 0x40`; interrupt = 8×FF + flush. (Parity port;
-  CAN is the primary target.)
+  `req_cmd ^ resp_cmd == 0x40`; interrupt = 8×FF + flush.
 
 ### 4.4 Security access (service 0x27)
 - 16-round Feistel-style Denso transform (`calculate_key_from_seed` /
@@ -248,7 +248,7 @@ This is the entire OpenPort 2.0 workstream carried over:
   flow-control filter `atf6 3 64 4` + `[mask FFFFFFFF, pattern 0x7E8,
   flow 0x7E0]`, `att6 <len> 64 <budget>` — firmware owns ISO-TP framing,
   byte-identical to the `op20pt32.dll` reflash path
-- ISO9141 channel: raw stream read, PASS filter `[00][00]`
+- Proposed ISO9141 channel: raw stream read, PASS filter `[00][00]`
 - unit tests run against a scripted fake serial (port of the Python
   openport selftests incl. channel-in-use recovery and ERR_INVALID_MSG
   recovery) + optional live-cable bench test gated behind an env var
@@ -305,6 +305,9 @@ Faithful port of `MockSSMECUCan` + `MockCANDevice` (raw ISO-TP frames):
     — ECU-file override form, which carries `address=`/`elements=`
     instead of `type=` — by name-matching the base def's axis
     (`<table name="Engine Speed" …/>`), with X-then-Y position fallback.
+  - **Static Y axes** supply row labels and cell counts. Static labels do
+    not qualify a table for RAM redirection. Named switches use their full
+    encoded width. Non-finite edits and invalid inverse conversions are rejected.
   - **Implicit axis layout:** ECUFlash physical order is
     `[X axis][Y axis][cells]`; when a def omits axis addresses the axis
     arrays are anchored *backwards* from the table address (axes
@@ -393,7 +396,7 @@ RAM→ROM bake (counterpart of `commit_live_tune_to_rom`), and
 open the ECU link; only one adapter is ever attached (connecting swaps
 any live one out, dropping its security + RAM-tune state) — and
 `disconnect()` — detach it again (PHY closed, polling pauses even if
-Start was on) — see 7.3.
+Start was on).
 **Additional registry tools** — beyond the tools named above, the
 registry also carries: logging-profile tools (`list_logging_params`,
 `list/save/apply/delete_logging_profile`), `edit_map_axis` (edit one X/Y
@@ -415,7 +418,7 @@ per-session). Every action-tool execution appends an audit record
 (jsonl, timestamp, caller=agent|ui, args, result) to
 `%APPDATA%/RLiveTuner/audit.jsonl`.
 
-### 7.3 Editor tuning workflow
+### 7.1.1 Editor tuning workflow
 
 1. On a supported physical connection, offer a fresh read into the Editor,
    a file from disk or deferral. Never start ECU traffic from the prompt.
@@ -440,32 +443,36 @@ per-session). Every action-tool execution appends an audit record
    calibration bytes, not an independent proof of table definitions or boot.
 
 ### 7.2 MCP server
-- JSON-RPC 2.0; transports: **stdio** (client-spawned, `--mcp stdio`) and
-  **TCP localhost** (default `127.0.0.1:7381`, app always hosts this)
-- implements `initialize`, `tools/list`, `tools/call`, `ping`; tool
-  schemas auto-generated from the registry
-- notifications: `log/alert` (DTC transitions, drops, NAK storms) to
-  connected clients
+
+- Implemented in [mcp.rs](crates/rt-agent/src/mcp.rs) as line-delimited
+  JSON-RPC 2.0 over loopback TCP. Default port 7381, configurable through
+  `RLIVETUNER_MCP_PORT`. Check the displayed port if the default is busy.
+- Supports `initialize`, `tools/list`, `tools/call` and `ping`. Notifications
+  receive no replies. Tool schemas come from the shared registry.
+- Proposed extensions include client-spawned stdio and outbound `log/alert`
+  notifications for faults, dropped samples and communication failures.
 
 ### 7.3 In-app chat panel
-- docked right pane; conversation persisted per session
-- provider config: `base_url`, `model`, `api_key` (env
-  `RLIVETUNER_AI_KEY` or OS credential store; never in config files or
-  logs), temperature, max tool rounds
-- OpenAI-compatible `/chat/completions` with `tools`; tool calls execute
-  against the same registry (agent caller id) and loop until final
-  message; streamed deltas rendered live
-- context injection on demand only (not on every turn): the model can
-  *ask* for `read_log_window`/snapshots instead of us pushing tokens;
-  system prompt states the active defs, interface, and policy mode
-- "Analyze this log" quick-action: hands window stats + anomaly list +
-  sampled frames to the model
+
+- The collapsible left AI pane holds session chat and approval cards.
+  Ordinary chat uses OpenAI-compatible completions and the shared registry.
+  Replies appear after completion. Streaming text remains open.
+- [Provider configuration](crates/rt-agent/src/provider.rs) reads base URL
+  and model from environment or app configuration. The key comes only from
+  `RLIVETUNER_AI_KEY`. Temperature (0.2) and tool rounds (6) are fixed.
+  User controls and OS credential-store integration remain open.
+- Chat gets interface, protocol, ECU ID and policy context and can request
+  log windows. Comparison narration and Tune Assist explanations are
+  available. The latter sends a frozen summary on explicit Send, with no
+  tools, chat history or raw frames. A generic one-click anomaly report
+  with sampled frames remains outside these workflows.
 
 ### 7.4 AI-assisted configuration
-Setup coach: from `list_interfaces` + identify response the model can
-propose protocol/endpoint/param-set choices ("this ECU id is a 2008 LGT —
-enable P-params + the RAM tune floats"). All proposals go through action
-tools → confirmation cards.
+
+Logger → Setup drafts profile requests. Chat can list interfaces, inspect
+the connected ECU and apply named profiles under the active policy. An
+end-to-end coach for interface, protocol and definition selection, and the
+`set_log_definition` tool, remain open.
 
 ---
 
@@ -486,10 +493,11 @@ each ROM table opens a native OS window (editable grid + scale/offset
 preview). On Windows, the main window and map windows center on their
 monitor’s usable desktop at launch, accounting for borders, DPI, the taskbar
 and the initial map auto-fit. Moving a window later does not re-center it.
-Logger tab: one channel list on the left and **Live** (one gauge
-for each selected channel) and **Setup** (marker button, external
-wideband, AI profile request, profile notes) on the right. The profile
-picker sits above both. Each row offers Poll
+Logger has a channel list, profile picker and three views. **Live** shows
+gauges, **Setup** configures markers, widebands and profile requests, and
+**Tune Assist** reviews evidence and proposed changes. Trial status and
+**Revert now** remain visible across main tabs during monitoring.
+Each row offers Poll
 and, where the connected ECU supports it, Push at 20 or 100 Hz; each source
 has one color everywhere. Choosing a source means collect+record, never
 graph. Named logging profiles keep both the channels and their Push rates.
@@ -619,11 +627,12 @@ render **red** in the manager note line (not muted) so a blocked
 filing is never mistaken for a no-op.
 
 ## 9. Logging & artifacts
-CSV exactly PyRRhic-shaped: `Timestamp` + param names, ISO-8601 local,
-flush @10 s. Status/log line format mirrors worker semantics (DTC
-ACTIVE/cleared one-liners). App logging via `log`+`env_logger`, file
-sink `logs/rlivetuner-<date>.log`, Openport AT traffic at debug level
-(ascii + hex dumps) for bench work.
+[CSV recording](crates/rt-comms/src/worker/log_csv.rs) uses OpenPort-style
+`sample,time` followed by channel columns. The row index starts at one.
+Time is elapsed seconds with millisecond precision. Missing values are
+empty. Recorded takes include the final `__rlivetuner_marker` column.
+The writer flushes every 300 rows and at completion. Application logs
+use `%APPDATA%\RLiveTuner\logs\rt-app-<unix-seconds>.log`.
 
 ## 10. Testing strategy (mirrors PyRRhic practice)
 1. unit: security round-trip + known vectors (seed `1337c0de` → key
@@ -658,55 +667,57 @@ sink `logs/rlivetuner-<date>.log`, Openport AT traffic at debug level
    on the mock ECU, tune a cell live, reconnect (ROM model reloaded
    from the untouched file), `commit_live_tune_to_rom` must bake the
    ECU's RAM bytes into the model, `save_rom` a new file that reopens
-   with the tuned value — the whole 7.3 workflow in one test
+   with the tuned value — the §7.1.1 live-tune workflow in one test
 
 ## 11. Licensing and distribution
 The desktop program is an AGPL-3.0-or-later adaptation of PyRRhic. FastECU-derived portions retain GPL terms. See [third-party notices](THIRD_PARTY.md) and [release review](docs/license-review.md). The desktop export includes eight [Subaru flash kernels and corresponding source](crates/rt-comms/kernels/PROVENANCE.md). Diagnostics permits experimental SH7058 ISO 15765 reads only on the matching Legacy bench profile. The other seven entries are references. Section 14 applies to the separate external bench build. The export excludes MerpMod firmware, vehicle ROMs, patches, external definition packs and the expanded TSV.
 
 ## 12. Milestones
-- M0 scaffold: workspace, config, CI-able `cargo test` green on mock — **done**
-- M1 comms parity: SSM CAN + mock + openport + security + logging to CSV — **done**
-- M2 UI parity: logger tab, telemetry charts, DTC strip, dashboard
-  gauges (§13 item 8), status bar, settings — **done**
-- M3 live tune + editor windows: MerpMod RAM live-tune shipped **inside the
-  Editor tab** — **done** (per-table RAM-view toggle, load/enable/pull,
-  verified B7 push, RAM↔ROM bake, commit-to-ROM; standalone RAM-tree status
-  view pending → §13 item 9)
-- M4 agent: tool registry + MCP + policy/audit — **DONE** (47 tools on
-  127.0.0.1:7381, Confirm/ReadOnly/Unattended policy, audit.jsonl,
-  integration tests)
-- M5 chat panel + AI config; analysis quick-actions — **DONE** (always-visible
-  left chat pane: OpenAI-compatible provider via RLIVETUNER_AI_KEY/BASE/MODEL,
-  tool-call rounds over the same registry, confirmation cards in-UI)
-- M6 vehicle/tune manager: per-vehicle store, sha256 revisions, identity
-  gates, log filing — **done** (CSV auto-filing on REC stop shipped;
-  def-revision tracking pending)
-- M7: physical read/write and checksum implemented for the supported profile;
-  qualification remains open (§14.8). Proposed priorities are in §13.4.
+
+This snapshot covers the local `AIClosedLoop` branch. The workspace run
+for the code in `a38a291` (GitHub checkout `442d91f`) passed 379 tests with 30 ignored. Formatting and strict
+workspace Clippy passed. Ignored tests give no acceptance evidence.
+Physical results below apply only to the named hardware and builds.
+
+| Milestone | Implemented | Remaining work |
+|---|---|---|
+| M0 · Foundation | Rust workspace, mock tests and CI | Keep hardware and private-fixture checks separate |
+| M1 · Communications | SSM CAN, OpenPort, mock, security and CSV | Live K-Line (§4.3) |
+| M2 · Desktop | Logger, Telemetry, gauges, diagnostics and status | External CAN sensors and switch-controlled recording |
+| M3 · Editor and live tuning | Native map windows, RAM controls, verified writes, RAM capture and the Editor RAM tree (§13.1 item 9) | Broader firmware coverage |
+| M4 · Agent | Shared registry, localhost MCP, approvals and audit | Stdio, outbound alerts and logger definition selection |
+| M5 · Copilot | Chat, profile requests, comparison narration and Tune Assist summaries | Streaming replies, provider controls and guided setup |
+| M6 · Vehicles | SHA-256 tune revisions, identity checks and automatic log filing | Record the exact definition revision with each tune |
+| M7 · Flash | Supported SH7058 backup, differential write, checksum repair and resident readback | Complete simulation, independent checks and recovery qualification (§14) |
+
+The current registry contains 79 tools (69 in the [catalog](crates/rt-agent/src/registry/catalog.rs),
+five diagnostic tools and five Tune Assist tools). Use `tools/list` for
+the running build.
 
 ## 13. Feature roadmap (prioritized)
 
-The numbering below preserves the original list from `ebab49e`. Shipped
-means the host workflow exists in the UI and shared AI/MCP registry, not
-that every firmware variant or physical configuration has been tested.
+The numbering preserves the original list from `ebab49e`. Host status
+describes what is present in this checkout. The final column records
+qualification limits and extensions separately. Branch work is not a
+claim of publication or hardware acceptance.
 
 ### 13.1 Host-side top 10 — implementation ledger
 
-| # | Feature | Status | Remaining acceptance or scope |
+| # | Feature | Host status | Evidence or outstanding work |
 |---|---|---|---|
-| 1 | Enhanced diagnostics | Shipped | General ECM clear acknowledged on A2TB000N; individual learned values not measured. |
-| 2 | Push v2 | Shipped | Broader catalogs and ECU-side buffering are separate firmware work. |
-| 3 | Session comparison | Shipped | Pull pairing is heuristic. |
-| 4 | Closed-loop tuning assist | Partial | Host implementation tested in simulation. Physical qualification pending. |
-| 5 | ROM and definition comparison | Shipped | Table/span preflight is not a full flash verification. |
-| 6 | Event markers | Shipped | Switch-controlled recording is separate. |
-| 7 | Independent sensor acquisition | Shipped | Serial health, TGV and MerpMod source comparison, mock protocol simulation and target error. Physical qualification pending. |
-| 8 | Dashboard and alarms | Shipped | See channel and freshness constraints below. |
-| 9 | Patch catalog / live manager | Shipped | A2TBAM16 OpenPort retest passed: all four signatures verified on connection (`rt-app-1797140398.log`, 2026-12-13 05:40:04 UTC). |
-| 10 | Backup, write and checksum | Shipped | Resident readback and reconnect passed on A2TB000N; recovery drill outstanding. |
+| 1 | Enhanced diagnostics | Implemented | A2TB000N acknowledged a general ECM clear. Individual learning changes remain unmeasured. Selective adaptation clearing is mock-only. |
+| 2 | Push v2 | Implemented | 60-entry A2TBAM16 catalog. Broader catalogs and ECU buffering remain open. |
+| 3 | Session comparison | Implemented | Pull pairing is heuristic. |
+| 4 | Closed-loop tuning assist | Experimental on AIClosedLoop | Simulation only. Physical routing, monitoring and recovery tests required. |
+| 5 | ROM and definition comparison | Implemented | Preflight verifies selected tables or spans. Revision metadata lacks definition history. |
+| 6 | Event markers | Implemented | Switches can mark events. Switch-controlled recording remains open. |
+| 7 | Independent sensor acquisition | Implemented | Serial and ECU source comparison tested in simulation. Physical controller, voltage and timing checks remain open. |
+| 8 | Dashboard and alarms | Implemented | Local gauges only. See freshness limits below. |
+| 9 | Patch catalog and live manager | Implemented | Four signatures verified on A2TBAM16 with OpenPort (`rt-app-1797140398.log`, 2026-12-13 05:40:04 UTC). Other linked builds need verification. |
+| 10 | Backup, write and checksum | Implemented | Resident readback and reconnect passed on A2TB000N. Independent comparison and recovery drill outstanding. |
 
-**Totals:** 9 shipped, 1 partial, 0 planned. Firmware (§13.2) and secondary
-ideas (§13.3) are not counted twice. See §13.4 for proposed sequencing.
+All ten have host workflows on this branch. Tune Assist remains experimental.
+Firmware work and additional application features are tracked separately below.
 
 1. **Vehicle active DTC scans; stored diagnostics (simulated and experimental OBD).**
    Diagnostics → **Scan DTCs** requires an open saved vehicle and a connected,
@@ -811,6 +822,27 @@ ideas (§13.3) are not counted twice. See §13.4 for proposed sequencing.
    and VE paths are eligible. The bus worker verifies the baseline, monitors
    fresh samples, attempts rollback on guard violations and requires improved
    observations before manual acceptance. Capture and flash remain separate.
+
+   **Evidence rules on this branch**
+
+   - Each eligible cell needs 10 steady hits in one live session and consistent
+     +2% to +8% median combined trim. Each hit uses two consecutive guarded
+     readings near the same breakpoint. Separate visits count together.
+     There is no minimum dwell time or fixed cell-count limit. The 1–120 s
+     report window controls recent checks independently of accumulated hits.
+   - Idle can separate visits without contributing hits. Logging stops, RAM
+     or channel changes, lost data, gaps over 250 ms, incompatible operating
+     conditions and faults invalidate accumulated evidence. CSV and simulation
+     are analysis only. The full limits are in the linked guide.
+   - Per-cell increases are limited to 1% MAF or 0.5% VE per trial and
+     2% or 1% respectively relative to verified flash. Approval expires
+     after 30 s. The separate 30 s trial requires at least 20 fresh steady
+     comparisons and improved trim in every changed cell before Keep.
+     Both approval and Keep require fresh scans of all mapped active faults.
+     During the trial only selected fault bits are monitored continuously.
+     The host attempts rollback on guard failure or expiry. A lost connection
+     can leave RAM unverified. No ECU-side integrity watchdog is established.
+
 5. **ROM/definition diff between revisions.** Editor → Compare ROM and
    Vehicles → Tunes → Compare both compare open edits, local images, and
    archived revisions against their respective definitions. Heat shading
@@ -949,6 +981,10 @@ ideas (§13.3) are not counted twice. See §13.4 for proposed sequencing.
     Do not infer W3/W4 acceptance from a successful CRC comparison alone.
 
 ### 13.2 Firmware-side roadmap (our MerpMod fork)
+
+The following describes integration targets. Existing patch signatures or
+table names alone do not verify the complete firmware and host workflow.
+
 Co-designed with the host items above; each patch feature lands with its
 def-file entries, RAM window profile entry, and registry/UI surfacing in
 the same release.
@@ -959,9 +995,18 @@ the same release.
   window. The v1 firmware patch is `docs/MerpMod-dynamic-push.patch`;
   see `docs/dynamic-push-v2.md` for v2. Ring-buffer/burst logging remains
   future work.
-- **Per-cylinder knock margin + knock-event logging** (retard per cyl,
-  event timestamps) → sharper AI guardrails (4) and red-pin activity
-  strip per cylinder.
+- **Per-cylinder knock telemetry — proposed, unverified on A2TB000N.**
+  The A2TB000N.A2TBAM16.250724 logger XML maps aggregate Knock Sum
+  (`E114`) to ECU `52125A5007`. Its cylinder counters (`E165`–`E168`)
+  have no mapping for this ID. Feedback and learned corrections describe
+  ECU response and cannot identify which cylinder generated an event.
+  First verify whether the ECU already records cylinder-specific decisions.
+  Otherwise evaluate read-only capture of the ECU knock decision with the
+  originating combustion window, crank/cam phase and event sequence.
+  Validate cylinder numbering and processing delay against synchronized
+  reference data. Preserve unknown attribution on ambiguity or sync loss.
+  Keep event counts, actual timing corrections and measured knock margins
+  distinct. No cylinder-specific control is implied.
 - **Tune-select input hardening**: Si-Drive-style map selection driven by
   steering-wheel/OBD/pin inputs; chosen map becomes a logged param.
 - **Launch control / traction / torque-limiter live tables** for patched
@@ -974,7 +1019,7 @@ the same release.
   tune window, revert to ROM copies on corruption — pairs with the
   host's failed-pull reconciliation rules (§6).
 
-### 13.3 Honorable mentions (next shelf)
+### 13.3 Additional application features — open
 - **Def editor / table discovery**: author and patch def XMLs in-app,
   semi-automatic table discovery for ROMs with missing defs (partially
   carved out of scope by the ROM-compatibility roadmap, but the authoring
@@ -1165,8 +1210,9 @@ verifying.
 4. `0x02` timing across a 128 KiB block — budget the extra-long timeout
    from the bench dry-run, not from the 1 KiB page timing.
 
-### 14.7 Simulation parity (planned)
-Extend `mock_flash`/`ecusim` with a BEEF-kernel model: a writable 1 MiB
+### 14.7 Simulation parity (partial)
+Synthetic backup, checksum, block layout and readback tests exist.
+Full write and recovery simulation remains open. Extend `mock_flash`/`ecusim` with a BEEF-kernel model: a writable 1 MiB
 synthetic flash with the real block table, erase-to-`0xFF`, buffer →
 validate/commit semantics, and `0x02` CRCs computed by the sim. The whole
 state machine (diff, partial writes, abort, restore, dry-run) must be
@@ -1174,6 +1220,11 @@ exercised offline. Simulation gates every unit/integration test but can
 never satisfy a physical acceptance stage.
 
 ### 14.8 Physical acceptance checklist (criteria, not a results log)
+
+See §13.1 item 10 for the recorded write. No separate W1/W2 reports
+were found in `docs/bench`. W3 has resident readback and reconnect
+evidence, with independent comparison outstanding. W4 remains open.
+
 - **W1** Dry-run of the *current* flashed image → 0 changed blocks;
   proves the no-change path without changing flash.
 - **W2** Dry-run (`0x21` + `0x23`) of a *modified* image (harmless byte,
