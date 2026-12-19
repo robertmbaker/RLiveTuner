@@ -576,13 +576,12 @@ impl RtApp {
                 .button("📂")
                 .on_hover_text("open the sessions folder")
                 .clicked()
+                && let Some(dir) = csv.parent()
             {
-                if let Some(dir) = csv.parent() {
-                    #[cfg(windows)]
-                    std::process::Command::new("explorer").arg(dir).spawn().ok();
-                    #[cfg(not(windows))]
-                    std::process::Command::new("xdg-open").arg(dir).spawn().ok();
-                }
+                #[cfg(windows)]
+                std::process::Command::new("explorer").arg(dir).spawn().ok();
+                #[cfg(not(windows))]
+                std::process::Command::new("xdg-open").arg(dir).spawn().ok();
             }
             ui.separator();
         }
@@ -621,11 +620,10 @@ impl RtApp {
                     st.interface
                 )
             } else {
-                format!(
-                    "attach the selected adapter and open the ECU link \
+                "attach the selected adapter and open the ECU link \
                      (only one adapter can be connected at a time; \
                      connecting while one is live swaps it out)"
-                )
+                    .to_string()
             })
             .clicked()
         {

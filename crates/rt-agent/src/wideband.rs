@@ -62,7 +62,11 @@ fn assignments(get: impl Fn(u32, usize) -> Option<Vec<u8>>) -> Option<Value> {
         }
     }
     let cells = get(0xea0dc, 22)?;
-    let flat = cells.chunks_exact(2).all(|cell| cell == &cells[..2]);
+    let flat = cells
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .all(|cell| cell == &cells[..2]);
     Some(
         json!({"left":left,"right":right,"flat_scaling":flat,"mode":get(0xea07c,1)?[0],"conflict":left.len()>1||right.len()>1}),
     )

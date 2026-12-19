@@ -298,7 +298,9 @@ fn parse_ihex(text: &str) -> Result<(u32, Vec<u8>, HexStyle)> {
         let digit = |c: &u8| char::from(*c).to_digit(16);
         let Some(bytes) = body
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| Some((digit(&pair[0])? << 4 | digit(&pair[1])?) as u8))
             .collect::<Option<Vec<u8>>>()
         else {
@@ -671,18 +673,17 @@ impl DefStore {
     pub fn match_rom(&self, rom: &RomDoc) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (i, rd) in self.roms.iter().enumerate() {
-            if let (Some(a), Some(s)) = (rd.id_addr, rd.id_string.as_deref()) {
-                if let Some(bytes) = rom.get(a, s.len()) {
-                    if bytes == s.as_bytes() {
-                        let score = rd
-                            .tables
-                            .iter()
-                            .filter(|t| t.complete() && t.fits(rom))
-                            .count();
-                        if best.map_or(true, |(_, b)| score > b) {
-                            best = Some((i, score));
-                        }
-                    }
+            if let (Some(a), Some(s)) = (rd.id_addr, rd.id_string.as_deref())
+                && let Some(bytes) = rom.get(a, s.len())
+                && bytes == s.as_bytes()
+            {
+                let score = rd
+                    .tables
+                    .iter()
+                    .filter(|t| t.complete() && t.fits(rom))
+                    .count();
+                if best.is_none_or(|(_, b)| score > b) {
+                    best = Some((i, score));
                 }
             }
         }
@@ -882,10 +883,10 @@ fn scan_rom_headers_file(path: &Path) -> Vec<RomHeaderMeta> {
                             if let Ok(v) = a.unescape_value() {
                                 cur_xmlid = v.trim().to_string();
                             }
-                        } else if k.as_ref() == "base" {
-                            if let Ok(v) = a.unescape_value() {
-                                cur_base = Some(v.trim().to_string());
-                            }
+                        } else if k.as_ref() == "base"
+                            && let Ok(v) = a.unescape_value()
+                        {
+                            cur_base = Some(v.trim().to_string());
                         }
                     }
                 } else if in_rom && name == "romid" {
@@ -908,10 +909,11 @@ fn scan_rom_headers_file(path: &Path) -> Vec<RomHeaderMeta> {
                 if !saw_root {
                     saw_root = true;
                 }
-                if local.as_ref() == "table" || local.as_ref() == "scaling" {
-                    if root_is_single_rom && romid_done {
-                        break;
-                    }
+                if (local.as_ref() == "table" || local.as_ref() == "scaling")
+                    && root_is_single_rom
+                    && romid_done
+                {
+                    break;
                 }
             }
             Ok(Event::Text(t)) => {
@@ -1136,10 +1138,10 @@ fn merge_blocks(
         by_ids.entry(b.xmlid.clone()).or_default().push(i);
     }
     for bi in 0..blocks.len() {
-        if let Some(rom) = filter_rom {
-            if !block_matches_rom(blocks[bi].id_addr, blocks[bi].id_string.as_deref(), rom) {
-                continue;
-            }
+        if let Some(rom) = filter_rom
+            && !block_matches_rom(blocks[bi].id_addr, blocks[bi].id_string.as_deref(), rom)
+        {
+            continue;
         }
         let mut chain: Vec<usize> = Vec::new();
         let mut visiting: HashSet<usize> = HashSet::new();
@@ -1176,9 +1178,8 @@ fn merge_blocks(
             if t.kind == Kind::D2 && t.sizey == 0 {
                 t.sizey = 1;
             }
-            // ECUFlash physical layout: the axis arrays follow the cell
-            // array (X first, then Y). Most base defs never spell out
-            // axis addresses — they are implied by the table address.
+            // Most base defs never spell out axis addresses — they are
+            // implied by the table address.
             let declared_axis = t.x.is_some() || t.y.is_some();
             // 1D scalar with no axis nodes and no elements: single value.
             // Some defs mislabel these type="3D"; with no axes it's a lie
@@ -1200,10 +1201,10 @@ fn merge_blocks(
                         (t.sizex * t.x.as_ref().map(|ax| ax.st).unwrap_or(ST::F32).size()) as u32;
                     let ybytes =
                         (t.sizey * t.y.as_ref().map(|ax| ax.st).unwrap_or(ST::F32).size()) as u32;
-                    if let Some(y) = t.y.as_mut().filter(|ax| ax.addr.is_none()) {
-                        if a > ybytes {
-                            y.addr = Some(a - ybytes);
-                        }
+                    if let Some(y) = t.y.as_mut().filter(|ax| ax.addr.is_none())
+                        && a > ybytes
+                    {
+                        y.addr = Some(a - ybytes);
                     }
                     if let Some(x) = t.x.as_mut().filter(|ax| ax.addr.is_none()) {
                         let y0 = t.y.as_ref().and_then(|ax| ax.addr);
@@ -1513,10 +1514,10 @@ fn apply_table(node: &Node, store: &mut Merge) {
     let ty = node.attr("type").unwrap_or("");
     let i = store.entry(name);
     let t = &mut store.map[i];
-    if let Some(v) = node.attr("category") {
-        if !v.is_empty() {
-            t.category = v.to_string();
-        }
+    if let Some(v) = node.attr("category")
+        && !v.is_empty()
+    {
+        t.category = v.to_string();
     }
     match ty {
         "3D" => t.kind = Kind::D3,
@@ -1533,15 +1534,14 @@ fn apply_table(node: &Node, store: &mut Merge) {
     if let Some(sn) = node
         .attr("scaling")
         .filter(|s| !s.is_empty() && *s != "ChecksumFix")
+        && let Some((sc, st)) = store.scal.get(sn)
     {
-        if let Some((sc, st)) = store.scal.get(sn) {
-            if node.attr("storagetype").and_then(ST::parse).is_none() {
-                if let Some(st) = st {
-                    t.st = *st;
-                }
-            }
-            reg_scaling = Some(sc.clone());
+        if node.attr("storagetype").and_then(ST::parse).is_none()
+            && let Some(st) = st
+        {
+            t.st = *st;
         }
+        reg_scaling = Some(sc.clone());
     }
     if let Some(e) = node.attr("endian") {
         t.endian = if e.eq_ignore_ascii_case("little") {
@@ -1603,10 +1603,9 @@ fn apply_table(node: &Node, store: &mut Merge) {
                     } else if my && !mx {
                         is_y = true;
                     } else if !mx && !my {
-                        if t.x.as_ref().map_or(true, |a| a.name.is_empty()) && t.x.is_some() {
+                        if t.x.as_ref().is_none_or(|a| a.name.is_empty()) && t.x.is_some() {
                             is_x = true;
-                        } else if t.y.as_ref().map_or(true, |a| a.name.is_empty()) && t.y.is_some()
-                        {
+                        } else if t.y.as_ref().is_none_or(|a| a.name.is_empty()) && t.y.is_some() {
                             is_y = true;
                         }
                     }
@@ -1648,14 +1647,14 @@ fn apply_table(node: &Node, store: &mut Merge) {
                 }
                 // named scaling reference: carries units/expr AND the axis
                 // storagetype (eg axis scaling="volts" -> float)
-                if let Some(sn) = c.attr("scaling") {
-                    if let Some((sc, st)) = store.scal.get(sn) {
-                        ax.scaling = sc.clone();
-                        if c.attr("storagetype").and_then(ST::parse).is_none() {
-                            if let Some(st) = st {
-                                ax.st = *st;
-                            }
-                        }
+                if let Some(sn) = c.attr("scaling")
+                    && let Some((sc, st)) = store.scal.get(sn)
+                {
+                    ax.scaling = sc.clone();
+                    if c.attr("storagetype").and_then(ST::parse).is_none()
+                        && let Some(st) = st
+                    {
+                        ax.st = *st;
                     }
                 }
                 if let Some(e) = c.attr("endian") {
@@ -1793,11 +1792,21 @@ impl RomDoc {
     }
 
     pub fn edit_axis(&mut self, def: &TableDef, is_x: bool, idx: usize, eng: f64) -> Result<()> {
-        let ax = if is_x { def.x.as_ref() } else { def.y.as_ref() };
+        let (ax, len) = if is_x {
+            (def.x.as_ref(), def.sizex)
+        } else {
+            (def.y.as_ref(), def.sizey)
+        };
         let ax = ax.ok_or_else(|| Error::Parse("axis not defined".into()))?;
         let a = ax
             .addr
             .ok_or_else(|| Error::Parse("axis has no address".into()))?;
+        if idx >= len {
+            let axis = if is_x { "x" } else { "y" };
+            return Err(Error::Parse(format!(
+                "{axis}-axis index {idx} outside 0..{len}"
+            )));
+        }
         let raw = eval_formula(&ax.scaling.to_byte, eng)?;
         self.write_raw(a + idx as u32 * ax.st.size() as u32, ax.st, ax.endian, raw)
     }
@@ -2149,6 +2158,9 @@ mod tests {
         assert!(doc.cell_edited(t, 1, 0));
         doc.edit_axis(t, false, 0, 900.0).unwrap(); // raw = 900/0.1 = 9000
         assert_eq!(&doc.image[0x24..0x26], &9000u16.to_be_bytes());
+        let before = doc.image.clone();
+        assert!(doc.edit_axis(t, false, t.sizey, 900.0).is_err());
+        assert_eq!(doc.image, before);
 
         doc.revert_table(t);
         assert_eq!(doc.image[0x12], 120);

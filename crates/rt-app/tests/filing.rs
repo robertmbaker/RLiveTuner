@@ -16,7 +16,7 @@ fn tmp_store(tag: &str) -> (Store, PathBuf) {
 #[test]
 fn filed_take_lands_in_vehicle_logs_and_gates_on_ecu() {
     let (store, dir) = tmp_store("gate");
-    let v = store.create_vehicle("Subaru", "Legacy GT", "2008");
+    let v = store.create_vehicle("Subaru", "Legacy GT", "2008").unwrap();
 
     let csv = dir.join("take.csv");
     std::fs::write(&csv, "sample,time,RPM\n1,0.000,800\n2,0.100,900\n").unwrap();

@@ -40,9 +40,9 @@ pub const P_TIMER_60MIN: u32 = 132;
 pub const P_TIMER_24HOUR: u32 = 136;
 pub const P_ENGINE_MODE: u32 = 146;
 pub const P_COMM_STATE: u32 = 152;
-pub const P_Gear_Commanded: u32 = 159;
+pub const P_GEAR_COMMANDED: u32 = 159;
 pub const P_CHECK_ENG_LIGHT: u32 = 160;
-pub const P_MALFUNCTION_Lamp: u32 = 161;
+pub const P_MALFUNCTION_LAMP: u32 = 161;
 pub const P_SYSTEM_REVISION: u32 = 162;
 
 /// 4-byte float RAM variables (full ECU addresses)

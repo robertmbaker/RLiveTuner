@@ -13,6 +13,7 @@
 //!   * every sample via a bounded lock-free channel (CSV writer +
 //!     graphs; a full queue drops samples, counting them, instead of
 //!     slowing the bus loop).
+//!
 //! Commands (start/stop/params/unlock/write) arrive on a channel and
 //! are drained between poll cycles, so nothing contends with the
 //! request/response path.
@@ -2058,6 +2059,37 @@ mod tests {
         wait(&|s| s.running);
         answers.store(true, Ordering::SeqCst);
         wait(&|s| s.connected && s.state == "LOGGING" && s.total_samples > 0);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn connecting_after_start_reports_logging() {
+        let mut handle = spawn_worker(
+            None,
+            Translator::new(builtin_param_set()),
+            "",
+            20,
+            None,
+            None,
+            Default::default(),
+        );
+        let wait = |what: &str, want: &dyn Fn(&WorkerStatus) -> bool| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !want(&handle.status.load()) {
+                assert!(Instant::now() < end, "{what}: {:?}", handle.status.load());
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        handle.send(WorkerCommand::Start).unwrap();
+        wait("no adapter", &|s| s.running && s.state == "NO_ADAPTER");
+        handle
+            .send(WorkerCommand::Connect {
+                phy: Box::new(MockCanPhy::new(EcuSim::new())),
+                label: "mock".into(),
+            })
+            .unwrap();
+        wait("samples", &|s| s.total_samples > 0);
+        assert_eq!(handle.status.load().state, "LOGGING");
         handle.shutdown();
     }
 

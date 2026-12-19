@@ -65,7 +65,7 @@ fn comparison_resolves_the_archived_revision_and_rejects_mixed_units() {
     let xml = fs::read_to_string(&bd).unwrap().replace("psi", "kPa");
     fs::write(&bd, xml).unwrap();
     let store = Store::open(f.0.join("archive")).unwrap();
-    let mut vehicle = store.create_vehicle("Subaru", "Legacy", "2008");
+    let mut vehicle = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
     vehicle.rom_id = "CALID001".into();
     let vehicle = store.update_vehicle(vehicle).unwrap();
     let rev = store

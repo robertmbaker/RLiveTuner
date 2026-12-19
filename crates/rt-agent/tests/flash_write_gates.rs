@@ -28,7 +28,10 @@ fn flash_write_tools_always_queue_confirmation_even_unattended() {
         "agent",
     )
     .expect("queued result, not error");
-    assert_eq!(out["queued"], true, "write tool ran without confirmation: {out}");
+    assert_eq!(
+        out["queued"], true,
+        "write tool ran without confirmation: {out}"
+    );
     assert!(out["confirmation_id"].is_number());
     assert_eq!(s.pending.lock().unwrap().len(), 1);
 
@@ -39,7 +42,10 @@ fn flash_write_tools_always_queue_confirmation_even_unattended() {
         "agent",
     )
     .expect("queued result, not error");
-    assert_eq!(out["queued"], true, "restore ran without confirmation: {out}");
+    assert_eq!(
+        out["queued"], true,
+        "restore ran without confirmation: {out}"
+    );
     assert_eq!(s.pending.lock().unwrap().len(), 2);
 }
 
@@ -61,7 +67,7 @@ fn write_gates_refuse_without_connected_matching_ecu() {
         }),
         "ui",
     );
-    let err = out.err().expect("must refuse without a physical adapter");
+    let err = out.expect_err("must refuse without a physical adapter");
     assert!(err.contains("no write traffic sent"), "unexpected: {err}");
 
     let out = registry::call(
@@ -70,6 +76,6 @@ fn write_gates_refuse_without_connected_matching_ecu() {
         &json!({"expected_ecu_id": "52125A5007", "connection_epoch": 1}),
         "ui",
     );
-    let err = out.err().expect("must refuse without a physical adapter");
+    let err = out.expect_err("must refuse without a physical adapter");
     assert!(err.contains("no write traffic sent"), "unexpected: {err}");
 }

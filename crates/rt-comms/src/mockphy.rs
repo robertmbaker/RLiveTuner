@@ -58,6 +58,7 @@ impl MockCanPhy {
     }
 
     /// Fake an adapter supply reading for gate tests.
+    #[cfg(test)]
     pub fn with_battery_mv(mut self, mv: u32) -> Self {
         self.battery_mv = Some(mv);
         self

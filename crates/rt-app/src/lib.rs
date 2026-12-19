@@ -10,13 +10,13 @@ mod gauge_ui_e2e;
 mod log_compare_e2e;
 mod log_compare_ui;
 mod marker_timeline;
-mod telemetry_graph;
-#[cfg(test)]
-mod telemetry_ui_e2e;
 #[cfg(test)]
 mod push_ui_e2e;
 #[cfg(test)]
 mod rom_compare_e2e;
 pub mod session;
+mod telemetry_graph;
+#[cfg(test)]
+mod telemetry_ui_e2e;
 pub mod theme;
 mod window_placement;

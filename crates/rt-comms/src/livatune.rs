@@ -88,11 +88,11 @@ pub const ADDR_MASK: u32 = 0x00FF_FFFF;
 
 /// E1969 `MerpMod RAM Tune Max Tables` window start (default
 /// `start_addr` parameter; cf. can_livetune_smoketest.py:45).
-pub const DEFAULT_START_ADDR: u32 = 0xFFB1_24;
+pub const DEFAULT_START_ADDR: u32 = 0x00FF_B124;
 /// E1969 `MerpMod RAM Tune End` window end (default `end_addr`
 /// parameter; exclusive bound, matching `range(start, end)` in
 /// ssm.py:569 and `ram_size = end - start` in merpmod.py:45).
-pub const DEFAULT_END_ADDR: u32 = 0xFFBF_90;
+pub const DEFAULT_END_ADDR: u32 = 0x00FF_BF90;
 
 /// Max bytes per ramtune (B7) write chunk. PyRRhic's 0xF6=246
 /// (`SSMTranslator._max_write_payload`, ssm.py:430) was for the B0
@@ -715,7 +715,7 @@ impl MerpModLiveTune {
     pub fn allocated_tables(&self) -> Vec<&RamTable> {
         self.rom_addresses()
             .iter()
-            .filter_map(|a| self.tables.get(&a))
+            .filter_map(|a| self.tables.get(a))
             .collect()
     }
 
@@ -797,7 +797,6 @@ impl MerpModLiveTune {
             .collect();
         add.union(&remove)
             .cloned()
-            .into_iter()
             .filter_map(|k| self.tables.get(&k))
             .collect()
     }
@@ -873,12 +872,12 @@ impl MerpModLiveTune {
             t.live_bytes.as_mut().unwrap()[index] = value;
             t.data_off
         };
-        if let Some(off) = data_off {
-            if let Some(buf) = self.bytes.as_mut() {
-                let pos = off + index;
-                if pos < buf.len() {
-                    buf[pos] = value;
-                }
+        if let Some(off) = data_off
+            && let Some(buf) = self.bytes.as_mut()
+        {
+            let pos = off + index;
+            if pos < buf.len() {
+                buf[pos] = value;
             }
         }
         Ok(())
@@ -906,12 +905,11 @@ impl MerpModLiveTune {
             }
             t.data_off
         };
-        if let Some(off) = data_off {
-            if let Some(buf) = self.bytes.as_mut() {
-                if off + data.len() <= buf.len() {
-                    buf[off..off + data.len()].copy_from_slice(data);
-                }
-            }
+        if let Some(off) = data_off
+            && let Some(buf) = self.bytes.as_mut()
+            && off + data.len() <= buf.len()
+        {
+            buf[off..off + data.len()].copy_from_slice(data);
         }
         Ok(())
     }
@@ -1323,7 +1321,7 @@ impl MerpModLiveTune {
             let mut diff = self.get_modified_bytes(true);
             let stable_layout = num != 0
                 && diff.range(..data_start).all(|(&addr, &value)| {
-                    addr >= ram_headers && (addr - ram_headers) % 4 == 0 && value == 0
+                    addr >= ram_headers && (addr - ram_headers).is_multiple_of(4) && value == 0
                 });
             if stable_layout {
                 let data = diff.split_off(&data_start);
@@ -1406,8 +1404,8 @@ where
 mod tests {
     use super::*;
 
-    const ROM_A: u32 = 0x004A_10;
-    const ROM_B: u32 = 0x009C_00;
+    const ROM_A: u32 = 0x0000_4A10;
+    const ROM_B: u32 = 0x0000_9C00;
 
     /// A pull must re-attach registered tables to the homes the ECU
     /// handed them (order/positions are the ECU's choice), adopt the
@@ -1607,14 +1605,14 @@ mod tests {
     #[test]
     fn check_allocatable_rejects_oversized_table() {
         let lt = fresh_model();
-        let big = RamTable::new(0x0010_00, vec![0u8; lt.total_size()]);
+        let big = RamTable::new(0x0000_1000, vec![0u8; lt.total_size()]);
         assert!(!lt.check_allocatable(&big));
-        let fits = RamTable::new(0x0010_00, vec![0u8; lt.total_size() - 8]);
+        let fits = RamTable::new(0x0000_1000, vec![0u8; lt.total_size() - 8]);
         // PendingSize on a clean ECU is AllocatedSize = 8, so
         // 8 + (size-8) + 8 > size: even that is rejected (merpmod.py:54
         // charges 8 header bytes on top of PendingSize).
         assert!(!lt.check_allocatable(&fits));
-        let roomy = RamTable::new(0x0010_00, vec![0u8; lt.total_size() - 16]);
+        let roomy = RamTable::new(0x0000_1000, vec![0u8; lt.total_size() - 16]);
         assert!(lt.check_allocatable(&roomy));
     }
 
@@ -2245,9 +2243,9 @@ mod tests {
         let ecu = FakeEcu::new(lt.start_address(), lt.total_size());
         lt.pull(&mut |a, l| ecu.read(a, l)).unwrap();
 
-        let big = RamTable::new(0x0020_00, (0u8..=255u8).cycle().take(300).collect());
+        let big = RamTable::new(0x0000_2000, (0u8..=255u8).cycle().take(300).collect());
         lt.register_table(big);
-        lt.stage_allocation(0x0020_00).unwrap();
+        lt.stage_allocation(0x0000_2000).unwrap();
         let chunks = lt
             .push(&mut |a, d| ecu.write(a, d), &mut |a, l| ecu.read(a, l))
             .unwrap();

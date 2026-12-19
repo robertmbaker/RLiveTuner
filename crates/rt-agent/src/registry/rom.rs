@@ -104,14 +104,10 @@ pub(super) fn get_rom_table(s: &Session, args: &Value) -> Result<Value, String> 
     let si = args["scale_idx"].as_u64().unwrap_or(0) as usize;
     let sc = t.scaling(si);
     let d = rs.doc.decode(t).map_err(|e| e.to_string())?;
-    let cell_eng = |v: f64| {
-        eval_formula(&sc.expr, v)
-            .map(|x| round2(x))
-            .unwrap_or(f64::NAN)
-    };
+    let cell_eng = |v: f64| eval_formula(&sc.expr, v).map(round2).unwrap_or(f64::NAN);
     let axis_eng = |ax: &rt_core::maps::AxisDef, raw: f64| {
         eval_formula(&ax.scaling.expr, raw)
-            .map(|x| round2(x))
+            .map(round2)
             .unwrap_or(f64::NAN)
     };
     let rows: Vec<Value> = (0..t.sizey)
@@ -202,10 +198,6 @@ pub(super) fn edit_map_axis(s: &Session, args: &Value) -> Result<Value, String> 
     let idx = req_u64(args, "index")? as usize;
     let eng = req_f64(args, "value")?;
     let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
-    let len = if is_x { t.sizex } else { t.sizey };
-    if idx >= len {
-        return Err(format!("{axis_s}-axis index {idx} outside 0..{len}"));
-    }
     rs.doc
         .edit_axis(t, is_x, idx, eng)
         .map_err(|e| e.to_string())?;

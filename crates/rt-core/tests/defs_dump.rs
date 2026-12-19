@@ -1,8 +1,7 @@
 // scratch harness: inspect defs merge chain + editable scores for A2TB00xx (not part of the suite)
 use rt_core::maps::{RomDoc, eval_formula, load_defs};
 
-const ROM: &str =
-    r"fixtures/08-USDM-LGT-LTD-5MT.hex";
+const ROM: &str = r"fixtures/08-USDM-LGT-LTD-5MT.hex";
 
 #[test]
 #[ignore = "needs the private fixtures/ folder"]

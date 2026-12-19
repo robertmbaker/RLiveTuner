@@ -5,13 +5,12 @@
 // Modified work distributed WITHOUT ANY WARRANTY. See LICENSE and THIRD_PARTY.md.
 
 //! SSM service/request constants and packet builders — port of PyRRhic
-//! `comms/protocol/ssm.py` request builders for the CAN path (K-Line
-//! checksum helpers included; CAN framing itself is in rt-comms).
+//! `comms/protocol/ssm.py` request builders for the CAN path (CAN framing
+//! itself is in rt-comms).
 
 pub const SERVICE_IDENTIFY: u8 = 0xAA;
 pub const SERVICE_READ_ADDRESSES: u8 = 0xA8;
 pub const SERVICE_READ_BLOCK: u8 = 0xA0;
-pub const SERVICE_READ_MEMORY: u8 = 0xA4;
 pub const SERVICE_WRITE_BLOCK: u8 = 0xB0;
 pub const SERVICE_WRITE_ADDRESSES: u8 = 0xB8;
 /// MerpMod-patched RAM-tune writer (bench A2TB000N, `_RamtuneWriteSvc`
@@ -62,7 +61,9 @@ pub fn addr3(addr: u32) -> [u8; 3] {
 
 /// Decode 3-byte address chunks (A8 request lists, response echoes).
 pub fn parse_address_list(body: &[u8]) -> Vec<u32> {
-    body.chunks_exact(3)
+    body.as_chunks::<3>()
+        .0
+        .iter()
         .map(|c| ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32)
         .collect()
 }
@@ -113,9 +114,4 @@ pub fn nak_message(service: u8) -> Vec<u8> {
 /// NAK with an explicit code (security-denied 0x33, invalid-key 0x35...).
 pub fn secure_nak_message(service: u8, code: u8) -> Vec<u8> {
     vec![RESP_NACK, service, code]
-}
-
-/// K-Line packet checksum: sum of every byte after the length byte.
-pub fn kline_checksum(payload: &[u8]) -> u8 {
-    payload.iter().fold(0u8, |s, b| s.wrapping_add(*b))
 }

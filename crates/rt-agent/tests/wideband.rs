@@ -56,8 +56,8 @@ fn wideband_policy_and_scope() {
     let root = std::env::temp_dir().join(format!("wb-{}", std::process::id()));
     let store = rt_core::tunestore::Store::open(&root).unwrap();
     *s.store_root.lock().unwrap() = root.clone();
-    let a = store.create_vehicle("Subaru", "Legacy", "2008");
-    let b = store.create_vehicle("Subaru", "Legacy", "2009");
+    let a = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
+    let b = store.create_vehicle("Subaru", "Legacy", "2009").unwrap();
     let epoch = s.set_dtc_vehicle(Some(&a.id));
     let args = json!({"vehicle_epoch":epoch,"operation":"save","config":{"port":"COM99","protocol":"aem_afr","stoich":14.7}});
     s.set_policy(Policy::Unattended);

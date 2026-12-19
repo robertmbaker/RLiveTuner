@@ -159,7 +159,10 @@ impl RtApp {
         };
         let (sha, _) = Store::hash_file(src);
         if let Some(same) = store.find_tune_by_sha(vid, &sha) {
-            return format!("Not added. The same ROM is already here as '{}'", same.label);
+            return format!(
+                "Not added. The same ROM is already here as '{}'",
+                same.label
+            );
         }
         let adopted = self.adopt_rom_id(vid, rom_id);
         let filed = self
@@ -203,8 +206,7 @@ impl RtApp {
             })
             .unwrap_or_default();
         if rom_id.is_empty() {
-            self.mgr_note =
-                "Not added. The open ROM matches no known calibration.".into();
+            self.mgr_note = "Not added. The open ROM matches no known calibration.".into();
             return;
         }
         let staging = self.mgr_store.as_ref().map(|s| {

@@ -264,10 +264,10 @@ impl Store {
     /// RLIVETUNER_MANAGER_ROOT override, else the configured root, else
     /// %USERPROFILE%\Documents\RLiveTuner\Manager (HOME on posix).
     pub fn default_root() -> PathBuf {
-        if let Ok(r) = std::env::var("RLIVETUNER_MANAGER_ROOT") {
-            if !r.is_empty() {
-                return PathBuf::from(r);
-            }
+        if let Ok(r) = std::env::var("RLIVETUNER_MANAGER_ROOT")
+            && !r.is_empty()
+        {
+            return PathBuf::from(r);
         }
         let home = std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
@@ -388,6 +388,7 @@ impl Store {
         )?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn file_dtc_report(
         &self,
         vid: &str,
@@ -446,7 +447,7 @@ impl Store {
         write_json(&self.marker_trigger_file(vid)?, trigger)
     }
 
-    pub fn create_vehicle(&self, make: &str, model: &str, year: &str) -> Vehicle {
+    pub fn create_vehicle(&self, make: &str, model: &str, year: &str) -> Result<Vehicle> {
         let mut base = slug(&format!("{year}-{make}-{model}"));
         if base.is_empty() {
             base = "vehicle".into();
@@ -475,10 +476,10 @@ impl Store {
             updated: now_epoch(),
         };
         let dir = self.vdir(&v.id);
-        fs::create_dir_all(dir.join("roms")).ok();
-        fs::create_dir_all(dir.join("logs")).ok();
-        write_json(&dir.join("vehicle.json"), &v).ok();
-        v
+        fs::create_dir_all(dir.join("roms"))?;
+        fs::create_dir_all(dir.join("logs"))?;
+        write_json(&dir.join("vehicle.json"), &v)?;
+        Ok(v)
     }
 
     /// persists caller's edits (bumps `updated`)
@@ -689,16 +690,15 @@ impl Store {
         let mut out = Vec::new();
         if let Ok(rd) = fs::read_dir(self.root.join("profiles")) {
             for e in rd.flatten() {
-                if e.path().extension().and_then(|x| x.to_str()) == Some("json") {
-                    if let Ok(txt) = fs::read_to_string(e.path()) {
-                        if let Ok(pr) = serde_json::from_str::<LogProfile>(&txt) {
-                            out.push(pr);
-                        }
-                    }
+                if e.path().extension().and_then(|x| x.to_str()) == Some("json")
+                    && let Ok(txt) = fs::read_to_string(e.path())
+                    && let Ok(pr) = serde_json::from_str::<LogProfile>(&txt)
+                {
+                    out.push(pr);
                 }
             }
         }
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out.sort_by_key(|a| a.name.to_lowercase());
         out
     }
 
@@ -712,9 +712,12 @@ impl Store {
     /// names that differ only in punctuation share one.
     fn own_profile(&self, name: &str) -> Result<()> {
         match self.get_profile(name) {
-            Some(old) if !old.name.eq_ignore_ascii_case(name.trim()) => Err(Error::Config(
-                format!("the name is too similar to the saved profile '{}'", old.name),
-            )),
+            Some(old) if !old.name.eq_ignore_ascii_case(name.trim()) => {
+                Err(Error::Config(format!(
+                    "the name is too similar to the saved profile '{}'",
+                    old.name
+                )))
+            }
             _ => Ok(()),
         }
     }

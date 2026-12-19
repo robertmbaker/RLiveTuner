@@ -22,7 +22,7 @@ fn fixture(tag: &str) -> (RtApp, std::path::PathBuf) {
         "ui",
     )
     .unwrap();
-    let app = RtApp::new(s, "mock".into(), "editor".into(), "");
+    let app = RtApp::new(s, "mock", "editor", "");
     (app, root)
 }
 
@@ -760,7 +760,7 @@ fn unsaved_edits_show_until_saved_and_ask_before_they_are_dropped() {
     let (mut app, root) = fixture("unsaved");
     let ctx = Context::default();
     let size = egui::vec2(1000.0, 700.0);
-    let mut note = |app: &mut RtApp| {
+    let note = |app: &mut RtApp| {
         let out = paint(&ctx, size, vec![], |ui| app.draw_frame(ui));
         let mut found = labels(&out).into_iter().map(|(text, _)| text);
         found.find(|t| t.contains("edited location(s)")).unwrap()

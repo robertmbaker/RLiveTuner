@@ -66,6 +66,9 @@ struct CsvTake {
     projection: Option<Vec<Option<usize>>>,
 }
 
+/// The file of a recording that ended, and how it went.
+type FinishedTake = (PathBuf, Result<CsvDone, String>);
+
 impl CsvTake {
     fn write(&mut self, mut frame: SampleFrame, layout: &Arc<ColumnLayout>) {
         if frame.t_micros < self.from_micros {
@@ -174,7 +177,7 @@ pub struct Session {
     next_take_id: AtomicU64,
     take_schema_gate: Mutex<()>,
     csv_thread: Mutex<Option<thread::JoinHandle<()>>>,
-    csv_finished: Arc<Mutex<VecDeque<(PathBuf, Result<CsvDone, String>)>>>,
+    csv_finished: Arc<Mutex<VecDeque<FinishedTake>>>,
     /// last CSV file produced by set_recording (empty until the
     /// first REC press); a NEW timestamped file is made per press
     csv_path: Mutex<PathBuf>,
@@ -563,14 +566,10 @@ fn fresh_csv_path() -> std::io::Result<PathBuf> {
 
 /// %APPDATA%/RLiveTuner (SPEC.md §9); ./AppData/RLiveTuner fallback.
 pub fn app_dir() -> PathBuf {
-    let mut dir = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    if dir == PathBuf::from(".") {
-        dir.push("AppData/RLiveTuner");
-    } else {
-        dir.push("RLiveTuner");
-    }
+    let dir = match std::env::var_os("APPDATA") {
+        Some(dir) => PathBuf::from(dir).join("RLiveTuner"),
+        None => PathBuf::from("./AppData/RLiveTuner"),
+    };
     std::fs::create_dir_all(&dir).ok();
     dir
 }

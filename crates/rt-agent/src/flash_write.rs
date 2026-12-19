@@ -64,12 +64,13 @@ fn gates(
     let profile_name = status
         .denso_backup
         .ok_or("unsupported: write requires the matching physical adapter + identified ECU; no write traffic sent")?;
-    let profile = BackupProfile::from_name(profile_name)
-        .ok_or("unknown backup profile on worker status")?;
+    let profile =
+        BackupProfile::from_name(profile_name).ok_or("unknown backup profile on worker status")?;
     if !profile.spec().writable {
         return Err("profile is read-only; this ECU cannot be written".into());
     }
-    if !status.connected || expected_ecu_id != status.ecu_id
+    if !status.connected
+        || expected_ecu_id != status.ecu_id
         || connection_epoch != status.connection_epoch
     {
         return Err("write target changed; refresh worker status and select again".into());
@@ -87,14 +88,10 @@ fn gates(
 /// The recovery promise is only real if the recorded backup FILE is
 /// still intact. Re-hash it at write time; mismatch => refuse.
 fn verify_backup_artifact(s: &Session, record: &rt_core::snapshot::BackupRecord) -> Option<String> {
-    let published = s.last_flash_backup.lock().unwrap().clone();
-    let published = match published {
-        Some(p) => p,
-            // App restarted since the backup: the worker-side record
-            // still gates the write, but there is no path to verify or
-            // restore from. Surface it as a warning via the result.
-        None => return None,
-    };
+    // App restarted since the backup: the worker-side record still gates the
+    // write, but there is no path to verify or restore from. Surface it as a
+    // warning via the result.
+    let published = s.last_flash_backup.lock().unwrap().clone()?;
     match load_image(Path::new(&published.path), record.size as usize) {
         Ok((_, sha)) if sha == published.sha256 && sha == record.sha256 => None,
         Ok((_, sha)) => Some(format!(
@@ -107,7 +104,6 @@ fn verify_backup_artifact(s: &Session, record: &rt_core::snapshot::BackupRecord)
         )),
     }
 }
-
 
 /// Operator override for the adapter supply floor (OpenPort VBAT read;
 /// REAL writes only; dry runs warn and never block). Present only when
@@ -128,6 +124,7 @@ fn fix_checksum_arg(fields: &serde_json::Map<String, Value>) -> bool {
         .unwrap_or(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_write(
     s: &Session,
     profile: BackupProfile,
@@ -160,19 +157,27 @@ fn run_write(
         Some((true, _, _)) => {}
         Some((false, stored, required)) => {
             if !fix_checksum {
-                record_evidence(&evidence_dir, &json!({"gate":"checksum","ok":false,"image_sha256":image_sha,
-                    "checksum_stored":format!("{stored:08X}"),"checksum_required":format!("{required:08X}")}));
+                record_evidence(
+                    &evidence_dir,
+                    &json!({"gate":"checksum","ok":false,"image_sha256":image_sha,
+                    "checksum_stored":format!("{stored:08X}"),"checksum_required":format!("{required:08X}")}),
+                );
                 return Err(format!(
                     "image quad checksum does not close: stored {stored:08X}, required {required:08X}; refusing to write (pass fix_checksum=true for in-memory correction)"
                 ));
             }
             if a2tb_fix_quad_checksum(&mut image).is_none() {
-                return Err("internal: checksum repair reported no progress on a broken quad".into());
+                return Err(
+                    "internal: checksum repair reported no progress on a broken quad".into(),
+                );
             }
             written_sha = rt_core::sha256_hex(&image);
-            record_evidence(&evidence_dir, &json!({"gate":"checksum","ok":true,"repaired":true,
+            record_evidence(
+                &evidence_dir,
+                &json!({"gate":"checksum","ok":true,"repaired":true,
                 "source_image_sha256":image_sha,"written_image_sha256":written_sha,
-                "checksum_stored":format!("{stored:08X}"),"checksum_required":format!("{required:08X}")}));
+                "checksum_stored":format!("{stored:08X}"),"checksum_required":format!("{required:08X}")}),
+            );
             log::warn!(
                 "flash write: edited image quad checksum REPAIRED in memory \
                  {stored:08X} -> {required:08X}; source {image_sha}, bytes written {written_sha}"
@@ -202,23 +207,29 @@ fn run_write(
         Ok(Ok(rep)) => rep,
         Ok(Err(e)) => {
             let msg = e.to_string();
-            record_evidence(&evidence_dir, &json!({
-                "gate":"complete","ok":false,"image_sha256":written_sha,"source_image_sha256":image_sha,
-                "dry_run":dry_run,
-                "seconds":started.elapsed().as_secs_f64(),"error":msg,
-                "phase":write_phase_name(progress.phase.load(Ordering::Relaxed)),
-            }));
+            record_evidence(
+                &evidence_dir,
+                &json!({
+                    "gate":"complete","ok":false,"image_sha256":written_sha,"source_image_sha256":image_sha,
+                    "dry_run":dry_run,
+                    "seconds":started.elapsed().as_secs_f64(),"error":msg,
+                    "phase":write_phase_name(progress.phase.load(Ordering::Relaxed)),
+                }),
+            );
             return Err(msg);
         }
         Err(e) => {
             let msg = format!(
                 "flash write did not complete: {e}; the kernel stays resident — do NOT power-cycle before checking bus state"
             );
-            record_evidence(&evidence_dir, &json!({
-                "gate":"complete","ok":false,"image_sha256":written_sha,"source_image_sha256":image_sha,
-                "dry_run":dry_run,
-                "seconds":started.elapsed().as_secs_f64(),"error":msg,
-            }));
+            record_evidence(
+                &evidence_dir,
+                &json!({
+                    "gate":"complete","ok":false,"image_sha256":written_sha,"source_image_sha256":image_sha,
+                    "dry_run":dry_run,
+                    "seconds":started.elapsed().as_secs_f64(),"error":msg,
+                }),
+            );
             return Err(msg);
         }
     };
@@ -296,7 +307,8 @@ fn run_write(
 }
 
 fn evidence_directory(s: &Session) -> Result<PathBuf, String> {
-    let root = s.vehicle_artifact_root(&s.worker.status.load())?
+    let root = s
+        .vehicle_artifact_root(&s.worker.status.load())?
         .unwrap_or_else(|| s.store_root.lock().unwrap().join("unfiled"));
     Ok(root.join("flash-write-evidence"))
 }
@@ -325,7 +337,13 @@ pub(crate) fn execute(s: &Session, args: &Value) -> Result<Value, String> {
     let fields = args
         .as_object()
         .ok_or("expected an object of tool arguments")?;
-    for k in ["profile", "path", "expected_image_sha256", "expected_ecu_id", "connection_epoch"] {
+    for k in [
+        "profile",
+        "path",
+        "expected_image_sha256",
+        "expected_ecu_id",
+        "connection_epoch",
+    ] {
         if !fields.contains_key(k) {
             return Err(format!("{k} is required"));
         }
@@ -333,7 +351,12 @@ pub(crate) fn execute(s: &Session, args: &Value) -> Result<Value, String> {
     let dry_run = dry_run(args)?;
     let profile = match args["profile"].as_str() {
         Some(BackupProfile::NAME_SH7058) => BackupProfile::Sh7058DensoCan1MiB,
-        _ => return Err(format!("explicitly select the {} profile", BackupProfile::NAME_SH7058)),
+        _ => {
+            return Err(format!(
+                "explicitly select the {} profile",
+                BackupProfile::NAME_SH7058
+            ));
+        }
     };
     let (expected_ecu_id, connection_epoch) = flash_target(args)?;
     let (gated_profile, epoch, backup_record) = gates(s, expected_ecu_id, connection_epoch)?;
@@ -347,10 +370,10 @@ pub(crate) fn execute(s: &Session, args: &Value) -> Result<Value, String> {
     // must still hash to the recorded value (SPEC §14.3). With no
     // backup on record the write proceeds but warns: there is no
     // on-bus recovery source until one is taken.
-    if let Some(record) = &backup_record {
-        if let Some(msg) = verify_backup_artifact(s, record) {
-            return Err(msg);
-        }
+    if let Some(record) = &backup_record
+        && let Some(msg) = verify_backup_artifact(s, record)
+    {
+        return Err(msg);
     }
     let backup_note = match backup_record {
         None => Some(
@@ -442,16 +465,24 @@ mod tests {
     fn evidence_stays_with_the_vehicle_selected_at_start() {
         let root = std::env::temp_dir().join(format!("rt-evidence-{}", std::process::id()));
         let store = rt_core::tunestore::Store::open(&root).unwrap();
-        let a = store.create_vehicle("Subaru", "Legacy", "2008");
-        let b = store.create_vehicle("Subaru", "Legacy", "2008");
+        let a = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
+        let b = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
         let s = Session::start(30, None);
         *s.store_root.lock().unwrap() = root.clone();
-        assert_eq!(evidence_directory(&s).unwrap(), root.join("unfiled/flash-write-evidence"));
+        assert_eq!(
+            evidence_directory(&s).unwrap(),
+            root.join("unfiled/flash-write-evidence")
+        );
         s.set_dtc_vehicle(Some(&a.id));
         let dir = evidence_directory(&s).unwrap();
         s.set_dtc_vehicle(Some(&b.id));
         record_evidence(&dir, &json!({"dry_run": true}));
-        assert_eq!(dir, root.join("vehicles").join(&a.id).join("flash-write-evidence"));
+        assert_eq!(
+            dir,
+            root.join("vehicles")
+                .join(&a.id)
+                .join("flash-write-evidence")
+        );
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
         assert!(!evidence_directory(&s).unwrap().exists());
         fs::remove_dir_all(root).unwrap();
@@ -462,7 +493,9 @@ mod tests {
         // The restore tool never runs without explicit identity +
         // epoch; argument validation is the first gate, before status.
         assert!(execute_restore_args_reject(&json!({})));
-        assert!(execute_restore_args_reject(&json!({"expected_ecu_id":"52125A5007"})));
+        assert!(execute_restore_args_reject(
+            &json!({"expected_ecu_id":"52125A5007"})
+        ));
         assert!(execute_restore_args_reject(&json!({"connection_epoch":1})));
         assert!(execute_restore_args_reject(&json!({
             "expected_ecu_id":"52125A5007","connection_epoch":1,"dry_run":"yes"
@@ -479,7 +512,9 @@ mod tests {
                 return true;
             }
         }
-        if let Some(d) = fields.get("dry_run") && !d.is_boolean() {
+        if let Some(d) = fields.get("dry_run")
+            && !d.is_boolean()
+        {
             return true;
         }
         false

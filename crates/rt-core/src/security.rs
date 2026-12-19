@@ -59,7 +59,7 @@ pub fn calculate_key_from_seed(seed: [u8; 4], keymat: &[u16; 16]) -> [u8; 4] {
         let ek = f(index);
         s = ((ek ^ wbe) + (wtgi << 16)) & U32;
     }
-    s = ((s >> 16) + (s << 16)) & U32;
+    s = s.rotate_left(16);
     s.to_be_bytes()
 }
 
@@ -67,11 +67,11 @@ pub fn calculate_key_from_seed(seed: [u8; 4], keymat: &[u16; 16]) -> [u8; 4] {
 #[cfg(test)]
 pub fn calculate_seed_from_key(key: [u8; 4], keymat: &[u16; 16]) -> [u8; 4] {
     let mut s = u32::from_be_bytes(key);
-    s = ((s >> 16) + (s << 16)) & U32;
-    for ki in 0..16 {
+    s = s.rotate_left(16);
+    for &k in keymat {
         let new_hi = s >> 16;
         let new_lo = s & U16;
-        let mut index = (new_hi ^ keymat[ki] as u32) & U16;
+        let mut index = (new_hi ^ k as u32) & U16;
         index = (index + (index << 16)) & U32;
         let ek = f(index);
         let wbe = (ek ^ new_lo) & U16;

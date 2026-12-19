@@ -5,10 +5,8 @@
 use rt_agent::registry;
 use serde_json::json;
 
-const ROM: &str =
-    r"fixtures/08-USDM-LGT-LTD-5MT.hex";
-const DEFS: &str =
-    r"fixtures/SubaruDefs/ECUFlash/subaru standard";
+const ROM: &str = r"fixtures/08-USDM-LGT-LTD-5MT.hex";
+const DEFS: &str = r"fixtures/SubaruDefs/ECUFlash/subaru standard";
 
 fn have_files() -> bool {
     std::path::Path::new(ROM).exists() && std::path::Path::new(DEFS).exists()

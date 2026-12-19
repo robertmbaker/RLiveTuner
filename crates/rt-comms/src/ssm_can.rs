@@ -188,10 +188,10 @@ impl SsmCan {
                         }
                         continue;
                     }
-                    if let Some(msg) = self.deframer.push_can_frame(f.id, &f.data) {
-                        if reply.is_none() {
-                            reply = Some(msg);
-                        }
+                    if let Some(msg) = self.deframer.push_can_frame(f.id, &f.data)
+                        && reply.is_none()
+                    {
+                        reply = Some(msg);
                     }
                 }
                 reply

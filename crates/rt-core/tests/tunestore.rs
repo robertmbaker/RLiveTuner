@@ -19,9 +19,19 @@ fn tmp_store(tag: &str) -> Store {
 }
 
 #[test]
+fn a_vehicle_that_cannot_be_written_is_an_error() {
+    let store = tmp_store("blocked");
+    let vehicles = store.root().join("vehicles");
+    fs::remove_dir(&vehicles).unwrap();
+    fs::write(&vehicles, "").unwrap();
+    assert!(store.create_vehicle("Subaru", "Legacy", "2008").is_err());
+    fs::remove_dir_all(store.root()).unwrap();
+}
+
+#[test]
 fn vehicle_and_revision_lifecycle() {
     let store = tmp_store("life");
-    let v = store.create_vehicle("Subaru", "Legacy GT", "2008");
+    let v = store.create_vehicle("Subaru", "Legacy GT", "2008").unwrap();
     assert!(v.id.starts_with("2008-subaru-legacy-gt-"));
     assert_eq!(store.list_vehicles().len(), 1);
 
@@ -45,7 +55,7 @@ fn vehicle_and_revision_lifecycle() {
 
     // ids are collision-proof for identical make/model/year, and the
     // id doubles as the dir name (never shown in the list view)
-    let twin = store.create_vehicle("Subaru", "Legacy GT", "2008");
+    let twin = store.create_vehicle("Subaru", "Legacy GT", "2008").unwrap();
     assert_ne!(twin.id, v.id);
     assert_eq!(store.list_vehicles().len(), 2);
 
@@ -184,7 +194,7 @@ fn reported_vin_matches_profiles_without_guessing_from_firmware() {
         }),
         ..Default::default()
     };
-    let mut car = store.create_vehicle("Subaru", "Legacy GT", "2008");
+    let mut car = store.create_vehicle("Subaru", "Legacy GT", "2008").unwrap();
     car.rom_id = "A2TB000N".into();
     car.vin = "4S3BL676586".into();
     store.update_vehicle(car.clone()).unwrap();
@@ -198,7 +208,7 @@ fn reported_vin_matches_profiles_without_guessing_from_firmware() {
         status.matching_vehicles(&store.list_vehicles())[0].id,
         car.id
     );
-    let mut bench = store.create_vehicle("Bench", "Donor", "");
+    let mut bench = store.create_vehicle("Bench", "Donor", "").unwrap();
     bench.vin = car.vin.clone();
     store.update_vehicle(bench).unwrap();
     assert_eq!(status.matching_vehicles(&store.list_vehicles()).len(), 2);
@@ -211,7 +221,7 @@ fn reported_vin_matches_profiles_without_guessing_from_firmware() {
 #[test]
 fn a_damaged_list_is_never_replaced() {
     let store = tmp_store("damaged");
-    let mut v = store.create_vehicle("Subaru", "Legacy", "2008");
+    let mut v = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
     v.rom_id = "A2TB000N".into();
     v.ecu_id = "52125A5007".into();
     let v = store.update_vehicle(v).unwrap();
@@ -252,7 +262,7 @@ fn a_damaged_list_is_never_replaced() {
 fn one_damaged_dtc_report_does_not_hide_the_others() {
     use rt_core::tunestore::{DtcSource, StoredScan};
     let store = tmp_store("dtc-damaged");
-    let mut v = store.create_vehicle("Subaru", "Legacy", "2008");
+    let mut v = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
     v.ecu_id = "52125A5007".into();
     let v = store.update_vehicle(v).unwrap();
     let good = store
@@ -266,7 +276,11 @@ fn one_damaged_dtc_report_does_not_hide_the_others() {
             Default::default(),
         )
         .unwrap();
-    let dir = store.root().join("vehicles").join(&v.id).join("dtc-reports");
+    let dir = store
+        .root()
+        .join("vehicles")
+        .join(&v.id)
+        .join("dtc-reports");
     fs::write(dir.join("bad.json"), b"{").unwrap();
     let (reports, damaged) = store.read_dtc_reports(&v.id).unwrap();
     assert!(reports.len() == 1 && reports[0].id == good.id);

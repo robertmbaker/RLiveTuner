@@ -144,20 +144,20 @@ impl RtApp {
                 ui.colored_label(theme::WARN, format!("agent requests: {tool}"));
                 ui.colored_label(theme::MUTED, args.to_string());
                 ui.horizontal(|ui| {
-                    if ui.button("Approve").clicked() {
-                        if let Some(c) = self.session.take_confirmation(id, true) {
-                            let s = self.session.clone();
-                            std::thread::spawn(move || {
-                                match registry::run_approved(&s, &c.tool, &c.args) {
-                                    Ok(v) => {
-                                        log::info!("approved agent action {} -> ok: {v}", c.tool)
-                                    }
-                                    Err(e) => {
-                                        log::warn!("approved agent action {} failed: {e}", c.tool)
-                                    }
+                    if ui.button("Approve").clicked()
+                        && let Some(c) = self.session.take_confirmation(id, true)
+                    {
+                        let s = self.session.clone();
+                        std::thread::spawn(move || {
+                            match registry::run_approved(&s, &c.tool, &c.args) {
+                                Ok(v) => {
+                                    log::info!("approved agent action {} -> ok: {v}", c.tool)
                                 }
-                            });
-                        }
+                                Err(e) => {
+                                    log::warn!("approved agent action {} failed: {e}", c.tool)
+                                }
+                            }
+                        });
                     }
                     if ui.button("Deny").clicked() {
                         self.session.take_confirmation(id, false);

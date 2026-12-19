@@ -81,168 +81,6 @@ impl Workflow {
 
 const RAM_WARNING: &str = "Power loss or a key cycle can erase RAM changes. Finish live tuning, capture the tables and write the resulting ROM before ending the session.";
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rt_comms::worker::WorkerCommand;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn recording_keeps_original_owner_after_switch() {
-        use super::super::RecordingOwner;
-        use rt_core::tunestore::Store;
-        let dir = std::env::temp_dir().join(format!("rlt-rec-owner-{}", std::process::id()));
-        let store = Store::open(&dir).unwrap();
-        let s = Session::start(30, None);
-        let mut app = RtApp::new(s.clone(), "mock", "", "");
-        s.connect("mock").unwrap();
-        let end = Instant::now() + Duration::from_secs(5);
-        while !s.worker.status.load().connected {
-            assert!(Instant::now() < end);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let st = s.worker.status.load_full();
-        let make_vehicle = || {
-            let mut v = store.create_vehicle("Subaru", "Legacy", "2008");
-            v.ecu_id = st.ecu_id.clone();
-            store.update_vehicle(v).unwrap()
-        };
-        let a = make_vehicle();
-        let b = make_vehicle();
-        let owner = RecordingOwner {
-            root: dir.clone(),
-            vehicle: a.id.clone(),
-            connection_epoch: st.connection_epoch,
-        };
-        app.mgr_vehicle = Some(b.id.clone());
-        let csv = dir.join("take.csv");
-        std::fs::write(&csv, "time,rpm\n0,800\n").unwrap();
-        app.file_recording(&csv, Some(owner));
-        assert_eq!(store.list_logs(&a.id).unwrap().len(), 1, "{}", app.rec_note);
-        assert!(store.list_logs(&b.id).unwrap().is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn read_handoff_protects_backup_and_prepares_separate_revisions() {
-        let dir = std::env::temp_dir().join(format!("rlt-workflow-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("original.ecu-flash.bin");
-        let defs = dir.join("test.xml");
-        let mut bytes = vec![0; 1024 * 1024];
-        bytes[0x2000..0x2008].copy_from_slice(b"A2TBAM16");
-        std::fs::write(&source, &bytes).unwrap();
-        std::fs::write(
-            &defs,
-            r#"<roms><rom><romid><xmlid>A2TBAM16</xmlid>
-            <internalidaddress>2000</internalidaddress><internalidstring>A2TBAM16</internalidstring>
-            </romid><scaling name="raw" toexpr="x" frexpr="x" storagetype="uint8" endian="big"/>
-            <table name="Fuel" category="Fuel" type="3D" address="3000" scaling="raw">
-            <table name="X" type="X Axis" elements="2" address="2ffc" scaling="raw"/>
-            <table name="Y" type="Y Axis" elements="2" address="2ffe" scaling="raw"/>
-            </table></rom></roms>"#,
-        )
-        .unwrap();
-        let s = Session::start(30, None);
-        let mut app = RtApp::new(s.clone(), "mock", "", "");
-        // Never use the developer's remembered definitions or vehicle archive.
-        app.defs_path_text.clear();
-        let store = rt_core::tunestore::Store::open(dir.join("manager")).unwrap();
-        let vehicle = store.create_vehicle("Subaru", "Legacy", "2008");
-        *s.store_root.lock().unwrap() = store.root().to_owned();
-        s.set_dtc_vehicle(Some(&vehicle.id));
-        let roms = store.root().join("vehicles").join(&vehicle.id).join("roms");
-        let report = json!({"path":source, "ecu_id":"52125A5007", "connection_epoch":15});
-        app.accept_read(&report);
-        assert!(app.tab == Tab::Editor && app.workflow.awaiting_key_cycle());
-        assert!(!app.rom_loading && app.editor_note.contains("definitions"));
-        app.defs_path_text = defs.display().to_string();
-        app.mgr_store = Some(rt_core::tunestore::Store::open(store.root()).unwrap());
-        app.mgr_vehicle = Some(vehicle.id.clone());
-        app.workflow.list_under = Some(vehicle.id.clone());
-        app.accept_read(&report);
-        let tunes = store.list_tunes(&vehicle.id).unwrap();
-        assert_eq!(tunes.len(), 1, "{}", app.mgr_note);
-        assert_eq!((&*tunes[0].origin, &*tunes[0].rom_id), ("read", "A2TBAM16"));
-        assert!(app.workflow.list_under.is_none());
-        let open = app
-            .rom_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        assert_eq!(open["xmlid"], "A2TBAM16");
-        assert!(open.get("ramtune_status").is_none());
-        app.rom_loading = false;
-        s.rom
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .doc
-            .set_bytes(0x4000, &[77])
-            .unwrap();
-        app.accept_read(&report);
-        assert!(!app.rom_loading && app.editor_note.contains("Preserve"));
-        assert!(registry::call(&s, "save_rom", &json!({}), "ui").is_err());
-        s.connect("mock").unwrap();
-        let end = Instant::now() + Duration::from_secs(5);
-        while !s.worker.status.load().connected {
-            assert!(Instant::now() < end);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        app.workflow.observe_sync(&EcuRamSync::Unsupported, &s);
-        assert!(app.prepare_revision(false, true).is_err());
-        app.workflow.reconnect = None;
-        let (standard, sha, _) = app.prepare_revision(false, true).unwrap();
-        assert_eq!(Path::new(&standard).parent(), Some(roms.as_path()));
-        let edited = std::fs::read(&standard).unwrap();
-        assert_eq!(edited[0x4000], 77);
-        assert!(rt_core::matches_sha256(&edited, &sha));
-        s.command(WorkerCommand::RamTuneRegister {
-            name: "Fuel".into(),
-            rom_addr: 0x3000,
-            rom_bytes: vec![9, 8, 7, 6],
-        });
-        s.command(WorkerCommand::RamTuneAllocate {
-            rom_addr: 0x3000,
-            on: true,
-        });
-        let (reply, recv) = std::sync::mpsc::channel();
-        s.command(WorkerCommand::RamTuneBarrier { reply });
-        recv.recv_timeout(Duration::from_secs(5)).unwrap();
-        let sync = super::super::editor_ui::enumerate_ecu_ramtune(&s).unwrap();
-        app.workflow.observe_sync(&sync, &s);
-        assert!(live_tables(&s));
-        let (live, _, _) = app.prepare_revision(true, true).unwrap();
-        assert_ne!(standard, live);
-        assert_eq!(Path::new(&live).parent(), Some(roms.as_path()));
-        let tuned = std::fs::read(&live).unwrap();
-        assert_eq!(&tuned[0x3000..0x3004], &[9, 8, 7, 6]);
-        assert_eq!(tuned[0x4000], 77);
-        assert_eq!(std::fs::read(&source).unwrap(), bytes);
-        s.command(WorkerCommand::RamTuneRegister {
-            name: "Unknown".into(),
-            rom_addr: 0x3100,
-            rom_bytes: vec![1, 2, 3, 4],
-        });
-        s.command(WorkerCommand::RamTuneAllocate {
-            rom_addr: 0x3100,
-            on: true,
-        });
-        let (reply, recv) = std::sync::mpsc::channel();
-        s.command(WorkerCommand::RamTuneBarrier { reply });
-        recv.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(
-            app.prepare_revision(true, true)
-                .unwrap_err()
-                .contains("could not be matched")
-        );
-        app.workflow.observe_sync(&EcuRamSync::RomMismatch, &s);
-        assert!(app.prepare_revision(false, true).is_err());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-}
-
 fn live_tables(session: &Session) -> bool {
     let rt = session.worker.ramtune.load();
     rt.for_connection(&session.worker.status.load())
@@ -384,13 +222,15 @@ impl RtApp {
         }
         let st = self.session.worker.status.load_full();
         let connected = st.connected && !st.mock_flash_backup && st.denso_backup.is_some();
-        if let Some((id, epoch)) = &self.workflow.reconnect {
-            if connected && st.connection_epoch != *epoch && st.ecu_id == *id {
-                self.workflow.reconnect = None;
-                self.workflow.offered = Some(st.connection_epoch);
-                if !self.rom_loading && self.session.rom.lock().unwrap().is_some() {
-                    self.start_ram_sync();
-                }
+        if let Some((id, epoch)) = &self.workflow.reconnect
+            && connected
+            && st.connection_epoch != *epoch
+            && st.ecu_id == *id
+        {
+            self.workflow.reconnect = None;
+            self.workflow.offered = Some(st.connection_epoch);
+            if !self.rom_loading && self.session.rom.lock().unwrap().is_some() {
+                self.start_ram_sync();
             }
         }
         if ui.ctx().input(|i| i.viewport().close_requested())
@@ -638,5 +478,167 @@ impl RtApp {
             rt_core::sha256_hex(&image),
             st.connection_epoch,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rt_comms::worker::WorkerCommand;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn recording_keeps_original_owner_after_switch() {
+        use super::super::RecordingOwner;
+        use rt_core::tunestore::Store;
+        let dir = std::env::temp_dir().join(format!("rlt-rec-owner-{}", std::process::id()));
+        let store = Store::open(&dir).unwrap();
+        let s = Session::start(30, None);
+        let mut app = RtApp::new(s.clone(), "mock", "", "");
+        s.connect("mock").unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !s.worker.status.load().connected {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let st = s.worker.status.load_full();
+        let make_vehicle = || {
+            let mut v = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
+            v.ecu_id = st.ecu_id.clone();
+            store.update_vehicle(v).unwrap()
+        };
+        let a = make_vehicle();
+        let b = make_vehicle();
+        let owner = RecordingOwner {
+            root: dir.clone(),
+            vehicle: a.id.clone(),
+            connection_epoch: st.connection_epoch,
+        };
+        app.mgr_vehicle = Some(b.id.clone());
+        let csv = dir.join("take.csv");
+        std::fs::write(&csv, "time,rpm\n0,800\n").unwrap();
+        app.file_recording(&csv, Some(owner));
+        assert_eq!(store.list_logs(&a.id).unwrap().len(), 1, "{}", app.rec_note);
+        assert!(store.list_logs(&b.id).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_handoff_protects_backup_and_prepares_separate_revisions() {
+        let dir = std::env::temp_dir().join(format!("rlt-workflow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("original.ecu-flash.bin");
+        let defs = dir.join("test.xml");
+        let mut bytes = vec![0; 1024 * 1024];
+        bytes[0x2000..0x2008].copy_from_slice(b"A2TBAM16");
+        std::fs::write(&source, &bytes).unwrap();
+        std::fs::write(
+            &defs,
+            r#"<roms><rom><romid><xmlid>A2TBAM16</xmlid>
+            <internalidaddress>2000</internalidaddress><internalidstring>A2TBAM16</internalidstring>
+            </romid><scaling name="raw" toexpr="x" frexpr="x" storagetype="uint8" endian="big"/>
+            <table name="Fuel" category="Fuel" type="3D" address="3000" scaling="raw">
+            <table name="X" type="X Axis" elements="2" address="2ffc" scaling="raw"/>
+            <table name="Y" type="Y Axis" elements="2" address="2ffe" scaling="raw"/>
+            </table></rom></roms>"#,
+        )
+        .unwrap();
+        let s = Session::start(30, None);
+        let mut app = RtApp::new(s.clone(), "mock", "", "");
+        // Never use the developer's remembered definitions or vehicle archive.
+        app.defs_path_text.clear();
+        let store = rt_core::tunestore::Store::open(dir.join("manager")).unwrap();
+        let vehicle = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
+        *s.store_root.lock().unwrap() = store.root().to_owned();
+        s.set_dtc_vehicle(Some(&vehicle.id));
+        let roms = store.root().join("vehicles").join(&vehicle.id).join("roms");
+        let report = json!({"path":source, "ecu_id":"52125A5007", "connection_epoch":15});
+        app.accept_read(&report);
+        assert!(app.tab == Tab::Editor && app.workflow.awaiting_key_cycle());
+        assert!(!app.rom_loading && app.editor_note.contains("definitions"));
+        app.defs_path_text = defs.display().to_string();
+        app.mgr_store = Some(rt_core::tunestore::Store::open(store.root()).unwrap());
+        app.mgr_vehicle = Some(vehicle.id.clone());
+        app.workflow.list_under = Some(vehicle.id.clone());
+        app.accept_read(&report);
+        let tunes = store.list_tunes(&vehicle.id).unwrap();
+        assert_eq!(tunes.len(), 1, "{}", app.mgr_note);
+        assert_eq!((&*tunes[0].origin, &*tunes[0].rom_id), ("read", "A2TBAM16"));
+        assert!(app.workflow.list_under.is_none());
+        let open = app
+            .rom_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(open["xmlid"], "A2TBAM16");
+        assert!(open.get("ramtune_status").is_none());
+        app.rom_loading = false;
+        s.rom
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .doc
+            .set_bytes(0x4000, &[77])
+            .unwrap();
+        app.accept_read(&report);
+        assert!(!app.rom_loading && app.editor_note.contains("Preserve"));
+        assert!(registry::call(&s, "save_rom", &json!({}), "ui").is_err());
+        s.connect("mock").unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !s.worker.status.load().connected {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.workflow.observe_sync(&EcuRamSync::Unsupported, &s);
+        assert!(app.prepare_revision(false, true).is_err());
+        app.workflow.reconnect = None;
+        let (standard, sha, _) = app.prepare_revision(false, true).unwrap();
+        assert_eq!(Path::new(&standard).parent(), Some(roms.as_path()));
+        let edited = std::fs::read(&standard).unwrap();
+        assert_eq!(edited[0x4000], 77);
+        assert!(rt_core::matches_sha256(&edited, &sha));
+        s.command(WorkerCommand::RamTuneRegister {
+            name: "Fuel".into(),
+            rom_addr: 0x3000,
+            rom_bytes: vec![9, 8, 7, 6],
+        });
+        s.command(WorkerCommand::RamTuneAllocate {
+            rom_addr: 0x3000,
+            on: true,
+        });
+        let (reply, recv) = std::sync::mpsc::channel();
+        s.command(WorkerCommand::RamTuneBarrier { reply });
+        recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let sync = super::super::editor_ui::enumerate_ecu_ramtune(&s).unwrap();
+        app.workflow.observe_sync(&sync, &s);
+        assert!(live_tables(&s));
+        let (live, _, _) = app.prepare_revision(true, true).unwrap();
+        assert_ne!(standard, live);
+        assert_eq!(Path::new(&live).parent(), Some(roms.as_path()));
+        let tuned = std::fs::read(&live).unwrap();
+        assert_eq!(&tuned[0x3000..0x3004], &[9, 8, 7, 6]);
+        assert_eq!(tuned[0x4000], 77);
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        s.command(WorkerCommand::RamTuneRegister {
+            name: "Unknown".into(),
+            rom_addr: 0x3100,
+            rom_bytes: vec![1, 2, 3, 4],
+        });
+        s.command(WorkerCommand::RamTuneAllocate {
+            rom_addr: 0x3100,
+            on: true,
+        });
+        let (reply, recv) = std::sync::mpsc::channel();
+        s.command(WorkerCommand::RamTuneBarrier { reply });
+        recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            app.prepare_revision(true, true)
+                .unwrap_err()
+                .contains("could not be matched")
+        );
+        app.workflow.observe_sync(&EcuRamSync::RomMismatch, &s);
+        assert!(app.prepare_revision(false, true).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

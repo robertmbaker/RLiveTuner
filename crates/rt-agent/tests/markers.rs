@@ -90,10 +90,10 @@ fn definition_switch_is_read_only_and_requires_release_per_take_and_link() {
     ));
     let store = Store::open(&dir).unwrap();
     *s.store_root.lock().unwrap() = dir.clone();
-    let mut vehicle = store.create_vehicle("Test", "A", "2005");
+    let mut vehicle = store.create_vehicle("Test", "A", "2005").unwrap();
     vehicle.ecu_id = ECU.into();
     store.update_vehicle(vehicle.clone()).unwrap();
-    let other = store.create_vehicle("Test", "B", "2005");
+    let other = store.create_vehicle("Test", "B", "2005").unwrap();
     s.set_marker_vehicle(Some(&vehicle.id)).unwrap();
     assert_eq!(s.marker_trigger(), MarkerTrigger::Off);
     assert!(s.marker_status().switches.is_empty());
@@ -201,7 +201,7 @@ fn mcp_marker_tools_are_discoverable_policy_gated_and_round_trip_labels() {
     ));
     let store = Store::open(&dir).unwrap();
     *s.store_root.lock().unwrap() = dir.clone();
-    let v = store.create_vehicle("MCP", "Fixture", "2005");
+    let v = store.create_vehicle("MCP", "Fixture", "2005").unwrap();
     s.set_marker_vehicle(Some(&v.id)).unwrap();
     let call = |name: &str, arguments: Value| {
         mcp::dispatch(&json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":name,"arguments":arguments}}), &s).unwrap()

@@ -30,12 +30,7 @@ fn offline_overlay_draws_b_dashed_and_switches_to_signed_delta() {
             p
         })
         .collect();
-    let mut app = RtApp::new(
-        Session::start(30, None),
-        "mock".into(),
-        "telemetry".into(),
-        "",
-    );
+    let mut app = RtApp::new(Session::start(30, None), "mock", "telemetry", "");
     app.start_log_overlay(paths);
     let ctx = Context::default();
     let frame = |app: &mut RtApp, events| {

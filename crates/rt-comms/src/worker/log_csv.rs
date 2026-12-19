@@ -83,7 +83,7 @@ fn write_csv_stream(
             }
         }
         w.write_all(b"\n")?;
-        if row_count % 300 == 0 {
+        if row_count.is_multiple_of(300) {
             w.flush()?;
         }
         Ok(())

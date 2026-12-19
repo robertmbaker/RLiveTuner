@@ -244,16 +244,13 @@ impl Worker {
         self.reset_link();
         let mut client = SsmCan::new(phy, Endpoint::Ecu);
         self.st.interface = label.clone();
-        self.st.state = match client.initialize().and_then(|()| client.ecu_init()) {
-            Ok(_) => {
-                self.link_up(&mut client);
-                "ATTACHED"
-            }
-            Err(e) => {
-                log::warn!("connect {label}: bus bring-up failed: {e}");
-                "CONNECT_RETRY"
-            }
-        };
+        let linked = client
+            .initialize()
+            .and_then(|()| self.identify(&mut client));
+        if let Err(e) = linked {
+            log::warn!("connect {label}: bus bring-up failed: {e}");
+            self.st.state = "CONNECT_RETRY";
+        }
         self.client = Some(client);
         log::info!("adapter connected: {label}");
     }

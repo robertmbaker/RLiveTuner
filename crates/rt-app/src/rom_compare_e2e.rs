@@ -37,7 +37,7 @@ fn editor_compares_open_baseline_and_renders_signed_heat_delta() {
         "ui",
     )
     .unwrap();
-    let mut app = RtApp::new(s, "mock".into(), "editor".into(), "");
+    let mut app = RtApp::new(s, "mock", "editor", "");
     app.table_sel = Some(0);
     let ctx = Context::default();
     let mut frame = |events| {

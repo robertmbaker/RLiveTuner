@@ -95,14 +95,15 @@ fn revision(
         .into_iter()
         .nth(idx)
         .ok_or("missing matched definition")?;
-    if let (Some(addr), Some(id)) = (def.id_addr, def.id_string.as_deref()) {
-        if !id.is_empty() && doc.get(addr, id.len()) != Some(id.as_bytes()) {
-            return Err(format!(
-                "definition {} does not match the ROM calibration ID in {}",
-                def.xmlid,
-                path.display()
-            ));
-        }
+    if let (Some(addr), Some(id)) = (def.id_addr, def.id_string.as_deref())
+        && !id.is_empty()
+        && doc.get(addr, id.len()) != Some(id.as_bytes())
+    {
+        return Err(format!(
+            "definition {} does not match the ROM calibration ID in {}",
+            def.xmlid,
+            path.display()
+        ));
     }
     Ok(Revision {
         doc,

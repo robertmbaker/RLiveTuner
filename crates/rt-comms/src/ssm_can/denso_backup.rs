@@ -21,7 +21,7 @@
 //! commands. After the kernel is running the application is suspended
 //! until the ECU is power-cycled; the caller must reflect that.
 
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use rt_core::error::{Error, Result};
@@ -85,7 +85,11 @@ impl BackupProfile {
 
     pub fn matches_target(self, detected: Option<&str>, ecu_id: &str) -> bool {
         detected == Some(Self::NAME_SH7058)
-            && self.spec().ecu_ids.iter().any(|id| id.eq_ignore_ascii_case(ecu_id))
+            && self
+                .spec()
+                .ecu_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(ecu_id))
     }
 
     pub fn kernel_sha256(self) -> &'static str {
@@ -144,11 +148,13 @@ impl BackupProfile {
             .map(std::path::PathBuf::from)
             .or_else(|| {
                 let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-                local.is_absolute().then(|| {
-                    local.join("FastECU/0.1.0-beta.5/kernels/ssmk_can_tp_sh7058.bin")
-                })
+                local
+                    .is_absolute()
+                    .then(|| local.join("FastECU/0.1.0-beta.5/kernels/ssmk_can_tp_sh7058.bin"))
             })
-            .ok_or_else(|| Error::Config("Set RLIVETUNER_KERNEL to the verified FastECU bench kernel.".into()))?;
+            .ok_or_else(|| {
+                Error::Config("Set RLIVETUNER_KERNEL to the verified FastECU bench kernel.".into())
+            })?;
         read_verified_kernel(&path)
     }
 }
@@ -159,9 +165,16 @@ fn read_verified_kernel(path: &std::path::Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|file| file.take(6429).read_to_end(&mut bytes))
-        .map_err(|e| Error::Config(format!("Cannot read bench kernel at {} ({e}). Check RLIVETUNER_KERNEL.", path.display())))?;
+        .map_err(|e| {
+            Error::Config(format!(
+                "Cannot read bench kernel at {} ({e}). Check RLIVETUNER_KERNEL.",
+                path.display()
+            ))
+        })?;
     if bytes.len() != 6428 || !rt_core::matches_sha256(&bytes, KERNEL_SH7058_SHA256) {
-        return Err(Error::Config("Unrecognized kernel length or SHA-256. Upload refused.".into()));
+        return Err(Error::Config(
+            "Unrecognized kernel length or SHA-256. Upload refused.".into(),
+        ));
     }
     Ok(bytes)
 }
@@ -185,7 +198,7 @@ pub fn phase_name(phase: u8) -> &'static str {
         PHASE_IDLE => "idle",
         PHASE_KERNEL_PROBE => "probing kernel",
         PHASE_UDS_ENTRY => "uds entry (session)",
-        PHASE_SECURITY => "security access", 
+        PHASE_SECURITY => "security access",
         PHASE_KERNEL_UPLOAD => "uploading kernel",
         PHASE_READING => "reading flash pages",
         PHASE_DONE => "complete",
@@ -242,7 +255,11 @@ fn read_area_request(addr: u32, page: u32) -> [u8; 11] {
 
 /// The page in a whole `BE EF <len16> <sid> <page>` reply.
 fn page_body(sdu: &[u8], addr: u32, page: u32) -> Result<Vec<u8>> {
-    let bad = |what: String| Err(Error::BadResponse(format!("READ_AREA 0x{addr:06X}: {what}")));
+    let bad = |what: String| {
+        Err(Error::BadResponse(format!(
+            "READ_AREA 0x{addr:06X}: {what}"
+        )))
+    };
     if sdu.len() < 5 || sdu[..2] != KERN_MAGIC {
         return bad("malformed kernel reply".into());
     }
@@ -313,14 +330,19 @@ impl SsmCan {
             return Ok(false);
         };
         if !verified_resident(self.resident_profile, profile, &id) {
-            return Err(Error::Config("Resident kernel cannot be verified as the selected build. Operation refused.".into()));
+            return Err(Error::Config(
+                "Resident kernel cannot be verified as the selected build. Operation refused."
+                    .into(),
+            ));
         }
         Ok(true)
     }
 
     pub(super) fn record_upload(&mut self, profile: BackupProfile, id: &str) -> Result<()> {
         if !expected_kernel_id(id) {
-            return Err(Error::BadResponse(format!("Unexpected SH7058 kernel identity: {id:?}")));
+            return Err(Error::BadResponse(format!(
+                "Unexpected SH7058 kernel identity: {id:?}"
+            )));
         }
         self.resident_profile = Some(profile);
         Ok(())
@@ -350,10 +372,8 @@ impl SsmCan {
             log::info!("denso backup: kernel phase on raw CAN ISO-TP (manual FC)");
         }
         let out = self.denso_backup_inner(profile, progress, deadline, raw);
-        if raw {
-            if let Err(e) = self.phy.set_bl_capture(false) {
-                log::warn!("denso backup: raw capture teardown failed: {e}");
-            }
+        if raw && let Err(e) = self.phy.set_bl_capture(false) {
+            log::warn!("denso backup: raw capture teardown failed: {e}");
         }
         out
     }
@@ -463,11 +483,7 @@ impl SsmCan {
             while Instant::now() < end {
                 for fr in self.phy.take_raw() {
                     let head = hex_head(&fr.data, 8);
-                    log::info!(
-                        "post-start raw RX: id 0x{:08X} [{}]",
-                        fr.id,
-                        head
-                    );
+                    log::info!("post-start raw RX: id 0x{:08X} [{}]", fr.id, head);
                 }
                 if beef_pokes < 3 {
                     beef_pokes += 1;
@@ -503,11 +519,9 @@ impl SsmCan {
             }
             if beef_pokes < 3 {
                 beef_pokes += 1;
-                let _ = self.phy.write(
-                    rt_core::ssm::CAN_REQ_PHYSICAL_ECU,
-                    &KERNEL_ID_REQUEST,
-                    200,
-                );
+                let _ = self
+                    .phy
+                    .write(rt_core::ssm::CAN_REQ_PHYSICAL_ECU, &KERNEL_ID_REQUEST, 200);
             } else if ssm_pokes < 2 {
                 ssm_pokes += 1;
                 let _ = self.phy.write(
@@ -548,13 +562,10 @@ impl SsmCan {
         // the kernel is the RX side: it must issue FC before our CFs
         let end = Instant::now() + Duration::from_millis(1500);
         loop {
-            if self
-                .phy
-                .take_raw()
-                .into_iter()
-                .any(|fr| fr.id == rt_core::ssm::CAN_RESP_ECU
-                    && fr.data.first().is_some_and(|b| b & 0xF0 == 0x30))
-            {
+            if self.phy.take_raw().into_iter().any(|fr| {
+                fr.id == rt_core::ssm::CAN_RESP_ECU
+                    && fr.data.first().is_some_and(|b| b & 0xF0 == 0x30)
+            }) {
                 break;
             }
             if Instant::now() >= end {
@@ -594,7 +605,7 @@ impl SsmCan {
                 if pci == 0x00 && fr.data[0] & 0x0F != 0 {
                     // single frame: [0xn ...n bytes]
                     let n = (fr.data[0] & 0x0F) as usize;
-                    if fr.data.len() >= 1 + n {
+                    if fr.data.len() > n {
                         return Some(fr.data[1..1 + n].to_vec());
                     }
                 } else if pci == 0x10 {
@@ -627,10 +638,13 @@ impl SsmCan {
     /// `BE EF 00 01 01 00 00 00`, answer must be `BE EF len 41 <id>`.
     fn denso_kernel_probe_raw(&mut self) -> Option<String> {
         self.phy.take_raw(); // purge stale
-        self.kern_raw_send_sdu(&KERNEL_ID_REQUEST)
-        .ok()?;
+        self.kern_raw_send_sdu(&KERNEL_ID_REQUEST).ok()?;
         let sdu = self.kern_raw_recv_sdu(2000)?;
-        if sdu.len() >= 5 && sdu[0] == KERN_MAGIC[0] && sdu[1] == KERN_MAGIC[1] && sdu[4] == RESP_KERNEL_ID {
+        if sdu.len() >= 5
+            && sdu[0] == KERN_MAGIC[0]
+            && sdu[1] == KERN_MAGIC[1]
+            && sdu[4] == RESP_KERNEL_ID
+        {
             Some(String::from_utf8_lossy(&sdu[5..]).into_owned())
         } else {
             let head = hex_head(&sdu, 8);
@@ -820,11 +834,23 @@ impl SsmCan {
     ) -> Result<()> {
         progress.set(PHASE_UDS_ENTRY);
         let ok03 = self
-            .denso_iso_xfer(&[0x10, 0x03], 0x50, Duration::from_millis(2000), deadline, raw)
+            .denso_iso_xfer(
+                &[0x10, 0x03],
+                0x50,
+                Duration::from_millis(2000),
+                deadline,
+                raw,
+            )
             .map(|r| r.len() > 1 && r[1] == 0x03)
             .unwrap_or(false);
         let ok43 = self
-            .denso_iso_xfer(&[0x10, 0x43], 0x50, Duration::from_millis(2000), deadline, raw)
+            .denso_iso_xfer(
+                &[0x10, 0x43],
+                0x50,
+                Duration::from_millis(2000),
+                deadline,
+                raw,
+            )
             .map(|r| r.len() > 1 && r[1] == 0x43)
             .unwrap_or(false);
         if !ok03 && !ok43 {
@@ -837,7 +863,9 @@ impl SsmCan {
             &[0x27, 0x01],
             0x67,
             Duration::from_millis(2000),
-            deadline, raw,)?;
+            deadline,
+            raw,
+        )?;
         if seed_resp.len() < 6 || seed_resp[1] != 0x01 {
             return Err(Error::BadResponse(format!(
                 "malformed seed reply: {}",
@@ -856,12 +884,22 @@ impl SsmCan {
             &[0x27, 0x02, kb[0], kb[1], kb[2], kb[3]],
             0x67,
             Duration::from_millis(2000),
-            deadline, raw,)?;
+            deadline,
+            raw,
+        )?;
         if resp.len() < 2 || resp[1] != 0x02 {
-            return Err(Error::BadResponse("security access not granted by 27 02".into()));
+            return Err(Error::BadResponse(
+                "security access not granted by 27 02".into(),
+            ));
         }
         let sid = if ok03 { 0x02 } else { 0x42 };
-        self.denso_iso_xfer(&[0x10, sid], 0x50, Duration::from_millis(2000), deadline, raw)?;
+        self.denso_iso_xfer(
+            &[0x10, sid],
+            0x50,
+            Duration::from_millis(2000),
+            deadline,
+            raw,
+        )?;
         Ok(())
     }
 
@@ -887,8 +925,8 @@ impl SsmCan {
         let data_len = maxblocks * 128;
         pl.resize(data_len, 0);
         let mut chk: u32 = 0;
-        for w in pl[..data_len - 4].chunks_exact(4) {
-            chk = chk.wrapping_add(u32::from_be_bytes([w[0], w[1], w[2], w[3]]));
+        for &word in pl[..data_len - 4].as_chunks().0 {
+            chk = chk.wrapping_add(u32::from_be_bytes(word));
         }
         chk = 0x5AA5_A55Au32.wrapping_sub(chk);
         pl[data_len - 4..].copy_from_slice(&chk.to_be_bytes());
@@ -944,7 +982,9 @@ impl SsmCan {
             &[0x31, 0x01, 0x02, 0x02, 0x02],
             0x71,
             Duration::from_millis(3000),
-            deadline, raw,)?;
+            deadline,
+            raw,
+        )?;
         Ok(())
     }
 }
@@ -956,8 +996,8 @@ impl SsmCan {
 // truncation and wrap included).
 
 const INDEX_TRANSFORM: [u8; 32] = [
-    0x5, 0x6, 0x7, 0x1, 0x9, 0xC, 0xD, 0x8, 0xA, 0xD, 0x2, 0xB, 0xF, 0x4, 0x0, 0x3, 0xB, 0x4,
-    0x6, 0x0, 0xF, 0x2, 0xD, 0x9, 0x5, 0xC, 0x1, 0xA, 0x3, 0xD, 0xE, 0x8,
+    0x5, 0x6, 0x7, 0x1, 0x9, 0xC, 0xD, 0x8, 0xA, 0xD, 0x2, 0xB, 0xF, 0x4, 0x0, 0x3, 0xB, 0x4, 0x6,
+    0x0, 0xF, 0x2, 0xD, 0x9, 0x5, 0xC, 0x1, 0xA, 0x3, 0xD, 0xE, 0x8,
 ];
 
 fn crypt_step(state: u32, ktgi: u16) -> u32 {
@@ -993,8 +1033,8 @@ pub fn subaru_stock_seed_key(seed: u32) -> u32 {
 fn payload_encrypt(buf: &[u8]) -> Vec<u8> {
     const EKEY: [u16; 4] = [0xC85B, 0x32C0, 0xE282, 0x92A0];
     let mut out = Vec::with_capacity(buf.len());
-    for w in buf.chunks_exact(4) {
-        let mut word = u32::from_be_bytes([w[0], w[1], w[2], w[3]]);
+    for &word in buf.as_chunks().0 {
+        let mut word = u32::from_be_bytes(word);
         for k in EKEY {
             word = crypt_step(word, k);
         }
@@ -1019,11 +1059,19 @@ mod crypt_tests {
             offset: u32,
         }
         impl Phy for ResidentKernel {
-            fn initialize(&mut self) -> Result<()> { Ok(()) }
+            fn initialize(&mut self) -> Result<()> {
+                Ok(())
+            }
             fn terminate(&mut self) {}
-            fn framing(&self) -> Framing { Framing::Reassembled }
-            fn supports_bl_handshake(&self) -> bool { true }
-            fn clear_buffers(&mut self) { self.reply = None; }
+            fn framing(&self) -> Framing {
+                Framing::Reassembled
+            }
+            fn supports_bl_handshake(&self) -> bool {
+                true
+            }
+            fn clear_buffers(&mut self) {
+                self.reply = None;
+            }
             fn read(&mut self, _: usize, _: u32) -> Vec<CanFrame> {
                 self.reply.take().into_iter().collect()
             }
@@ -1045,19 +1093,25 @@ mod crypt_tests {
                     }
                     _ => panic!("unexpected command during read"),
                 };
-                self.reply = Some(CanFrame { id: rt_core::ssm::CAN_RESP_ECU, data });
+                self.reply = Some(CanFrame {
+                    id: rt_core::ssm::CAN_RESP_ECU,
+                    data,
+                });
                 Ok(())
             }
         }
         let profile = BackupProfile::BundledSh7058Read;
         let mut ecu = SsmCan::new(Box::<ResidentKernel>::default(), Endpoint::Ecu);
         ecu.ecu_id = Some("52125A5007".into());
-        ecu.record_upload(profile, "FastECU Subaru SH7058 iso15765 Kernel v1.00").unwrap();
+        ecu.record_upload(profile, "FastECU Subaru SH7058 iso15765 Kernel v1.00")
+            .unwrap();
         let progress = BackupProgress::default();
-        let image = ecu.backup_ecu_flash(profile, &progress, Instant::now() + Duration::from_secs(10)).unwrap();
+        let image = ecu
+            .backup_ecu_flash(profile, &progress, Instant::now() + Duration::from_secs(10))
+            .unwrap();
         assert_eq!(image.len(), 1024 * 1024);
         assert_eq!(progress.pages_done.load(Ordering::Relaxed), 1024);
-        for (i, page) in image.chunks_exact(1024).enumerate() {
+        for (i, page) in image.as_chunks::<1024>().0.iter().enumerate() {
             assert!(page.iter().all(|&byte| byte == i as u8));
         }
     }
@@ -1128,7 +1182,16 @@ mod crypt_tests {
             sdu.extend((0..self.page).map(|i| if i % 2 == 0 { req[7] } else { i as u8 }));
             self.requests.lock().unwrap().push(req);
             self.queue([0x02, 0x11, 0x22, 0, 0, 0, 0, 0]); // stray reply to skip
-            let mut first = [0x10 | (sdu.len() >> 8) as u8, sdu.len() as u8, 0, 0, 0, 0, 0, 0];
+            let mut first = [
+                0x10 | (sdu.len() >> 8) as u8,
+                sdu.len() as u8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
             first[2..].copy_from_slice(&sdu[..6]);
             self.queue(first);
             self.held = sdu[6..]
@@ -1157,14 +1220,24 @@ mod crypt_tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let image = ecu.denso_read_area(0x00_1000, 2560, 1024, &progress, deadline, true);
         let requests = requests.lock().unwrap().clone();
-        (image, requests, progress.pages_done.load(Ordering::Relaxed).into())
+        (
+            image,
+            requests,
+            progress.pages_done.load(Ordering::Relaxed).into(),
+        )
     }
 
     #[test]
     fn raw_read_asks_for_each_page_once_and_joins_them() {
         let (image, requests, pages) = raw_read(0x43, 1024);
         let expected: Vec<u8> = (0..2560usize)
-            .map(|i| if i % 2 == 0 { 0x10 + (i / 1024 * 4) as u8 } else { i as u8 })
+            .map(|i| {
+                if i % 2 == 0 {
+                    0x10 + (i / 1024 * 4) as u8
+                } else {
+                    i as u8
+                }
+            })
             .collect();
         assert!(image.unwrap() == expected);
         assert_eq!(pages, 3);
@@ -1174,8 +1247,10 @@ mod crypt_tests {
 
     #[test]
     fn raw_read_stops_at_the_first_bad_page() {
-        for (sid, page, text) in [(0x7F, 1024, "kernel error reply 0x7F"), (0x43, 1000, "1000 bytes")]
-        {
+        for (sid, page, text) in [
+            (0x7F, 1024, "kernel error reply 0x7F"),
+            (0x43, 1000, "1000 bytes"),
+        ] {
             let (image, requests, pages) = raw_read(sid, page);
             let error = image.unwrap_err().to_string();
             assert!(error.contains(text), "{error}");

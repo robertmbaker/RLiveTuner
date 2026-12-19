@@ -335,7 +335,7 @@ fn active_capture_is_a_vehicle_report_even_when_no_codes_are_set() {
     let root = std::env::temp_dir().join(format!("dtc-capture-{}", std::process::id()));
     let store = rt_core::tunestore::Store::open(&root).unwrap();
     *s.store_root.lock().unwrap() = root.clone();
-    let mut car = store.create_vehicle("Subaru", "Test", "2005");
+    let mut car = store.create_vehicle("Subaru", "Test", "2005").unwrap();
     car.ecu_id = s.worker.status.load().ecu_id.clone();
     store.update_vehicle(car.clone()).unwrap();
     // Until the operator opens a saved vehicle, an agent cannot file a scan.
@@ -455,8 +455,8 @@ fn active_scan_uses_only_ssm_temp_bits_and_never_files_an_incomplete_reply() {
     let root = std::env::temp_dir().join(format!("dtc-spy-{}", std::process::id()));
     let store = Store::open(&root).unwrap();
     *s.store_root.lock().unwrap() = root.clone();
-    let mut car = store.create_vehicle("Subaru", "Test", "2005");
-    let mut other = store.create_vehicle("Subaru", "Other", "2007");
+    let mut car = store.create_vehicle("Subaru", "Test", "2005").unwrap();
+    let mut other = store.create_vehicle("Subaru", "Other", "2007").unwrap();
     car.ecu_id = "52125A5007".into();
     other.ecu_id = car.ecu_id.clone();
     store.update_vehicle(car.clone()).unwrap();

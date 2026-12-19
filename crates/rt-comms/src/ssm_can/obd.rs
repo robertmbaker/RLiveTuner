@@ -44,10 +44,11 @@ fn codes(data: &[u8]) -> Result<Vec<String>> {
     let Some((&count, bytes)) = data.split_first() else {
         return Err(Error::BadResponse("missing OBD code count".into()));
     };
-    if bytes.len() != usize::from(count) * 2 || bytes.chunks_exact(2).any(|v| v == [0, 0]) {
+    let (pairs, odd) = bytes.as_chunks();
+    if !odd.is_empty() || pairs.len() != usize::from(count) || pairs.contains(&[0, 0]) {
         return Err(Error::BadResponse("invalid OBD code list".into()));
     }
-    Ok(bytes.chunks_exact(2).map(|v| code(v[0], v[1])).collect())
+    Ok(pairs.iter().map(|&[a, b]| code(a, b)).collect())
 }
 
 fn run(op: Operation, mut ask: impl FnMut(&[u8]) -> Result<Vec<u8>>) -> Result<Report> {

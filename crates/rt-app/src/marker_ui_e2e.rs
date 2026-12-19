@@ -60,12 +60,12 @@ fn click(ctx: &Context, app: &mut RtApp, pos: Pos2) {
 fn marker_ui_uses_configured_key_once_per_press_and_accepts_manual_markers_with_trigger_off() {
     let root = std::env::temp_dir().join(format!("rt-marker-ui-{}", std::process::id()));
     let store = Store::open(&root).unwrap();
-    let v = store.create_vehicle("Marker", "UI", "2005");
+    let v = store.create_vehicle("Marker", "UI", "2005").unwrap();
     store
         .save_marker_trigger(&v.id, &MarkerTrigger::Keyboard { key: "F9".into() })
         .unwrap();
     let s = Session::start(30, None);
-    let mut app = RtApp::new(s.clone(), "mock".into(), "logger".into(), "");
+    let mut app = RtApp::new(s.clone(), "mock", "logger", "");
     *s.store_root.lock().unwrap() = root.clone();
     app.mgr_store = Some(store);
     app.mgr_vehicle = Some(v.id);

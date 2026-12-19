@@ -15,7 +15,7 @@ pub(super) fn parameters(s: &Session, name: &str, args: &Value) -> Result<Value,
     let snap = s.worker.latest.load_full();
     let mut out = Vec::new();
     for (i, (n, u)) in s.column_list().iter().enumerate() {
-        if name == "get_parameter" && args["name"].as_str().map_or(true, |q| q != n) {
+        if name == "get_parameter" && args["name"].as_str().is_none_or(|q| q != n) {
             continue;
         }
         out.push(json!({"name": n, "unit": u, "value": snap.values.get(i).copied()}));

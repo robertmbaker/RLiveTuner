@@ -76,10 +76,10 @@ fn source(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
 #[test]
 fn vehicles_switch_views_and_edit_in_place() {
     let (root, store, mut app, ctx) = setup("views");
-    let mut a = store.create_vehicle("Subaru", "Legacy", "2008");
+    let mut a = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
     a.rom_id = "CALID001".into();
     store.update_vehicle(a.clone()).unwrap();
-    store.create_vehicle("Subaru", "Forester", "2005");
+    store.create_vehicle("Subaru", "Forester", "2005").unwrap();
     let rom = source(&root, "a.bin", b"first rom");
     store
         .add_tune(&a.id, &rom, "Baseline", "stock", "import", "CALID001")
@@ -126,6 +126,15 @@ fn new_vehicle_takes_the_connected_ecu_and_lists_its_log() {
     app.mgr_new.make = "Subaru".into();
     app.mgr_new.model = "Legacy".into();
     app.mgr_new.owner = "Sam".into();
+    // A folder that cannot be written keeps the form, and says why.
+    let vehicles = root.join("vehicles");
+    std::fs::remove_dir(&vehicles).unwrap();
+    std::fs::write(&vehicles, "").unwrap();
+    click(&ctx, &mut app, "Create");
+    assert!(app.mgr_note.contains("not saved"), "{}", app.mgr_note);
+    assert!(label(&frame(&ctx, &mut app, vec![]), &app.mgr_note).is_some());
+    std::fs::remove_file(&vehicles).unwrap();
+    std::fs::create_dir(&vehicles).unwrap();
     click(&ctx, &mut app, "Create");
     let v = store.list_vehicles().pop().unwrap();
     assert_eq!((&*v.owner, &*v.ecu_id), ("Sam", ""));

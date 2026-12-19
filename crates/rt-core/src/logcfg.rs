@@ -105,18 +105,17 @@ pub fn parse_romraider_profile_xml(xml: &[u8]) -> Result<Vec<LogCfgParamSelectio
         if (n.name == "parameter" || n.name == "switch")
             && n.attr("livedata")
                 .is_some_and(|v| v.eq_ignore_ascii_case("selected"))
+            && let Some(id) = n.attr("id")
         {
-            if let Some(id) = n.attr("id") {
-                let units = n
-                    .attr("units")
-                    .map(|s| s.to_string())
-                    .filter(|s| !s.is_empty());
-                out.push(LogCfgParamSelection {
-                    id: id.trim().to_string(),
-                    units,
-                    sampgroup: 0,
-                });
-            }
+            let units = n
+                .attr("units")
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty());
+            out.push(LogCfgParamSelection {
+                id: id.trim().to_string(),
+                units,
+                sampgroup: 0,
+            });
         }
         for c in &n.children {
             walk(c, out);
@@ -270,14 +269,13 @@ fn pick_conversion<'a>(
     p: &'a LoggerParam,
     want_units: Option<&str>,
 ) -> Option<&'a LoggerConversion> {
-    if let Some(u) = want_units {
-        if let Some(c) = p
+    if let Some(u) = want_units
+        && let Some(c) = p
             .conversions
             .iter()
             .find(|c| c.units.eq_ignore_ascii_case(u))
-        {
-            return Some(c);
-        }
+    {
+        return Some(c);
     }
     p.conversions.first()
 }
@@ -347,18 +345,19 @@ impl EmittedParam {
         }
         if self.isfloat {
             out.push_str("isfloat = 1\n");
-        } else if let Some(bits) = self.databits {
-            if bits != 8 {
-                out.push_str(&format!("databits = {bits}\n"));
-            }
+        } else if let Some(bits) = self.databits
+            && bits != 8
+        {
+            out.push_str(&format!("databits = {bits}\n"));
         }
         if let Some(off) = self.offsetbits {
             out.push_str(&format!("offsetbits = {off}\n"));
         }
-        if let Some(ref rpn) = self.scalingrpn {
-            if !rpn.is_empty() && rpn != "x" {
-                out.push_str(&format!("scalingrpn = {rpn}\n"));
-            }
+        if let Some(ref rpn) = self.scalingrpn
+            && !rpn.is_empty()
+            && rpn != "x"
+        {
+            out.push_str(&format!("scalingrpn = {rpn}\n"));
         }
         if self.sampgroup > 0 {
             out.push_str(&format!("sampgroup = {}\n", self.sampgroup));
@@ -380,7 +379,7 @@ pub fn generate_logcfg(def: &LoggerDef, opts: &LogCfgOptions) -> LogCfgOutput {
 
     // Sort selected IDs naturally (P* before E* before S*)
     let mut selected = opts.selected.clone();
-    selected.sort_by(|a, b| param_id_sort_key(&a.id).cmp(&param_id_sort_key(&b.id)));
+    selected.sort_by_key(|a| param_id_sort_key(&a.id));
     selected.dedup_by(|a, b| a.id == b.id);
 
     let mut warnings = Vec::new();

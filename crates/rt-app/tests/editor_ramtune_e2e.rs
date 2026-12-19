@@ -141,7 +141,7 @@ fn editor_rom_load_enumerates_ecu_ram_tables_and_shows_correct_ui_states() {
         rt_core::snapshot::RamTuneSnapshot::default(),
     ));
 
-    let mut app = RtApp::new(session, "mock".into(), "editor".into(), "");
+    let mut app = RtApp::new(session, "mock", "editor", "");
     app.rom_path_text = rom_path.display().to_string();
     app.defs_path_text = defs_path.display().to_string();
     app.open_rom_now();
@@ -363,7 +363,7 @@ fn disconnect_reconnect_revalidates_matching_rom_and_skips_mismatched_rom() {
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let mut app = RtApp::new(session, "mock".into(), "editor".into(), "");
+    let mut app = RtApp::new(session, "mock", "editor", "");
     app.rom_path_text = match_rom.display().to_string();
     app.defs_path_text = match_defs.display().to_string();
     app.open_rom_now();

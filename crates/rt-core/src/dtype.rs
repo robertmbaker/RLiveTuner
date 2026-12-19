@@ -80,7 +80,7 @@ pub fn decode(dtype: DType, bytes: &[u8]) -> Option<f64> {
             let b = *bytes.first()?;
             Some(((b >> bit) & 1) as f64)
         }
-        DType::U8 => Some(*bytes.first()? as u8 as f64),
+        DType::U8 => Some(*bytes.first()? as f64),
         DType::U16 => Some(u16::from_be_bytes(bytes.try_into().ok()?) as f64),
         DType::U32 => Some(u32::from_be_bytes(bytes.try_into().ok()?) as f64),
         DType::I8 => Some(*bytes.first()? as i8 as f64),

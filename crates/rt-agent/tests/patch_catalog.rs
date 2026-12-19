@@ -46,7 +46,7 @@ impl rt_comms::Phy for RomReader {
                 assert!(matches!(addresses.len(), 24 | 48));
                 self.reads.fetch_add(1, Ordering::Relaxed);
                 let mut bytes = vec![RESP_READ_ADDRESSES];
-                for a in addresses.chunks_exact(3) {
+                for a in addresses.as_chunks::<3>().0 {
                     bytes.push(self.rom[u32::from_be_bytes([0, a[0], a[1], a[2]]) as usize]);
                 }
                 bytes.truncate(16); // response SID plus 15 data bytes

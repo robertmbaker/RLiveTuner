@@ -153,30 +153,29 @@ impl RtApp {
                 egui::TextEdit::singleline(&mut self.logcfg.def_path)
                     .hint_text("auto-loaded from session (or browse for logger_*.xml)"),
             );
-            if ui.button("Browse…").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
+            if ui.button("Browse…").clicked()
+                && let Some(p) = rfd::FileDialog::new()
                     .add_filter("RomRaider Logger Defs", &["xml"])
                     .set_title("Open RomRaider logger definition XML")
                     .pick_file()
-                {
-                    match LoggerDef::load(&p) {
-                        Ok(d) => {
-                            let arc = Arc::new(d);
-                            let ecu_ids = arc.ecu_ids();
-                            self.logcfg.def_path = p.display().to_string();
-                            self.logcfg.note = format!(
-                                "loaded {} ({} params, {} switches, {} ECUs)",
-                                p.file_name().and_then(|s| s.to_str()).unwrap_or("defs"),
-                                arc.params.len(),
-                                arc.switches.len(),
-                                ecu_ids.len()
-                            );
-                            self.logcfg.ecu_ids = ecu_ids;
-                            self.logcfg.def = Some(arc);
-                        }
-                        Err(e) => {
-                            self.logcfg.note = format!("failed to load logger defs: {e}");
-                        }
+            {
+                match LoggerDef::load(&p) {
+                    Ok(d) => {
+                        let arc = Arc::new(d);
+                        let ecu_ids = arc.ecu_ids();
+                        self.logcfg.def_path = p.display().to_string();
+                        self.logcfg.note = format!(
+                            "loaded {} ({} params, {} switches, {} ECUs)",
+                            p.file_name().and_then(|s| s.to_str()).unwrap_or("defs"),
+                            arc.params.len(),
+                            arc.switches.len(),
+                            ecu_ids.len()
+                        );
+                        self.logcfg.ecu_ids = ecu_ids;
+                        self.logcfg.def = Some(arc);
+                    }
+                    Err(e) => {
+                        self.logcfg.note = format!("failed to load logger defs: {e}");
                     }
                 }
             }
@@ -275,33 +274,31 @@ impl RtApp {
                 .button("Import profile.xml…")
                 .on_hover_text("import selected parameters from a RomRaider Logger profile XML")
                 .clicked()
-            {
-                if let Some(p) = rfd::FileDialog::new()
+                && let Some(p) = rfd::FileDialog::new()
                     .add_filter("RomRaider Profile", &["xml"])
                     .set_title("Import RomRaider Logger profile.xml")
                     .pick_file()
-                {
-                    match std::fs::read(&p).and_then(|b| {
-                        parse_romraider_profile_xml(&b).map_err(|e| {
-                            std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
-                        })
-                    }) {
-                        Ok(items) => {
-                            let n = items.len();
-                            self.logcfg.selected.clear();
-                            for it in items {
-                                self.logcfg.selected.insert(it.id, (it.units, it.sampgroup));
-                            }
-                            self.logcfg.note = format!(
-                                "imported {n} selected parameter(s) from {}",
-                                p.file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("profile.xml")
-                            );
+            {
+                match std::fs::read(&p).and_then(|b| {
+                    parse_romraider_profile_xml(&b).map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+                    })
+                }) {
+                    Ok(items) => {
+                        let n = items.len();
+                        self.logcfg.selected.clear();
+                        for it in items {
+                            self.logcfg.selected.insert(it.id, (it.units, it.sampgroup));
                         }
-                        Err(e) => {
-                            self.logcfg.note = format!("profile import failed: {e}");
-                        }
+                        self.logcfg.note = format!(
+                            "imported {n} selected parameter(s) from {}",
+                            p.file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("profile.xml")
+                        );
+                    }
+                    Err(e) => {
+                        self.logcfg.note = format!("profile import failed: {e}");
                     }
                 }
             }
@@ -313,31 +310,27 @@ impl RtApp {
             if ui
                 .add_enabled(has_text, egui::Button::new("Copy text"))
                 .clicked()
+                && let Some(g) = generated.as_ref()
             {
-                if let Some(g) = generated.as_ref() {
-                    ui.ctx().copy_text(g.text.clone());
-                    self.logcfg.note = "copied logcfg.txt to clipboard".into();
-                }
+                ui.ctx().copy_text(g.text.clone());
+                self.logcfg.note = "copied logcfg.txt to clipboard".into();
             }
             if ui
                 .add_enabled(has_text, egui::Button::new("Save logcfg.txt…"))
                 .clicked()
+                && let Some(g) = generated.as_ref()
+                && let Some(p) = rfd::FileDialog::new()
+                    .set_file_name("logcfg.txt")
+                    .add_filter("OpenPort LogCfg", &["txt"])
+                    .set_title("Save logcfg.txt to OpenPort 2.0 microSD root")
+                    .save_file()
             {
-                if let Some(g) = generated.as_ref() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .set_file_name("logcfg.txt")
-                        .add_filter("OpenPort LogCfg", &["txt"])
-                        .set_title("Save logcfg.txt to OpenPort 2.0 microSD root")
-                        .save_file()
-                    {
-                        match std::fs::write(&p, &g.text) {
-                            Ok(_) => {
-                                self.logcfg.note = format!("saved {}", p.display());
-                            }
-                            Err(e) => {
-                                self.logcfg.note = format!("save failed: {e}");
-                            }
-                        }
+                match std::fs::write(&p, &g.text) {
+                    Ok(_) => {
+                        self.logcfg.note = format!("saved {}", p.display());
+                    }
+                    Err(e) => {
+                        self.logcfg.note = format!("save failed: {e}");
                     }
                 }
             }
@@ -400,15 +393,14 @@ impl RtApp {
                             if p.depends && !self.logcfg.show_calc {
                                 continue;
                             }
-                            if !p.ecu_addresses.is_empty() {
-                                if ecu_lower.is_empty()
+                            if !p.ecu_addresses.is_empty()
+                                && (ecu_lower.is_empty()
                                     || !p
                                         .ecu_addresses
                                         .iter()
-                                        .any(|b| b.ecu_ids.iter().any(|i| i == &ecu_lower))
-                                {
-                                    continue;
-                                }
+                                        .any(|b| b.ecu_ids.iter().any(|i| i == &ecu_lower)))
+                            {
+                                continue;
                             }
                             if !filt.is_empty()
                                 && !p.name.to_ascii_lowercase().contains(&filt)

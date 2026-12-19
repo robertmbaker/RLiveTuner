@@ -394,8 +394,16 @@ impl RtApp {
 
     fn create_vehicle(&mut self) {
         let Some(store) = &self.mgr_store else { return };
+        let d = &self.mgr_new;
+        let created = match store.create_vehicle(&d.make, &d.model, &d.year) {
+            Ok(v) => v,
+            Err(e) => {
+                // The form stays open, so nothing has to be typed again.
+                self.mgr_note = format!("Vehicle not saved: {e}");
+                return;
+            }
+        };
         let d = std::mem::take(&mut self.mgr_new);
-        let created = store.create_vehicle(&d.make, &d.model, &d.year);
         let id = created.id.clone();
         let saved = store.update_vehicle(d.onto(created));
         self.mgr_list.refresh();

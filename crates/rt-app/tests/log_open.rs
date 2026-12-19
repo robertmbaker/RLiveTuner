@@ -28,7 +28,7 @@ fn find_text(out: &egui::FullOutput, needle: &str) -> Option<egui::Rect> {
 #[test]
 fn log_open_result_arrives_on_the_app_channel() {
     let session = Session::start(30, None);
-    let mut app = RtApp::new(session, "mock".into(), "telemetry".into(), "");
+    let mut app = RtApp::new(session, "mock", "telemetry", "");
 
     let path = std::env::temp_dir().join(format!(
         "rt_log_open_test_{}_{}/take.csv",
@@ -222,10 +222,10 @@ fn overview_highlights_transients_against_the_logs_own_baseline() {
 /// satisfy a "0.0s" probe)
 fn find_exact(out: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
     for cs in &out.shapes {
-        if let egui::Shape::Text(ts) = &cs.shape {
-            if ts.galley.text() == text {
-                return Some(egui::Rect::from_min_size(ts.pos, ts.galley.rect.size()));
-            }
+        if let egui::Shape::Text(ts) = &cs.shape
+            && ts.galley.text() == text
+        {
+            return Some(egui::Rect::from_min_size(ts.pos, ts.galley.rect.size()));
         }
     }
     None
@@ -263,9 +263,9 @@ fn loaded_log_graphs_and_strip_click_moves_window() {
     }
     std::fs::write(&path, &csv).unwrap();
 
-    let mut app = RtApp::new(session, "mock".into(), "telemetry".into(), "");
+    let mut app = RtApp::new(session, "mock", "telemetry", "");
     let ctx = Context::default();
-    let mut input = RawInput {
+    let input = RawInput {
         screen_rect: Some(Rect::from_min_max(
             egui::pos2(0.0, 0.0),
             egui::pos2(1360.0, 890.0),

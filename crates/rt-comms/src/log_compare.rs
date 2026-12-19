@@ -170,8 +170,7 @@ impl Recording {
             if lane.name.is_empty() || ambiguous.contains(&lane) {
                 continue;
             }
-            if channels.contains_key(&lane) {
-                channels.remove(&lane);
+            if channels.remove(&lane).is_some() {
                 ambiguous.insert(lane);
             } else {
                 let values = if keep_all_rows {

@@ -15,7 +15,7 @@ use crate::{app::RtApp, session::Session};
 fn disconnected_logger_only_shows_poll() {
     let session = Session::start(30, None);
     let ctx = Context::default();
-    let mut app = RtApp::new(session, "mock".into(), "logger".into(), "");
+    let mut app = RtApp::new(session, "mock", "logger", "");
     frame(&ctx, &mut app, vec![]);
     let out = frame(&ctx, &mut app, vec![]);
     assert!(texts(&out, "Poll").next().is_some());
@@ -39,7 +39,7 @@ fn fixed_broadcast_columns_are_not_added_to_live_logging() {
     );
     for tab in ["logger", "telemetry"] {
         let ctx = Context::default();
-        let mut app = RtApp::new(session.clone(), "mock".into(), tab.into(), "");
+        let mut app = RtApp::new(session.clone(), "mock", tab, "");
         frame(&ctx, &mut app, vec![]);
         let out = frame(&ctx, &mut app, vec![]);
         assert!(!has_push_footer(&out));
@@ -65,7 +65,7 @@ fn historical_fixed_and_v1_columns_remain_visible_in_file_telemetry() {
     )
     .unwrap();
     let ctx = Context::default();
-    let mut app = RtApp::new(session, "mock".into(), "telemetry".into(), "");
+    let mut app = RtApp::new(session, "mock", "telemetry", "");
     app.start_log_load(path);
     until(|| {
         frame(&ctx, &mut app, vec![]);
@@ -152,7 +152,7 @@ fn assert_poll_only(ctx: &Context, app: &mut RtApp) {
 fn logger_discovers_compatible_push_while_hidden_and_stopped() {
     let session = Session::start(30, None);
     let ctx = Context::default();
-    let mut app = RtApp::new(session.clone(), "mock".into(), "logger".into(), "");
+    let mut app = RtApp::new(session.clone(), "mock", "logger", "");
     frame(&ctx, &mut app, vec![]);
     let beacons = attach_beacon_mock(&session);
     assert_poll_only(&ctx, &mut app);
@@ -255,7 +255,7 @@ fn compatible_beacon_without_matching_definitions_keeps_push_hidden() {
             .is_empty()
     );
     let ctx = Context::default();
-    let mut app = RtApp::new(session, "mock".into(), "logger".into(), "");
+    let mut app = RtApp::new(session, "mock", "logger", "");
     frame(&ctx, &mut app, vec![]);
     assert_poll_only(&ctx, &mut app);
 }

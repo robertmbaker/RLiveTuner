@@ -109,13 +109,14 @@ pub fn find_interfaces() -> Vec<(String, String)> {
     match serialport::available_ports() {
         Ok(ports) => {
             for p in ports {
-                if let serialport::SerialPortType::UsbPort(usb) = &p.port_type {
-                    if usb.vid == OP2_VID && usb.pid == OP2_PID {
-                        ifaces.push((
-                            format!("Openport 2.0 ({})", p.port_name),
-                            p.port_name.clone(),
-                        ));
-                    }
+                if let serialport::SerialPortType::UsbPort(usb) = &p.port_type
+                    && usb.vid == OP2_VID
+                    && usb.pid == OP2_PID
+                {
+                    ifaces.push((
+                        format!("Openport 2.0 ({})", p.port_name),
+                        p.port_name.clone(),
+                    ));
                 }
             }
         }
@@ -160,7 +161,6 @@ pub const TXFLAGS_CAN_ID_BOTH: u32 = 0x800;
 
 // J2534 error codes the cable reports on `are` replies.
 pub mod cable_err {
-    pub const FAILED: u16 = 7;
     pub const TIMEOUT: u16 = 9;
     pub const INVALID_MSG: u16 = 10;
     pub const CHANNEL_IN_USE: u16 = 20;
@@ -358,7 +358,7 @@ impl OpenportTransport for PollingSerial {
         self.0
             .set_timeout(Duration::ZERO)
             .map_err(|e| io::Error::other(e.to_string()))?;
-        let mut buf = vec![0u8; max.min(4096).max(1)];
+        let mut buf = vec![0u8; max.clamp(1, 4096)];
         match std::io::Read::read(&mut self.0, &mut buf) {
             Ok(n) => {
                 buf.truncate(n);
@@ -956,6 +956,22 @@ impl<T: OpenportTransport> OpenPortIso15765<T> {
         Ok(())
     }
 
+    fn close_can_channel(&mut self) -> Result<()> {
+        self.can_channel_open = false;
+        let fids = std::mem::take(&mut self.can_filter_ids);
+        let eng = self.eng_mut()?;
+        for fid in fids {
+            let _ = eng.stop_filter(proto::CAN, fid);
+        }
+        Ok(eng.close_channel(proto::CAN)?)
+    }
+
+    /// `ata` and `atz` close every channel and drop every filter.
+    fn forget_can_channel(&mut self) {
+        self.can_channel_open = false;
+        self.can_filter_ids.clear();
+    }
+
     fn open_channel_and_filters(&mut self) -> Result<()> {
         // open_channel with the ERR_CHANNEL_IN_USE(20) dance: firmware
         // 1.17 keeps channel state across serial reconnects, so a
@@ -971,7 +987,8 @@ impl<T: OpenportTransport> OpenPortIso15765<T> {
                 })) => {
                     log::debug!("OpenPort channel in use; ata + retry");
                     eng.close_all();
-                    eng.open_channel(proto::ISO15765, baud, flags)?;
+                    self.forget_can_channel();
+                    self.eng_mut()?.open_channel(proto::ISO15765, baud, flags)?;
                 }
                 Err(e) => return Err(e.into()),
                 Ok(()) => {}
@@ -1003,13 +1020,14 @@ impl<T: OpenportTransport> OpenPortIso15765<T> {
         )?;
         self.filter_id = Some(fid);
         log::debug!("OpenPort flow-control filter id {fid}");
-        if !self.bc_ids.is_empty() {
-            // parser recovery (atz) wipes every channel and filter:
-            // re-arm the broadcast channel best-effort — losing
-            // telemetry must not kill the poll path
-            if let Err(e) = self.open_can_channel() {
-                log::warn!("OpenPort broadcast channel rebuild failed: {e}");
-            }
+        // parser recovery (atz) wipes every channel and filter: re-arm the
+        // broadcast channel best-effort — losing telemetry must not kill the
+        // poll path
+        if !self.bc_ids.is_empty()
+            && !self.can_channel_open
+            && let Err(e) = self.open_can_channel()
+        {
+            log::warn!("OpenPort broadcast channel rebuild failed: {e}");
         }
         if self.bl_filter_id.is_some() {
             // an in-flight DensoBL handshake: re-arm the capture filter
@@ -1046,6 +1064,7 @@ impl<T: OpenportTransport> OpenPortIso15765<T> {
             log::debug!("OpenPort atz during resync: {e}");
         }
         eng.reset_state();
+        self.forget_can_channel();
         self.filter_id = None;
         self.partial = None;
         self.open_channel_and_filters()
@@ -1067,12 +1086,11 @@ impl<T: OpenportTransport> OpenPortIso15765<T> {
             self.eng = Some(eng);
         }
         let mv = self.eng_mut()?.read_pin(16).map_err(Error::from)?;
-        if !self.initialized {
-            if let Some(eng) = self.eng.take() {
-                if let PhySource::Cable(slot) = &mut self.source {
-                    *slot = Some(eng.into_transport());
-                }
-            }
+        if !self.initialized
+            && let Some(eng) = self.eng.take()
+            && let PhySource::Cable(slot) = &mut self.source
+        {
+            *slot = Some(eng.into_transport());
         }
         Ok(mv)
     }
@@ -1231,10 +1249,10 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
         log::debug!("OpenPort firmware: {ver}");
         self.eng = Some(eng);
         if let Err(e) = self.open_channel_and_filters() {
-            if let Some(eng) = self.eng.take() {
-                if let PhySource::Cable(slot) = &mut self.source {
-                    *slot = Some(eng.into_transport());
-                }
+            if let Some(eng) = self.eng.take()
+                && let PhySource::Cable(slot) = &mut self.source
+            {
+                *slot = Some(eng.into_transport());
             }
             return Err(e);
         }
@@ -1244,26 +1262,22 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
 
     fn terminate(&mut self) {
         if self.initialized {
+            if let (Some(eng), Some(fid)) = (self.eng.as_mut(), self.filter_id.take()) {
+                let _ = eng.stop_filter(proto::ISO15765, fid);
+            }
+            if self.can_channel_open {
+                let _ = self.close_can_channel();
+            }
             if let Some(eng) = self.eng.as_mut() {
-                if let Some(fid) = self.filter_id.take() {
-                    let _ = eng.stop_filter(proto::ISO15765, fid);
-                }
-                for fid in std::mem::take(&mut self.can_filter_ids) {
-                    let _ = eng.stop_filter(proto::CAN, fid);
-                }
-                if self.can_channel_open {
-                    let _ = eng.close_channel(proto::CAN);
-                    self.can_channel_open = false;
-                }
                 let _ = eng.close_channel(proto::ISO15765);
             }
         }
-        if let Some(eng) = self.eng.take() {
-            if let PhySource::Cable(slot) = &mut self.source {
-                *slot = Some(eng.into_transport());
-            }
-            // Path source: dropping the engine closes the serial port.
+        if let Some(eng) = self.eng.take()
+            && let PhySource::Cable(slot) = &mut self.source
+        {
+            *slot = Some(eng.into_transport());
         }
+        // Path source: dropping the engine closes the serial port.
         self.filter_id = None;
         self.initialized = false;
         self.partial = None;
@@ -1368,13 +1382,13 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
             eng.pump_rx();
             let n = eng.rx.len();
             for _ in 0..n {
-                if let Some(m) = eng.rx.pop_front() {
-                    if m.proto == proto::CAN {
-                        self.raw_inbox.push_back(CanFrame {
-                            id: m.can_id,
-                            data: m.data,
-                        });
-                    }
+                if let Some(m) = eng.rx.pop_front()
+                    && m.proto == proto::CAN
+                {
+                    self.raw_inbox.push_back(CanFrame {
+                        id: m.can_id,
+                        data: m.data,
+                    });
                 }
             }
             // The raw subscription shares this byte stream with ISO-TP.
@@ -1410,13 +1424,7 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
         }
         self.bc_ids = ids.to_vec();
         if self.can_channel_open {
-            if let Some(eng) = self.eng.as_mut() {
-                for fid in std::mem::take(&mut self.can_filter_ids) {
-                    let _ = eng.stop_filter(proto::CAN, fid);
-                }
-                let _ = eng.close_channel(proto::CAN);
-            }
-            self.can_channel_open = false;
+            let _ = self.close_can_channel();
         }
         self.raw_inbox.clear();
         if let Some(eng) = self.eng.as_mut() {
@@ -1485,22 +1493,14 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
             // app-mode CAN and reconnects with CAN_29BIT_ID for the
             // whole BL phase; mirror that — close the slot, reopen it
             // with extended framing, then arm capture.
-            if self.can_channel_open {
-                let fids = std::mem::take(&mut self.can_filter_ids);
-                let eng = self.eng_mut()?;
-                for fid in fids {
-                    let _ = eng.stop_filter(proto::CAN, fid);
-                }
-                if let Err(e) = eng.close_channel(proto::CAN) {
-                    log::warn!("OpenPort CAN slot close failed: {e}");
-                }
-                self.can_channel_open = false;
+            if self.can_channel_open
+                && let Err(e) = self.close_can_channel()
+            {
+                log::warn!("OpenPort CAN slot close failed: {e}");
             }
             self.can_channel_flags = TXFLAGS_CAN_29BIT_ID | TXFLAGS_CAN_ID_BOTH;
             if let Err(e) = self.open_can_channel() {
-                log::warn!(
-                    "OpenPort 29-bit+BOTH slot open failed ({e}); retrying 29-bit only"
-                );
+                log::warn!("OpenPort 29-bit+BOTH slot open failed ({e}); retrying 29-bit only");
                 self.can_channel_flags = TXFLAGS_CAN_29BIT_ID;
                 self.open_can_channel()?;
             }
@@ -1524,19 +1524,12 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
             if self.can_channel_flags != 0 {
                 // hand the slot back to standard framing and rebuild
                 // the broadcast subscriptions the poll path owns
-                let fids = std::mem::take(&mut self.can_filter_ids);
-                if let Ok(eng) = self.eng_mut() {
-                    for fid in fids {
-                        let _ = eng.stop_filter(proto::CAN, fid);
-                    }
-                    let _ = eng.close_channel(proto::CAN);
-                }
-                self.can_channel_open = false;
+                let _ = self.close_can_channel();
                 self.can_channel_flags = 0;
-                if !self.bc_ids.is_empty() {
-                    if let Err(e) = self.open_can_channel() {
-                        log::warn!("OpenPort broadcast channel restore failed: {e}");
-                    }
+                if !self.bc_ids.is_empty()
+                    && let Err(e) = self.open_can_channel()
+                {
+                    log::warn!("OpenPort broadcast channel restore failed: {e}");
                 }
             }
             if self.filter_id.is_none() {
@@ -1594,6 +1587,10 @@ mod tests {
     /// self-frames on a successful transmit.
     use std::collections::HashMap;
 
+    type Responder = Box<dyn FnMut(u32, &[u8]) -> Option<Vec<u8>> + Send>;
+    /// Type, transmit flags and messages.
+    type Filter = (u8, u8, Vec<Vec<u8>>);
+
     struct FakeCable {
         firmware: String,
         vbat_mv: u32,
@@ -1605,11 +1602,11 @@ mod tests {
         pending_payload: Vec<u8>,
         channels: HashMap<u8, (u32, u32)>, // proto -> (baud, flags)
         config: HashMap<(u8, i64), i64>,
-        filters: HashMap<(u8, u32), (u8, u8, Vec<Vec<u8>>)>,
+        filters: HashMap<(u8, u32), Filter>,
         next_filter_id: u32,
         bus_partner: bool,
         scripted: std::collections::VecDeque<Vec<(u32, Vec<u8>)>>,
-        auto_responder: Option<Box<dyn FnMut(u32, &[u8]) -> Option<Vec<u8>> + Send>>,
+        auto_responder: Option<Responder>,
         fail_next: HashMap<String, u16>,
         ts: u32,
     }
@@ -1757,13 +1754,15 @@ mod tests {
                     // ato<proto> <flags> <baud> 0 <seq>
                     if !matches!(proto, 3..=6) {
                         self.err(3, seq);
-                    } else if self.channels.contains_key(&proto) {
-                        self.err(20, seq);
-                    } else {
+                    } else if let std::collections::hash_map::Entry::Vacant(e) =
+                        self.channels.entry(proto)
+                    {
                         let baud: u32 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
                         let flags: u32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                        self.channels.insert(proto, (baud, flags));
+                        e.insert((baud, flags));
                         self.reply("aro", seq);
+                    } else {
+                        self.err(20, seq);
                     }
                 }
                 b'c' => {
@@ -1796,7 +1795,7 @@ mod tests {
                         return;
                     }
                     let ftype: u8 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    if !matches!(ftype, 1 | 2 | 3) {
+                    if !matches!(ftype, 1..=3) {
                         self.err(22, seq);
                         return;
                     }
@@ -2534,6 +2533,46 @@ mod tests {
         assert!(tail.iter().any(|c| c.starts_with("atc5")), "{tail:?}");
     }
 
+    /// A flash read borrows the raw CAN channel, and `ata` and `atz` wipe it.
+    /// Each time it must come back, without opening it twice.
+    #[test]
+    fn broadcast_channel_is_restored_once() {
+        let cable = Arc::new(Mutex::new(FakeCable::new()));
+        let mut phy = init_phy(&cable);
+        phy.enable_broadcast(&[0x640, 0x641]).unwrap();
+        cable.lock().unwrap().bus_partner = true;
+        let mut seen = commands(&cable).len();
+        let mut check = |what: &str, opens: usize| {
+            let cmds = commands(&cable);
+            let sent = &cmds[std::mem::replace(&mut seen, cmds.len())..];
+            let n = sent.iter().filter(|c| c.starts_with("ato5 0 ")).count();
+            assert_eq!(n, opens, "{what}: {sent:?}");
+            let cable = cable.lock().unwrap();
+            assert_eq!(cable.channels.get(&5), Some(&(500_000, 0)), "{what}");
+            assert!(cable.channels.contains_key(&6), "{what}");
+            let filters = cable.filters.keys().filter(|(p, _)| *p == 5).count();
+            assert_eq!(filters, 2, "{what}");
+        };
+
+        phy.set_bl_capture(true).unwrap();
+        phy.set_bl_capture(false).unwrap();
+        check("flash read", 1);
+
+        // With proto 6 still held, `ata` also closes the channel just restored.
+        phy.set_bl_capture(true).unwrap();
+        cable.lock().unwrap().channels.insert(6, (500_000, 0));
+        phy.set_bl_capture(false).unwrap();
+        check("flash read with proto 6 in use", 2);
+
+        cable
+            .lock()
+            .unwrap()
+            .fail_next
+            .insert("att".into(), cable_err::INVALID_MSG);
+        phy.write(0x7E0, &[0xA8, 0, 0, 1, 0x10], 100).unwrap();
+        check("parser recovery", 1);
+    }
+
     #[test]
     fn a8_poll_preserves_split_raw_record_and_drops_stale_iso_reply() {
         let cable = Arc::new(Mutex::new(FakeCable::new()));
@@ -2726,13 +2765,12 @@ mod tests {
         eprintln!("atf5 all -> {:?}", eng.start_filter(5, 1, 0, 4, &p));
         let mut seen = 0;
         for _ in 0..40 {
-            if eng.fill(50) {
-                if let Some(r) = eng.last_reply.take() {
-                    if r.starts_with("ar") {
-                        seen += 1;
-                        eprintln!("rx: {r}");
-                    }
-                }
+            if eng.fill(50)
+                && let Some(r) = eng.last_reply.take()
+                && r.starts_with("ar")
+            {
+                seen += 1;
+                eprintln!("rx: {r}");
             }
         }
         eprintln!("seen {seen} frames in ~2 s of passive listen");
@@ -2752,13 +2790,12 @@ mod tests {
         eprintln!("att5 AA -> {:?}", eng.transmit(5, &aa, 0, 1000));
         let mut seen2 = 0;
         for _ in 0..60 {
-            if eng.fill(50) {
-                if let Some(r) = eng.last_reply.take() {
-                    if r.starts_with("ar") {
-                        seen2 += 1;
-                        eprintln!("rx2: {r}");
-                    }
-                }
+            if eng.fill(50)
+                && let Some(r) = eng.last_reply.take()
+                && r.starts_with("ar")
+            {
+                seen2 += 1;
+                eprintln!("rx2: {r}");
             }
         }
         eprintln!("seen {seen2} more after AA on raw CAN");

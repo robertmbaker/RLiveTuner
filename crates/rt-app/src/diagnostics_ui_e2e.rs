@@ -57,7 +57,7 @@ fn wait_for_label(ctx: &Context, app: &mut RtApp, text: &str) {
 #[test]
 fn diagnostics_ui_reads_and_requires_explicit_clear() {
     let s = Session::start(30, None);
-    let mut app = RtApp::new(s.clone(), "mock".into(), "diagnostics".into(), "");
+    let mut app = RtApp::new(s.clone(), "mock", "diagnostics", "");
     app.mgr_vehicle = None; // not the one saved on this computer
     let ctx = Context::default();
     wait_for_label(&ctx, &mut app, "Open a saved vehicle in Vehicles first.");
@@ -108,7 +108,7 @@ fn diagnostics_ui_captures_and_displays_vehicle_history_with_and_without_mileage
     use rt_core::tunestore::Store;
 
     let s = Session::start(30, None);
-    let mut app = RtApp::new(s.clone(), "mock".into(), "diagnostics".into(), "");
+    let mut app = RtApp::new(s.clone(), "mock", "diagnostics", "");
     let ctx = Context::default();
     let root = std::env::temp_dir().join(format!("dtc-ui-{}", std::process::id()));
     let store = Store::open(&root).unwrap();
@@ -116,10 +116,10 @@ fn diagnostics_ui_captures_and_displays_vehicle_history_with_and_without_mileage
     app.mgr_store = Some(Store::open(&root).unwrap());
     app.mgr_vehicle = None;
     wait_for_label(&ctx, &mut app, "Open a saved vehicle in Vehicles first.");
-    let mut car = store.create_vehicle("Subaru", "Test", "2005");
+    let mut car = store.create_vehicle("Subaru", "Test", "2005").unwrap();
     car.ecu_id = "52125A5007".into();
     store.update_vehicle(car.clone()).unwrap();
-    let other = store.create_vehicle("Other", "Vehicle", "2007");
+    let other = store.create_vehicle("Other", "Vehicle", "2007").unwrap();
     app.mgr_vehicle = Some(car.id.clone());
     let mut ecu = rt_comms::ecusim::EcuSim::new();
     ecu.set_dtc(0x54, 0, true); // P0171 also appears in stored memory.
@@ -260,7 +260,7 @@ fn diagnostics_ui_captures_and_displays_vehicle_history_with_and_without_mileage
 #[test]
 fn kernel_browser_resets_on_mock_connect() {
     let s = Session::start(30, None);
-    let mut app = RtApp::new(s.clone(), "mock".into(), "vehicles".into(), "");
+    let mut app = RtApp::new(s.clone(), "mock", "vehicles", "");
     let ctx = Context::default();
     app.start_ecu_read(None);
     wait_for_label(&ctx, &mut app, "Choose a kernel…");
@@ -355,7 +355,7 @@ fn legacy_bench_prefers_verified_local_writes_and_keeps_bundled_reads() {
 #[test]
 fn rom_file_write_is_reviewed_and_returns_to_vehicles() {
     let s = Session::start(30, None);
-    let mut app = RtApp::new(s.clone(), "mock".into(), "vehicles".into(), "");
+    let mut app = RtApp::new(s.clone(), "mock", "vehicles", "");
     let ctx = Context::default();
     app.start_file_write("C:/no/such/image.bin".into());
     assert!(app.tab == super::Tab::Editor);

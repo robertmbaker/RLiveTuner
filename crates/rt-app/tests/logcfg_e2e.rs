@@ -22,12 +22,11 @@ fn find_text(out: &egui::FullOutput, needle: &str) -> Option<Rect> {
     None
 }
 
-
 #[test]
 fn sd_logcfg_tab_renders_and_generates_logcfg_on_param_click() {
     let def = LoggerDef::load_from_bytes("logger_STD_EN_v290.xml", MINI_DEFS.as_bytes()).unwrap();
     let session = Session::start(30, Some(def));
-    let mut app = RtApp::new(session, "mock".into(), "logcfg".into(), "");
+    let mut app = RtApp::new(session, "mock", "logcfg", "");
 
     let ctx = Context::default();
     let input = RawInput {

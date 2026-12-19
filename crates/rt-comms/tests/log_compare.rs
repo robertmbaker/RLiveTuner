@@ -170,7 +170,8 @@ fn pull(push: bool, knock: f64) -> Recording {
     let n = 400;
     let times: Vec<f64> = (0..n).map(|i| i as f64 * 10.).collect();
     let ramp = |i: usize| i.clamp(100, 300) as f64 - 100.;
-    let channels: [(&str, Box<dyn Fn(usize) -> f64>); 4] = [
+    type Value = Box<dyn Fn(usize) -> f64>;
+    let channels: [(&str, Value); 4] = [
         ("RPM [rpm]", Box::new(move |i| 2000. + ramp(i) * 10.)),
         (
             "TPS [%]",

@@ -14,8 +14,8 @@ pub mod phy;
 #[cfg(windows)]
 mod poll_timer;
 pub mod ssm_can;
-pub mod worker;
 pub mod wideband;
 pub mod wideband_analysis;
+pub mod worker;
 
 pub use phy::{CanFrame, Framing, Phy};

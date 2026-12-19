@@ -195,17 +195,15 @@ impl FlashBackupPanel {
                         if matches(
                             Choice::External.label(),
                             "2008 Legacy 2.5 GT Limited 52125A5007",
-                        ) {
-                            if ui
-                                .selectable_value(
-                                    &mut choice,
-                                    Some(Choice::External),
-                                    Choice::External.label(),
-                                )
-                                .clicked()
-                            {
-                                ui.close();
-                            }
+                        ) && ui
+                            .selectable_value(
+                                &mut choice,
+                                Some(Choice::External),
+                                Choice::External.label(),
+                            )
+                            .clicked()
+                        {
+                            ui.close();
                         }
                     });
             },
@@ -329,14 +327,17 @@ impl FlashBackupPanel {
             }
             let root = session.store_root.lock().unwrap().clone();
             let dir = root.join("unfiled").join("roms");
-            std::fs::create_dir_all(&dir).and_then(|_| std::path::absolute(dir))
+            std::fs::create_dir_all(&dir)
+                .and_then(|_| std::path::absolute(dir))
                 .map_err(|e| format!("Cannot prepare unfiled ROM folder: {e}"))
         });
         match dir {
             Ok(dir) => {
                 let time = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-                self.physical_path = dir.join(format!("{id}-{time}.ecu-flash.bin"))
-                    .display().to_string();
+                self.physical_path = dir
+                    .join(format!("{id}-{time}.ecu-flash.bin"))
+                    .display()
+                    .to_string();
             }
             Err(e) => self.destination_error = Some(e),
         }
@@ -674,11 +675,9 @@ impl FlashBackupPanel {
                     && let Some(path) = rfd::FileDialog::new()
                         .set_file_name("image.ecu-flash.bin")
                         .pick_file()
-                {
-                    if let Some(path) = path.to_str() {
+                    && let Some(path) = path.to_str() {
                         self.choose_image(path.to_owned());
                     }
-                }
                 if self.staged_epoch.is_some() {
                     ui.label("Prepared from the editor. If you make further edits, prepare a new image.");
                     ui.monospace(&self.write_image);
@@ -841,7 +840,10 @@ mod kernel_tests {
 
     #[test]
     fn read_destination_tracks_vehicle_store_and_identity() {
-        use rt_core::{snapshot::{VehicleInfo, WorkerStatus}, tunestore::Store};
+        use rt_core::{
+            snapshot::{VehicleInfo, WorkerStatus},
+            tunestore::Store,
+        };
         use std::path::Path;
         let root = std::env::temp_dir().join(format!("rt-read-dir-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
@@ -854,8 +856,8 @@ mod kernel_tests {
             denso_backup: Some(BackupProfile::NAME_SH7058),
             ..Default::default()
         };
-        let a = store.create_vehicle("Subaru", "Legacy", "2008");
-        let mut b = store.create_vehicle("Subaru", "Legacy", "2008");
+        let a = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
+        let mut b = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
         b.ecu_id = status.ecu_id.clone();
         b.vin = "12345678901234567".into();
         let b = store.update_vehicle(b).unwrap();
@@ -863,7 +865,10 @@ mod kernel_tests {
             session.set_dtc_vehicle(Some(id));
             panel.refresh_destination(&session, &status);
             let dir = root.join("vehicles").join(id).join("roms");
-            assert_eq!(Path::new(&panel.physical_path).parent(), Some(dir.as_path()));
+            assert_eq!(
+                Path::new(&panel.physical_path).parent(),
+                Some(dir.as_path())
+            );
             assert!(panel.physical_path.ends_with(".ecu-flash.bin"));
             assert!(!panel.physical_confirmed);
             panel.physical_confirmed = true;
@@ -873,7 +878,8 @@ mod kernel_tests {
         }
         status.vehicle_info = Some(VehicleInfo {
             vin: Ok("12345678901234568".into()),
-            calibration_ids: vec![], cvns: vec![],
+            calibration_ids: vec![],
+            cvns: vec![],
         });
         status.connection_epoch += 1;
         panel.refresh_destination(&session, &status);
@@ -881,7 +887,12 @@ mod kernel_tests {
         assert!(panel.physical_path.is_empty());
         status.vehicle_info = None;
         status.ecu_id = "52125A5008".into();
-        assert!(session.vehicle_rom_dir(&status).unwrap_err().contains("ECU ID"));
+        assert!(
+            session
+                .vehicle_rom_dir(&status)
+                .unwrap_err()
+                .contains("ECU ID")
+        );
         session.set_dtc_vehicle(None);
         panel.refresh_destination(&session, &status);
         assert!(Path::new(&panel.physical_path).starts_with(root.join("unfiled/roms")));

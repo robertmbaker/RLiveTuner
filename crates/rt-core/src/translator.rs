@@ -266,9 +266,7 @@ impl Translator {
 
         // DTC transitions
         let mut dtc_events = Vec::new();
-        let dtc_positions = self.plan.dtc_positions.clone();
-        for i in 0..self.set.dtcs.len() {
-            let pos = dtc_positions[i];
+        for (i, &pos) in self.plan.dtc_positions.iter().enumerate() {
             if pos == usize::MAX {
                 continue;
             }

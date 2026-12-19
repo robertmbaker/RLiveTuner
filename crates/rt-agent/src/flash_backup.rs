@@ -57,7 +57,12 @@ pub(crate) fn execute(s: &Session, args: &Value) -> Result<Value, String> {
         .recv_timeout(BACKUP_BUDGET)
         .map_err(|e| format!("mock flash read did not complete: {e}"))?
         .map_err(|e| e.to_string())?;
-    let (size, sha256) = publish(&path, &image, FlashProfile::SIZE, Some(FlashProfile::SHA256))?;
+    let (size, sha256) = publish(
+        &path,
+        &image,
+        FlashProfile::SIZE,
+        Some(FlashProfile::SHA256),
+    )?;
     Ok(
         json!({"source":"mock-can", "profile":FlashProfile::NAME, "path":path,
         "ecu_id":expected_ecu_id, "connection_epoch":connection_epoch, "size":size, "sha256":sha256}),
@@ -149,10 +154,13 @@ pub(crate) fn execute_physical(s: &Session, args: &Value) -> Result<Value, Strin
     // A custom export still leaves a verified copy with the vehicle.
     // A failed second copy must not invalidate the successful primary read.
     let mut archive_error = None;
-    if let Some(dest) = &archive {
-        if let Err(e) = publish(dest, &image, profile.spec().flash_len as usize, None) {
-            archive_error = Some(format!("Backup saved, but could not file {}: {e}", dest.display()));
-        }
+    if let Some(dest) = &archive
+        && let Err(e) = publish(dest, &image, profile.spec().flash_len as usize, None)
+    {
+        archive_error = Some(format!(
+            "Backup saved, but could not file {}: {e}",
+            dest.display()
+        ));
     }
     // Experimental reads must never replace a verified recovery image.
     if profile.spec().writable {
@@ -185,7 +193,11 @@ fn archive_destination(dir: Option<&Path>, path: &Path) -> Result<Option<PathBuf
     }
     // Reject a stale target from another vehicle, even if a UI selection
     // changed between confirmation and the background worker starting.
-    if dir.parent().and_then(Path::parent).is_some_and(|vehicles| path.starts_with(vehicles)) {
+    if dir
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|vehicles| path.starts_with(vehicles))
+    {
         return Err("Choose the open vehicle's ROM folder or an external export path.".into());
     }
     let name = path.file_name().ok_or("backup filename required")?;
@@ -284,7 +296,11 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         let name = "read.ecu-flash.bin";
         let dest = |dir: &Path| destination_with(&dir.join(name), ".ecu-flash.bin").unwrap();
-        assert!(archive_destination(Some(&dir), &dest(&dir)).unwrap().is_none());
+        assert!(
+            archive_destination(Some(&dir), &dest(&dir))
+                .unwrap()
+                .is_none()
+        );
         assert!(archive_destination(Some(&dir), &dest(&other)).is_err());
         let external = dest(&root);
         let copy = archive_destination(Some(&dir), &external).unwrap().unwrap();

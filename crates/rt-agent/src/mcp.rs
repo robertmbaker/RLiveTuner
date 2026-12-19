@@ -109,10 +109,10 @@ fn handle_conn(mut sock: TcpStream, s: &Weak<Session>, alive: &AtomicBool) {
         let Some(session) = s.upgrade() else { break };
         let resp = dispatch(&req, &session);
         drop(session);
-        if let Some(r) = resp {
-            if writeln!(sock, "{r}").is_err() {
-                break;
-            }
+        if let Some(r) = resp
+            && writeln!(sock, "{r}").is_err()
+        {
+            break;
         }
     }
 }

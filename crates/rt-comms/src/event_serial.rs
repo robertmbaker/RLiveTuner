@@ -177,7 +177,7 @@ impl OpenportTransport for EventSerial {
         if timeout.is_zero() || !self.buffered.is_empty() {
             return Some(Ok(!self.buffered.is_empty()));
         }
-        let ms = timeout.as_millis().max(1).min(1000) as u32;
+        let ms = timeout.as_millis().clamp(1, 1000) as u32;
         Some(match self.read_bytes(4096, ms) {
             Ok(bytes) => {
                 self.buffered = bytes;

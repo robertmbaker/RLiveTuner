@@ -35,7 +35,7 @@
 //! keeps the bus alive so retry/restore stay possible (reference's own
 //! recovery note).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use rt_core::error::{Error, Result};
@@ -109,7 +109,11 @@ pub fn crc32(data: &[u8]) -> u32 {
     for i in 0..256u32 {
         let mut c = i;
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0x5AA5_A55A ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0x5AA5_A55A ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
         table[i as usize] = c;
     }
@@ -315,10 +319,18 @@ impl SsmCan {
         // stack cannot carry 521-byte TX SDUs (one FC per FF, proven on
         // the bench during the read milestone).
         self.phy.set_bl_capture(true).map_err(|_| {
-            Error::Config("flash write needs the raw CAN ISO-TP channel; adapter unavailable".into())
+            Error::Config(
+                "flash write needs the raw CAN ISO-TP channel; adapter unavailable".into(),
+            )
         })?;
-        let out =
-            self.denso_write_inner(profile, image, dry_run, allow_low_voltage, progress, deadline);
+        let out = self.denso_write_inner(
+            profile,
+            image,
+            dry_run,
+            allow_low_voltage,
+            progress,
+            deadline,
+        );
         if let Err(e) = self.phy.set_bl_capture(false) {
             log::warn!("denso write: raw capture teardown failed: {e}");
         }
@@ -387,10 +399,14 @@ impl SsmCan {
         let mut reports = Vec::with_capacity(blocks.len());
         for (addr, len) in blocks {
             if progress.requested_abort() {
-                return Err(Error::Other("write aborted by operator before write phase".into()));
+                return Err(Error::Other(
+                    "write aborted by operator before write phase".into(),
+                ));
             }
-            let host = crc32(&image[(addr - spec.flash_start) as usize
-                ..(addr - spec.flash_start + len) as usize]);
+            let host = crc32(
+                &image
+                    [(addr - spec.flash_start) as usize..(addr - spec.flash_start + len) as usize],
+            );
             let ecu = self.kern_region_crc(*addr, *len, deadline)?;
             let changed = host != ecu;
             if changed {
@@ -399,8 +415,7 @@ impl SsmCan {
                 );
             }
             reports.push(BlockReport {
-                addr:
-                    *addr,
+                addr: *addr,
                 len: *len,
                 host_crc: host,
                 ecu_crc_before: ecu,
@@ -563,12 +578,11 @@ impl SsmCan {
                 } else if !allow_low_voltage {
                     return Err(Error::Other(
                         "adapter cannot measure VBATT; refusing a real write without a supply \
-                         reading (OpenPort supplies it; or set voltage_floor_override)".into(),
+                         reading (OpenPort supplies it; or set voltage_floor_override)"
+                            .into(),
                     ));
                 } else {
-                    log::warn!(
-                        "denso write: OPERATOR OVERRIDE — adapter has no VBATT sense"
-                    );
+                    log::warn!("denso write: OPERATOR OVERRIDE — adapter has no VBATT sense");
                 }
                 Ok(0.0)
             }
@@ -589,7 +603,11 @@ impl SsmCan {
             "denso write: block 0x{:06X} len 0x{:X} — {}",
             rep.addr,
             rep.len,
-            if dry_run { "dry-run (full reference pipeline incl. erase; DISABLE mode)" } else { "erasing" }
+            if dry_run {
+                "dry-run (full reference pipeline incl. erase; DISABLE mode)"
+            } else {
+                "erasing"
+            }
         );
         // Bench 2026-12-03/04: `7F 23 83` at VALIDATE in both the
         // skip-erase and full-erase variants turned out to be a host
@@ -615,7 +633,9 @@ impl SsmCan {
                 params.extend_from_slice(&waddr.to_be_bytes());
                 params.extend_from_slice(&image[src..src + WRITE_CHUNK]);
                 self.kern_cmd(SID_WRITE_BUFFER, &params, 3000, deadline)?;
-                progress.bytes_done.fetch_add(WRITE_CHUNK as u32, Ordering::Relaxed);
+                progress
+                    .bytes_done
+                    .fetch_add(WRITE_CHUNK as u32, Ordering::Relaxed);
             }
             let host_crc = crc32(
                 &image[(caddr - flash_start) as usize..(caddr - flash_start + clen) as usize],
@@ -624,7 +644,11 @@ impl SsmCan {
             commit.extend_from_slice(&caddr.to_be_bytes());
             commit.extend_from_slice(&(clen as u16).to_be_bytes());
             commit.extend_from_slice(&host_crc.to_be_bytes());
-            let sid = if dry_run { SID_VALIDATE_BUFFER } else { SID_COMMIT_BUFFER };
+            let sid = if dry_run {
+                SID_VALIDATE_BUFFER
+            } else {
+                SID_COMMIT_BUFFER
+            };
             self.kern_cmd(sid, &commit, 5000, deadline)?;
             off += clen;
         }
@@ -726,7 +750,7 @@ impl SsmCan {
 /// `0x5AA5A55A − sum32BE(bytes 0x2000..=0xFFAF7)`.
 pub const A2TB_CHECKSUM_STORE: usize = 0x000F_FB88;
 pub const A2TB_CHECKSUM_SUM_START: usize = 0x2000;
-pub const A2TB_CHECKSUM_SUM_END: usize = 0xFFAF_8; // exclusive
+pub const A2TB_CHECKSUM_SUM_END: usize = 0x000F_FAF8; // exclusive
 pub const A2TB_CHECKSUM_MAGIC: u32 = 0x5AA5_A55A;
 
 /// Returns (ok, stored, required). A write of an image whose quad
@@ -739,13 +763,12 @@ pub fn a2tb_quad_checksum(image: &[u8]) -> Option<(bool, u32, u32)> {
     }
     let mut sum = 0u32;
     for a in (A2TB_CHECKSUM_SUM_START..A2TB_CHECKSUM_SUM_END).step_by(4) {
-        sum = sum
-            .wrapping_add(u32::from_be_bytes([
-                image[a],
-                image[a + 1],
-                image[a + 2],
-                image[a + 3],
-            ]));
+        sum = sum.wrapping_add(u32::from_be_bytes([
+            image[a],
+            image[a + 1],
+            image[a + 2],
+            image[a + 3],
+        ]));
     }
     let required = A2TB_CHECKSUM_MAGIC.wrapping_sub(sum);
     let stored = u32::from_be_bytes([
@@ -800,8 +823,7 @@ mod tests {
         }
         let (ok, stored, required) = a2tb_quad_checksum(&img).unwrap();
         assert!(!ok); // zeros at the store do not close the sum
-        img[A2TB_CHECKSUM_STORE..A2TB_CHECKSUM_STORE + 4]
-            .copy_from_slice(&required.to_be_bytes());
+        img[A2TB_CHECKSUM_STORE..A2TB_CHECKSUM_STORE + 4].copy_from_slice(&required.to_be_bytes());
         let (ok, stored2, _) = a2tb_quad_checksum(&img).unwrap();
         assert!(ok, "stored {stored:08X} vs {stored2:08X}");
         // one flipped cal byte breaks it again
@@ -878,10 +900,7 @@ mod tests {
         assert_eq!(&p[..2], &KERN_MAGIC);
         assert_eq!(&p[2..4], &9u16.to_be_bytes());
         assert_eq!(p[4], SID_CRC);
-        assert_eq!(
-            &p[5..],
-            &[0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00]
-        );
+        assert_eq!(&p[5..], &[0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00]);
         // 0x22 params: addr4 + 512 data -> len16 = 0x205
         let big = vec![0u8; WRITE_CHUNK + 4];
         let p = kern_pdu(SID_WRITE_BUFFER, &big);

@@ -131,7 +131,7 @@ impl Deframer {
     pub fn segment(service: u8, data: &[u8], can_id: u32) -> Vec<(u32, Vec<u8>)> {
         let msg_len = 1 + data.len();
         if msg_len <= 7 {
-            let mut frame = vec![0x00 | msg_len as u8, service];
+            let mut frame = vec![msg_len as u8, service];
             frame.extend_from_slice(data);
             frame.resize(8, 0); // zero pad, as Denso does
             return vec![(can_id, frame)];
@@ -218,5 +218,4 @@ mod tests {
         );
         assert!(d.buffer.is_none(), "buffer cleared on seq mismatch");
     }
-
 }

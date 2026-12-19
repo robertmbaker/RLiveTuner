@@ -3,8 +3,8 @@ use super::map_grid_ui::heat_text;
 use super::{RtApp, Session, theme};
 use crossbeam_channel::{Receiver, unbounded};
 use egui::{Color32, Context, RichText, Ui};
-use serde_json::{Value, json};
 use rt_core::tunestore::TuneRev;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -33,13 +33,12 @@ impl Source {
                         .hint_text(default)
                         .desired_width((ui.available_width() - 88.0).max(40.0)),
                 );
-                if ui.button("Browse…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
+                if ui.button("Browse…").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
                         .add_filter("ROM image", &["hex", "bin", "smw", "sgen"])
                         .pick_file()
-                    {
-                        self.path = path.display().to_string();
-                    }
+                {
+                    self.path = path.display().to_string();
                 }
             });
         }
@@ -234,9 +233,8 @@ impl RtApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Exact table name");
                             ui.add(egui::TextEdit::singleline(&mut p.table).hint_text(if p.ecu { "Required" } else { "Blank = summary only" }).desired_width(260.0));
-                            if ui.add_enabled(active_table.is_some(), egui::Button::new("Use Editor selection")).clicked() {
-                                if let Some((name, scale)) = &active_table { p.table.clone_from(name); p.scale = *scale; }
-                            }
+                            if ui.add_enabled(active_table.is_some(), egui::Button::new("Use Editor selection")).clicked()
+                                && let Some((name, scale)) = &active_table { p.table.clone_from(name); p.scale = *scale; }
                             ui.label("Scale index");
                             ui.add(egui::DragValue::new(&mut p.scale).range(0..=99).speed(0.1));
                         });
@@ -252,13 +250,12 @@ impl RtApp {
                         Err(e) => { ui.colored_label(theme::BAD, e); }
                         Ok(v) if v["bytes_compared"].is_number() => flash_result(ui, v),
                         Ok(v) => {
-                            if let Some(table) = revision_result(ui, v) {
-                                if !busy {
+                            if let Some(table) = revision_result(ui, v)
+                                && !busy {
                                     p.table = table;
                                     p.ecu = false;
                                     p.start(self.session.clone(), ctx, &self.defs_path_text);
                                 }
-                            }
                         }
                     }
                 }
@@ -478,7 +475,7 @@ fn heat_grid(ui: &mut Ui, d: &Value, label: &str) {
                             };
                             let caption = match value {
                                 None => "–".to_owned(),
-                                Some(v) if v == 0.0 => "0".to_owned(),
+                                Some(0.0) => "0".to_owned(),
                                 Some(v) if v.abs() < 0.001 || v.abs() >= 10000.0 => {
                                     format!("{v:+.2e}")
                                 }

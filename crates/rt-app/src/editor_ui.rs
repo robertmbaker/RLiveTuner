@@ -140,11 +140,10 @@ impl RtApp {
     pub(super) fn save_defs_if_changed(&mut self) {
         if std::mem::take(&mut self.defs_dirty)
             && let Some(path) = &self.config_path
+            && let Err(e) = save_defs_path(path, &self.defs_path_text)
         {
-            if let Err(e) = save_defs_path(path, &self.defs_path_text) {
-                self.editor_note = format!("Could not remember definitions: {e}");
-                log::warn!("{}", self.editor_note);
-            }
+            self.editor_note = format!("Could not remember definitions: {e}");
+            log::warn!("{}", self.editor_note);
         }
     }
 
@@ -583,14 +582,13 @@ impl RtApp {
                 egui::TextEdit::singleline(&mut self.rom_path_text)
                     .hint_text("C:\\path\\rom.hex or rom.bin"),
             );
-            if ui.button("Browse…").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
+            if ui.button("Browse…").clicked()
+                && let Some(p) = rfd::FileDialog::new()
                     .add_filter("ROM image", &["hex", "bin", "smw", "sgen"])
                     .set_title("Open ROM image")
                     .pick_file()
-                {
-                    self.rom_path_text = p.display().to_string();
-                }
+            {
+                self.rom_path_text = p.display().to_string();
             }
         });
         ui.horizontal(|ui| {
@@ -606,26 +604,24 @@ impl RtApp {
                 self.save_defs_if_changed();
             }
             field.on_hover_text("RLiveTuner remembers this file or folder between sessions.");
-            if ui.button("Browse…").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
+            if ui.button("Browse…").clicked()
+                && let Some(p) = rfd::FileDialog::new()
                     .add_filter("Definitions XML", &["xml"])
                     .set_title("Open definitions XML")
                     .pick_file()
-                {
-                    self.defs_path_text = p.display().to_string();
-                    self.defs_dirty = true;
-                    self.save_defs_if_changed();
-                }
+            {
+                self.defs_path_text = p.display().to_string();
+                self.defs_dirty = true;
+                self.save_defs_if_changed();
             }
-            if ui.button("Browse folder…").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
+            if ui.button("Browse folder…").clicked()
+                && let Some(p) = rfd::FileDialog::new()
                     .set_title("Open defs repo folder (eg MerpMod 'subaru standard')")
                     .pick_folder()
-                {
-                    self.defs_path_text = p.display().to_string();
-                    self.defs_dirty = true;
-                    self.save_defs_if_changed();
-                }
+            {
+                self.defs_path_text = p.display().to_string();
+                self.defs_dirty = true;
+                self.save_defs_if_changed();
             }
         });
         // Open + load status on their OWN row: the defs row already
@@ -650,20 +646,21 @@ impl RtApp {
                     ui.colored_label(theme::MUTED, "loading ROM + definitions…");
                 });
             }
-            if self.session.rom.lock().unwrap().is_some() {
-                if ui.button("Close").clicked() && self.may_drop_rom_edits() {
-                    let args = json!({"discard_unsaved": true});
-                    let _ = registry::call(&self.session, "close_rom", &args, "ui");
-                    self.table_sel = None;
-                    self.close_map_windows();
-                    self.scale_sel.clear();
-                    self.edit_step.clear();
-                    self.trace_cells.clear();
-                    self.grid_ram.clear();
-                    self.surfaces.clear();
-                    self.ram_loading.clear();
-                    self.editor_note = "ROM closed".into();
-                }
+            if self.session.rom.lock().unwrap().is_some()
+                && ui.button("Close").clicked()
+                && self.may_drop_rom_edits()
+            {
+                let args = json!({"discard_unsaved": true});
+                let _ = registry::call(&self.session, "close_rom", &args, "ui");
+                self.table_sel = None;
+                self.close_map_windows();
+                self.scale_sel.clear();
+                self.edit_step.clear();
+                self.trace_cells.clear();
+                self.grid_ram.clear();
+                self.surfaces.clear();
+                self.ram_loading.clear();
+                self.editor_note = "ROM closed".into();
             }
             if ui.button("Compare ROM…").clicked() {
                 self.open_rom_compare();

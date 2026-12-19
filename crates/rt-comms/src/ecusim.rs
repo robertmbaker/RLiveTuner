@@ -57,9 +57,9 @@ use rt_core::defs::{
     P_CLT,
     P_COMM_STATE,
     P_ENGINE_MODE,
-    P_Gear_Commanded,
+    P_GEAR_COMMANDED,
     P_IAT,
-    P_MALFUNCTION_Lamp,
+    P_MALFUNCTION_LAMP,
     P_MAP_ABS,
     P_MAP_REL,
     P_OCV_CURR,
@@ -76,7 +76,6 @@ use rt_core::defs::{
     P_VVT_L,
     P_VVT_R,
 };
-use rt_core::error::{Error, Result};
 #[cfg(test)]
 use rt_core::security::KEYMAT_A2TB000N_APP;
 use rt_core::security::calculate_key_from_seed;
@@ -186,21 +185,9 @@ impl EcuSim {
         }
     }
 
-    pub fn ram_read(&mut self, addr: u32, length: usize) -> Result<Vec<u8>> {
-        if addr < self.ramtune_start || addr + length as u32 > self.ramtune_end {
-            return Err(Error::Other("read outside ramtune window".into()));
-        }
-        let base = (addr - self.ramtune_start) as usize;
-        Ok(self.ramtune[base..base + length].to_vec())
-    }
-
-    pub fn set_seed(&mut self, seed: [u8; 4]) {
-        self.seed = Some(seed);
-    }
-
     pub fn unlocked(&self) -> bool {
         match self.security_ttl {
-            Some(ttl) => self.unlocked && self.unlocked_at.map_or(false, |t| t.elapsed() < ttl),
+            Some(ttl) => self.unlocked && self.unlocked_at.is_some_and(|t| t.elapsed() < ttl),
             None => self.unlocked,
         }
     }
@@ -612,7 +599,7 @@ impl EcuSim {
         self.put_u8(P_ENGINE_MODE, 2.0);
         self.put_u8(P_COMM_STATE, 192.0); // 0xC0
         self.put_u8(
-            P_Gear_Commanded,
+            P_GEAR_COMMANDED,
             if spd < 1.0 {
                 0.0
             } else {
@@ -620,7 +607,7 @@ impl EcuSim {
             },
         );
         self.put_u8(P_CHECK_ENG_LIGHT, 0.0);
-        self.put_u8(P_MALFUNCTION_Lamp, 0.0);
+        self.put_u8(P_MALFUNCTION_LAMP, 0.0);
         self.put_u8(P_SYSTEM_REVISION, 142.0);
     }
 
@@ -762,7 +749,7 @@ impl EcuSim {
                 3 => f64::from(self.byte_at(P_TPS)) / 2.55,
                 4 => f64::from(self.byte_at(P_CLT)) - 40.0,
                 5 => 0.9 + 0.1 * (t / 11.0).sin(),
-                6 => f64::from(self.byte_at(P_Gear_Commanded)),
+                6 => f64::from(self.byte_at(P_GEAR_COMMANDED)),
                 7 => 85.0,
                 8 => 300.0 + 20.0 * (t / 7.0).sin(),
                 _ => return [0, 0],
@@ -797,7 +784,8 @@ impl EcuSim {
         // ecu_sim.py:300 — the id is always hex-encoded on the wire
         let mut id_bytes = Vec::new();
         let id = &self.ecu_id;
-        if id.len() % 2 == 0 && !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if id.len().is_multiple_of(2) && !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             id_bytes.extend(
                 id.as_bytes()
                     .chunks(2)
@@ -887,7 +875,7 @@ impl EcuSim {
             return nak_message(SERVICE_WRITE_BLOCK);
         }
         let base = (addr - self.ramtune_start) as usize;
-        self.ramtune[base..base + data.len()].copy_from_slice(&data);
+        self.ramtune[base..base + data.len()].copy_from_slice(data);
         // ack: service + addr echo + byte count (ecu_sim.py:373)
         [
             &[RESP_WRITE_BLOCK][..],
@@ -941,7 +929,7 @@ impl EcuSim {
             return nak_message(SERVICE_WRITE_ADDRESSES);
         }
         let base = (addr - self.ramtune_start) as usize;
-        self.ramtune[base..base + data.len()].copy_from_slice(&data);
+        self.ramtune[base..base + data.len()].copy_from_slice(data);
         // ack: service + addr echo + byte count (ecu_sim.py:390)
         [
             &[RESP_WRITE_ADDRESSES][..],
@@ -1051,7 +1039,7 @@ mod tests {
             let rpm =
                 (((e.byte_at(P_RPM) as u16) << 8) | e.byte_at(P_RPM + 1) as u16) as f64 * 0.25;
             assert!(
-                rpm >= 850.0 && rpm <= 6400.0,
+                (850.0..=6400.0).contains(&rpm),
                 "rpm {rpm} out of range at t={phase}"
             );
             let clt = e.byte_at(P_CLT) as f64 - 40.0;
@@ -1137,10 +1125,7 @@ mod tests {
         ]
         .concat();
         assert_eq!(ecu.handle(&req).unwrap(), vec![RESP_WRITE_RAMTUNE, 0x02]);
-        assert_eq!(
-            ecu.ram_read(RAMTUNE_START + 0x10, 3).unwrap(),
-            vec![0xAA, 0xBB, 0xCC]
-        );
+        assert_eq!(ecu.ramtune[0x10..0x13], [0xAA, 0xBB, 0xCC]);
 
         // out of window -> NAK 0x22
         let req = [
@@ -1180,7 +1165,7 @@ mod tests {
         let resp = ecu.handle(&req).unwrap();
         assert_eq!(resp, vec![0x7F, SERVICE_WRITE_BLOCK, NAK_SECURITY_DENIED]);
         // seed
-        ecu.set_seed([0x12, 0x34, 0x56, 0x78]);
+        ecu.seed = Some([0x12, 0x34, 0x56, 0x78]);
         let resp = ecu.handle(&[SERVICE_SECURITY_ACCESS, 0x01]).unwrap();
         assert_eq!(
             resp,
@@ -1228,7 +1213,7 @@ mod tests {
             ]
             .concat()
         );
-        assert_eq!(ecu.ram_read(RAMTUNE_START, 2).unwrap(), vec![0xAA, 0xBB]);
+        assert_eq!(ecu.ramtune[..2], [0xAA, 0xBB]);
         let req = [
             vec![SERVICE_READ_BLOCK, 0x00],
             addr3(RAMTUNE_START).to_vec(),
@@ -1268,8 +1253,8 @@ mod tests {
         // seconds, so compare against a forced time delta via two sims
         // would be slow; instead assert two adjacent single reads while
         // the base 0x110.. boundary stays static)
-        let modeled = read(&mut ecu, &[P_CHECK_ENG_LIGHT as u32]);
-        let again = read(&mut ecu, &[P_CHECK_ENG_LIGHT as u32]);
+        let modeled = read(&mut ecu, &[P_CHECK_ENG_LIGHT]);
+        let again = read(&mut ecu, &[P_CHECK_ENG_LIGHT]);
         assert_eq!(modeled, again, "modeled status bytes stay exact");
         // run merging: consecutive unmodeled bytes form one value; the
         // next read of the same run is *close* (slow oscillation) but

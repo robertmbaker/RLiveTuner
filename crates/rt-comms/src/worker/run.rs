@@ -219,7 +219,6 @@ impl Worker {
                 self.st.denso_backup = None;
                 return;
             }
-            self.st.state = if self.running { "LOGGING" } else { "ATTACHED" };
         }
         ramtune_handle(
             &mut self.client,
@@ -232,17 +231,18 @@ impl Worker {
     }
 
     /// Identify the ECU on an open adapter and bring the link up.
-    fn identify(&mut self, client: &mut SsmCan) -> Result<()> {
+    pub fn identify(&mut self, client: &mut SsmCan) -> Result<()> {
         client.ecu_init()?;
         self.consecutive_timeouts = 0;
         self.link_up(client);
         self.last_a8 = None;
+        self.st.state = if self.running { "LOGGING" } else { "ATTACHED" };
         Ok(())
     }
 
     /// `client` just answered identify: adopt that ECU's definitions,
     /// capabilities and columns.
-    pub fn link_up(&mut self, client: &mut SsmCan) {
+    fn link_up(&mut self, client: &mut SsmCan) {
         self.st.connected = true;
         self.last_identify = Some(Instant::now());
         record_identity(&mut self.st, client);
@@ -342,7 +342,6 @@ impl Worker {
             thread::sleep(Duration::from_millis(500));
             return false;
         }
-        self.st.state = "LOGGING";
         true
     }
 

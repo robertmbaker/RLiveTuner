@@ -15,6 +15,7 @@
 //!   * `<switch>`       — status byte + bit in the base log
 //!   * `<dtcode>`       — temp/mem status byte + bit per DTC code
 //!   * `<conversion units expr>` — "x/200", "x*100/255", ...
+//!
 //! Parameters with `<depends>` are derived client-side by RomRaider and
 //! are skipped (they have no wire address of their own).
 
@@ -124,17 +125,16 @@ fn formula_from_expr(expr: Option<&str>) -> Formula {
     };
     // "x*A" / "x/A" fast paths (what the vast majority of RomRaider
     // conversions are) keep decoding allocation-free.
-    if let Some(k) = e.strip_prefix("x*") {
-        if let Ok(k) = k.trim().parse::<f64>() {
-            return Formula::linear(k, 0.0);
-        }
+    if let Some(k) = e.strip_prefix("x*")
+        && let Ok(k) = k.trim().parse::<f64>()
+    {
+        return Formula::linear(k, 0.0);
     }
-    if let Some(d) = e.strip_prefix("x/") {
-        if let Ok(d) = d.trim().parse::<f64>() {
-            if d != 0.0 {
-                return Formula::linear(1.0 / d, 0.0);
-            }
-        }
+    if let Some(d) = e.strip_prefix("x/")
+        && let Ok(d) = d.trim().parse::<f64>()
+        && d != 0.0
+    {
+        return Formula::linear(1.0 / d, 0.0);
     }
     Formula {
         scale: 1.0,
@@ -528,10 +528,10 @@ fn load_cached(path: &Path) -> Option<LoggerDef> {
     let cache = CACHE.get_or_init(Default::default);
     let mtime = fs::metadata(path).ok()?.modified().ok()?;
     let mut guard = cache.lock().ok()?;
-    if let Some((t, def)) = guard.get(path) {
-        if *t == mtime {
-            return Some(def.clone());
-        }
+    if let Some((t, def)) = guard.get(path)
+        && *t == mtime
+    {
+        return Some(def.clone());
     }
     let def = LoggerDef::load(path).ok()?;
     guard.insert(path.to_path_buf(), (mtime, def.clone()));
@@ -619,7 +619,7 @@ pub fn find_logger_defs_for_ecu(
                         .unwrap_or(false);
                     if cal_hit {
                         let score = 1_000_000_000 + v;
-                        if best.as_ref().map_or(true, |(s, _)| score > *s) {
+                        if best.as_ref().is_none_or(|(s, _)| score > *s) {
                             best = Some((score, p));
                         }
                         continue;
@@ -630,7 +630,7 @@ pub fn find_logger_defs_for_ecu(
                         continue;
                     }
                     let score = (nested as u32) * 500_000_000 + v;
-                    if best.as_ref().map_or(true, |(s, _)| score > *s) {
+                    if best.as_ref().is_none_or(|(s, _)| score > *s) {
                         best = Some((score, p));
                     }
                 }
@@ -723,8 +723,7 @@ mod tests {
     #[test]
     #[ignore = "needs the private fixtures/ folder"]
     fn real_defs_repo_private_files() {
-        let root =
-            std::path::Path::new(r"fixtures/SubaruDefs");
+        let root = std::path::Path::new(r"fixtures/SubaruDefs");
         let Some(f) = find_logger_defs(root) else {
             panic!("needs the private fixtures/ folder");
         };
@@ -789,8 +788,7 @@ mod tests {
     #[test]
     #[ignore = "needs the private fixtures/ folder"]
     fn per_cal_defs_upgrade_for_connected_ecu_private_files() {
-        let root =
-            std::path::Path::new(r"fixtures/SubaruDefs");
+        let root = std::path::Path::new(r"fixtures/SubaruDefs");
         let Some(top) = find_logger_defs(root) else {
             panic!("needs the private fixtures/ folder");
         };

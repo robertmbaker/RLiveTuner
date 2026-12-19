@@ -75,7 +75,9 @@ pub(super) fn create_vehicle(s: &Session, args: &Value) -> Result<Value, String>
     let make = req_str(args, "make")?;
     let model = req_str(args, "model")?;
     let year = req_str(args, "year")?;
-    let mut v = store.create_vehicle(make, model, year);
+    let mut v = store
+        .create_vehicle(make, model, year)
+        .map_err(|e| e.to_string())?;
     set_vehicle_fields(&mut v, args);
     let saved = store.update_vehicle(v).map_err(|e| e.to_string())?;
     Ok(

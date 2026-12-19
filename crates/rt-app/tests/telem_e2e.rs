@@ -23,7 +23,7 @@ fn texts(out: &egui::FullOutput) -> Vec<(String, Rect)> {
     v
 }
 
-fn find_text<'a>(out: &'a FullOutputAlias, needle: &str) -> Option<Rect> {
+fn find_text(out: &FullOutputAlias, needle: &str) -> Option<Rect> {
     let hits: Vec<Rect> = texts(out)
         .into_iter()
         .filter(|(t, _)| t == needle || t.contains(needle))
@@ -45,7 +45,7 @@ fn telemetry_name_click_renders_graphs() {
     session.command(rt_comms::worker::WorkerCommand::Start);
     std::thread::sleep(std::time::Duration::from_millis(600));
 
-    let mut app = RtApp::new(session, "mock".into(), "telemetry".into(), "");
+    let mut app = RtApp::new(session, "mock", "telemetry", "");
     let ctx = Context::default();
     let input = RawInput {
         screen_rect: Some(Rect::from_min_max(
@@ -145,9 +145,7 @@ fn telemetry_name_click_renders_graphs() {
 #[test]
 #[ignore = "needs the private fixtures/ folder"]
 fn telemetry_name_click_renders_graphs_with_defs_private_files() {
-    let path = rt_core::loggerdef::find_logger_defs(std::path::Path::new(
-        r"fixtures/SubaruDefs",
-    ));
+    let path = rt_core::loggerdef::find_logger_defs(std::path::Path::new(r"fixtures/SubaruDefs"));
     let Some(path) = path else {
         panic!("needs the private fixtures/ folder");
     };
@@ -237,7 +235,6 @@ fn telemetry_name_click_renders_graphs_with_defs_private_files() {
 
 // ---------------- bulk select/deselect (All / None) ----------------
 
-
 /// graph series drawn in the graph panel (polylines spanning x>700)
 fn series_count(out: &egui::FullOutput) -> usize {
     out.shapes
@@ -263,7 +260,7 @@ fn telemetry_all_none_graphs_every_logged_param() {
     session.command(rt_comms::worker::WorkerCommand::Start);
     std::thread::sleep(std::time::Duration::from_millis(800));
 
-    let mut app = RtApp::new(session, "mock".into(), "telemetry".into(), "");
+    let mut app = RtApp::new(session, "mock", "telemetry", "");
     let ctx = Context::default();
     let input = RawInput {
         screen_rect: Some(Rect::from_min_max(
@@ -329,7 +326,7 @@ fn logger_all_none_enables_every_column() {
     s.command(rt_comms::worker::WorkerCommand::Start);
     std::thread::sleep(std::time::Duration::from_millis(600));
 
-    let mut app = RtApp::new(session, "mock".into(), "logger".into(), "");
+    let mut app = RtApp::new(session, "mock", "logger", "");
     let ctx = Context::default();
     let input = RawInput {
         screen_rect: Some(Rect::from_min_max(
