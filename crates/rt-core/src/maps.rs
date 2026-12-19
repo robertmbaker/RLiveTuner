@@ -1678,7 +1678,8 @@ enum Axis {
 
 /// Which axis of `t` a node describes: what its type says or, for the ECU-file
 /// override nodes that carry no type (`<table name="Engine Speed"
-/// address=.../>`), the one the base def gave that name.
+/// address=.../>`), the one the base def gave that name. Most ECUFlash ECU
+/// files call the axes plain X and Y instead, whatever the base named them.
 fn axis_of(node: &Node, t: &TableDef) -> Option<Axis> {
     let ty = node.attr("type").unwrap_or("");
     if ty.eq_ignore_ascii_case("X Axis") {
@@ -1695,6 +1696,8 @@ fn axis_of(node: &Node, t: &TableDef) -> Option<Axis> {
     match (is_named(&t.x), is_named(&t.y)) {
         (true, false) => Some(Axis::X),
         (false, true) => Some(Axis::Y),
+        (false, false) if name == "X" && t.x.is_some() => Some(Axis::X),
+        (false, false) if name == "Y" && t.y.is_some() => Some(Axis::Y),
         _ => None,
     }
 }
@@ -2116,6 +2119,69 @@ mod tests {
         let d = std::env::temp_dir().join("rt_maps_fixture");
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn axis_overrides_named_x_and_y() {
+        let dir = fixture_dir();
+        // ECUFlash style: the base names the axes, the ECU files call them X and Y
+        fs::write(
+            dir.join("AXISNAMES.xml"),
+            r##"<roms>
+<rom>
+  <romid><xmlid>AXISBASE</xmlid></romid>
+  <table type="3D" name="Timing" category="Ignition" storagetype="uint8" endian="big" sizex="2" sizey="2">
+    <table type="X Axis" name="Engine Load" storagetype="float" endian="big" />
+    <table type="Y Axis" name="Engine Speed" storagetype="float" endian="big" />
+  </table>
+  <table type="2D" name="Idle" category="Idle" storagetype="uint8" endian="big" sizey="2">
+    <table type="Y Axis" name="Coolant" storagetype="float" endian="big" />
+  </table>
+</rom>
+<rom base="AXISBASE">
+  <romid><xmlid>AXISMID</xmlid></romid>
+  <table name="Timing" address="100">
+    <table name="Engine Load" address="200" elements="3" />
+    <table name="Engine Speed" address="300" elements="4" />
+  </table>
+  <table name="Idle" address="400"><table name="Coolant" address="500" /></table>
+</rom>
+<rom base="AXISMID">
+  <romid><xmlid>AXISECU</xmlid></romid>
+  <table name="Timing" address="1100">
+    <table name="X" address="1200" elements="5" />
+    <table name="Y" address="1300" elements="6" />
+  </table>
+  <table name="Idle" address="1400">
+    <table name="X" address="1600" elements="9" />
+    <table name="Y" address="1500" elements="7" />
+  </table>
+</rom>
+</roms>"##,
+        )
+        .unwrap();
+        let store = load_defs(&dir.join("AXISNAMES.xml")).unwrap();
+        let table = |id: &str, name: &str| {
+            let rom = store.roms.iter().find(|r| r.xmlid == id).unwrap();
+            rom.tables.iter().find(|t| t.name == name).unwrap()
+        };
+        let addr = |ax: &Option<AxisDef>| ax.as_ref().and_then(|a| a.addr);
+
+        // by the name the base gave them
+        let t = table("AXISMID", "Timing");
+        assert_eq!((addr(&t.x), addr(&t.y)), (Some(0x200), Some(0x300)));
+        assert_eq!((t.sizex, t.sizey), (3, 4));
+
+        // as X and Y: these replace the ones inherited from the middle ROM
+        let t = table("AXISECU", "Timing");
+        assert_eq!((addr(&t.x), addr(&t.y)), (Some(0x1200), Some(0x1300)));
+        assert_eq!((t.sizex, t.sizey), (5, 6));
+
+        // an axis the table does not have is not made up
+        let t = table("AXISECU", "Idle");
+        assert!(t.x.is_none());
+        assert_eq!(addr(&t.y), Some(0x1500));
+        assert_eq!(t.sizey, 7);
     }
 
     #[test]
