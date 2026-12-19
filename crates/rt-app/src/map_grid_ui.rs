@@ -821,6 +821,13 @@ impl RtApp {
     }
 
     pub(super) fn map_grid(&mut self, ui: &mut Ui, gd: &Grid) {
+        if self.session.worker.trial.load().busy() {
+            ui.colored_label(
+                theme::WARN,
+                "RAM trial in progress. Revert or finish the trial in the main window to edit.",
+            );
+            ui.disable();
+        }
         let cur_si = self.scale(gd);
         // Finish the current frame (including pending focus-loss commits)
         // before switching views.

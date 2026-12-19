@@ -88,27 +88,43 @@ impl RtApp {
         self.sync_enabled(&columns);
         self.push_draft.sync(&status);
 
-        egui::Panel::top("logger_profile").show(ui, |ui| self.profile_strip(ui));
+        let editable = !self.session.worker.trial.load().busy();
+        egui::Panel::top("logger_profile").show(ui, |ui| {
+            ui.add_enabled_ui(editable, |ui| self.profile_strip(ui));
+        });
         egui::Panel::left("logger_channels")
             .resizable(true)
             .default_size(386.0)
             .size_range(330.0..=640.0)
-            .show(ui, |ui| self.channel_list(ui, &columns));
+            .show(ui, |ui| {
+                if !editable {
+                    ui.disable();
+                }
+                self.channel_list(ui, &columns);
+            });
         theme::main_area(ui, |ui| self.logger_main(ui, &columns));
     }
 
     fn logger_main(&mut self, ui: &mut Ui, columns: &[(String, String)]) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (setup, label) in [(false, "Live"), (true, "Setup")] {
-                if theme::view_tab(ui, self.logger_setup == setup, label) {
+                if theme::view_tab(ui, !self.assist.shown && self.logger_setup == setup, label) {
                     self.logger_setup = setup;
+                    self.assist.shown = false;
                 }
+            }
+            if theme::view_tab(ui, self.assist.shown, "Tune Assist") {
+                self.assist.shown = true;
             }
         });
         ui.separator();
         let dtcs = &self.session.worker.latest.load().dtc_active;
         if !dtcs.is_empty() {
             ui.colored_label(theme::BAD, format!("DTCs active: {}", dtcs.join(", ")));
+        }
+        if self.assist.shown {
+            self.assist_view(ui);
+            return;
         }
         if self.logger_setup {
             self.logger_setup_view(ui);

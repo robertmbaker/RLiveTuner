@@ -9,6 +9,7 @@ RLiveTuner is an early Windows alpha for Subaru ECU logging, diagnostics and cal
 | Build the app, connect the simulator or set up OpenPort | [First session](start.md) |
 | Keep vehicle records, revisions, logs and reports together | [Vehicles and files](vehicles.md) |
 | Select channels, record CSV, add markers or configure alarms | [Logger and gauges](logging.md) |
+| Review a stage log, ask for an explanation or evaluate a RAM trial | [Tune Assist](tune-assist.md) |
 | Connect a wideband or practice with simulated measurements | [Wideband input](wideband.md) |
 | Plot a log or compare two sessions | [Telemetry and comparison](telemetry.md) |
 | Investigate a fault and preserve diagnostic history | [Diagnostics](diagnostics.md) |

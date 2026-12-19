@@ -92,6 +92,8 @@ pub struct EcuSim {
     ramtune_end: u32,
     ramtune: Vec<u8>,
     rom_bytes: HashMap<u32, u8>,
+    #[cfg(test)]
+    pub(crate) test_signals: Option<std::sync::Arc<std::sync::Mutex<HashMap<u32, u8>>>>,
     keymat: [u16; 16],
     pub require_security: bool,
     unlocked: bool,
@@ -124,6 +126,8 @@ impl EcuSim {
     ) -> Self {
         Self {
             ecu_id: ecu_id.to_string(),
+            #[cfg(test)]
+            test_signals: None,
             req_id: CAN_REQ_PHYSICAL_ECU,
             resp_id: CAN_RESP_ECU,
             ramtune_start: RAMTUNE_START,
@@ -155,6 +159,10 @@ impl EcuSim {
     }
 
     // ------------------------------------------------------------------ hooks
+    #[cfg(test)]
+    pub(crate) fn set_fixture_bytes(&mut self, addr: u32, data: &[u8]) {
+        self.rom_bytes.extend((addr..).zip(data.iter().copied()));
+    }
     #[cfg(test)]
     pub(crate) fn set_ramtune_fixture(
         &mut self,
@@ -701,6 +709,11 @@ impl EcuSim {
         // it is advanced (tick), never rebuilt per request, so host
         // writes survive across polls
         self.tick();
+        #[cfg(test)]
+        if let Some(signals) = &self.test_signals {
+            self.sim
+                .extend(signals.lock().unwrap().iter().map(|(&addr, &v)| (addr, v)));
+        }
     }
 
     // ------------------------------------------------------------ dispatch

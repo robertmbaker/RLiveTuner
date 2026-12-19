@@ -36,6 +36,9 @@ use crate::ssm_can::{Endpoint, SsmCan};
 
 /// What the bus thread shares with the handle and the rest of the app.
 pub(super) struct WorkerIo {
+    pub trial: Arc<ArcSwap<super::assist::TrialStatus>>,
+    pub trial_tx: crossbeam_channel::Sender<super::assist::TrialStatus>,
+    pub trial_control: Arc<super::assist::Control>,
     pub cmd_rx: Receiver<WorkerCommand>,
     pub log_tx: Option<SampleSink>,
     pub latest: Arc<ArcSwap<ParamSnapshot>>,
@@ -50,6 +53,7 @@ pub(super) struct WorkerIo {
 
 /// Everything the bus thread owns.
 pub(super) struct Worker {
+    pub assist: super::assist::Assist,
     pub io: WorkerIo,
     /// None until the user connects an adapter (mock is just another
     /// driver); nothing can touch a bus before that
@@ -102,6 +106,7 @@ impl Worker {
             log::warn!("startup phy initialize failed: {e}");
         }
         let mut worker = Self {
+            assist: Default::default(),
             io,
             client,
             translator,
@@ -140,13 +145,15 @@ impl Worker {
     }
 
     pub fn run(mut self) {
-        while !self.io.shutdown.load(Ordering::Relaxed) {
+        'worker: while !self.io.shutdown.load(Ordering::Relaxed) {
+            self.watch_trial();
             // ---- commands (drained between cycles; never contended) ----
             while let Ok(cmd) = self.io.cmd_rx.try_recv() {
                 if matches!(cmd, WorkerCommand::Shutdown) {
                     self.io.gauges.lock().unwrap().clear();
-                    return;
+                    break 'worker;
                 }
+                self.watch_trial();
                 self.command(cmd);
             }
             self.apply_selection();
@@ -171,6 +178,7 @@ impl Worker {
             let push_paced = self.update_rates();
             self.publish_and_pace(push_paced);
         }
+        self.revert_trial("Worker shutdown");
     }
 
     // ---- shared with the command handlers ----
@@ -186,6 +194,7 @@ impl Worker {
                 .collect(),
         );
         *self.io.columns.lock().unwrap() = (*self.layout).clone();
+        self.assist.reset_layout(&self.layout, &self.translator.set);
     }
 
     pub fn sync_gauge_channels(&self) {
@@ -201,6 +210,7 @@ impl Worker {
 
     /// Discard the RAM-tune model: the ECU's RAM may no longer match it.
     pub fn forget_ramtune(&mut self) {
+        self.assist.reset();
         ramtune_invalidate(&mut self.lt, &mut self.lt_names, &mut self.rt, None);
         self.publish_ramtune();
     }
@@ -285,6 +295,8 @@ impl Worker {
         // Publish exact logging selection even when stopped. Replan before
         // decoding again so neither gauges nor logging use the previous plan.
         if self.replan_pending {
+            self.revert_trial("Logger or wideband selection changed");
+            self.assist.reset_layout(&self.layout, &self.translator.set);
             self.external.reset();
             self.translator.replan();
             self.sync_gauge_channels();
@@ -306,7 +318,7 @@ impl Worker {
 
     /// One logging cycle. False if the ECU could not be identified, which
     /// skips the rest of this iteration.
-    fn collect(&mut self) -> bool {
+    pub(super) fn collect(&mut self) -> bool {
         // Held outside `self` for the cycle so the steps below can use both.
         let Some(mut client) = self.client.take() else {
             // Start pressed but no adapter attached: stay idle, the
@@ -328,6 +340,7 @@ impl Worker {
             }
         }
         self.client = Some(client);
+        self.watch_trial();
         linked
     }
 
@@ -414,6 +427,7 @@ impl Worker {
     }
 
     fn poll_timed_out(&mut self, detail: String) {
+        self.assist.reset();
         self.invalidate_gauge_poll();
         self.marker_tracker.reset(&self.io.markers);
         self.st.poll_timeouts += 1;
@@ -437,6 +451,7 @@ impl Worker {
     /// Decode and publish one polled row.
     fn accept_poll(&mut self, data: &[u8], observed_at: Instant, t_micros: i64) {
         let Some(outcome) = self.translator.decode(data, t_micros) else {
+            self.assist.reset();
             self.invalidate_gauge_poll();
             return;
         };
@@ -576,14 +591,23 @@ impl Worker {
 
     /// `display` is what the dashboard shows; only `frame` is logged.
     fn publish_sample(&mut self, frame: SampleFrame, display: &SampleFrame) {
-        self.io.latest.store(Arc::new(ParamSnapshot::from_frame(
+        let snapshot = ParamSnapshot::from_frame(
             display,
             &self.translator.set,
             &self.translator.extra_status(),
-        )));
+        );
+        let wb_fault = self
+            .external
+            .assist_wideband_fault(&self.io.wideband, &frame);
+        self.assist
+            .observe(&frame, !snapshot.dtc_active.is_empty(), wb_fault);
+        self.io.latest.store(Arc::new(snapshot));
         if let Some(tx) = &self.io.log_tx {
             let (full, closed) = tx.send(frame, &self.layout);
             self.st.dropped_samples += u64::from(full);
+            if full {
+                self.assist.reset();
+            }
             if closed {
                 self.io.log_tx = None;
             }

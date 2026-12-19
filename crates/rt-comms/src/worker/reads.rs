@@ -7,7 +7,6 @@
 //! One-shot bounded ECU reads: RAM blocks, flash spans and trouble codes.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Instant;
 
 use rt_core::defs::builtin_param_set;
@@ -166,7 +165,7 @@ pub(super) fn read_active_dtcs(
     logger: Option<&LoggerDef>,
     st: &WorkerStatus,
     deadline: Instant,
-    selection_epoch: (Arc<std::sync::atomic::AtomicU64>, u64),
+    check_request: impl Fn() -> Result<()>,
 ) -> Result<Vec<String>> {
     let mut plan: BTreeMap<u32, Vec<(&str, u8)>> = BTreeMap::new();
     let demo;
@@ -197,11 +196,7 @@ pub(super) fn read_active_dtcs(
     let addrs: Vec<_> = plan.keys().copied().collect();
     let mut codes = std::collections::BTreeSet::new();
     for batch in addrs.chunks(15) {
-        if selection_epoch.0.load(std::sync::atomic::Ordering::Acquire) != selection_epoch.1 {
-            return Err(Error::Other(
-                "selected vehicle changed during active DTC scan".into(),
-            ));
-        }
+        check_request()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         let timeout_ms = (remaining.as_millis() / 2).min(1000) as u32;
         if timeout_ms == 0 {

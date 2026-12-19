@@ -31,7 +31,23 @@ use crate::ssm_can::{Endpoint, SsmCan};
 
 impl Worker {
     pub(super) fn command(&mut self, cmd: WorkerCommand) {
+        if !self.allow_during_trial(&cmd) {
+            return;
+        }
         match cmd {
+            WorkerCommand::TuneWindow { seconds, reply } => {
+                let _ = reply.send(self.tune_window(seconds));
+            }
+            WorkerCommand::BeginTrial {
+                proposal,
+                ticket,
+                reply,
+            } => {
+                let _ = reply.send(self.begin_trial(*proposal, ticket));
+            }
+            WorkerCommand::EndTrial { id, keep, reply } => {
+                let _ = reply.send(self.end_trial(&id, keep));
+            }
             WorkerCommand::Start => self.running = true,
             WorkerCommand::Stop => self.stop(),
             WorkerCommand::ConfigureDynamicPushV2 {
@@ -198,6 +214,7 @@ impl Worker {
     }
 
     fn stop(&mut self) {
+        self.assist.reset();
         self.external.reset();
         self.running = false;
         self.io.gauges.lock().unwrap().clear();
@@ -210,6 +227,7 @@ impl Worker {
     /// adapter at a time, and everything learned from the last one
     /// (security, ecu id, RAM-tune window) is stale.
     fn reset_link(&mut self) {
+        self.assist.reset();
         self.io.gauges.lock().unwrap().clear();
         self.marker_tracker.reset(&self.io.markers);
         self.io.markers.switches.store(Arc::default());
@@ -564,13 +582,14 @@ impl Worker {
                     ))
                 } else {
                     settle(&mut self.last_identify, c);
-                    read_active_dtcs(
-                        c,
-                        self.logger.as_ref(),
-                        &self.st,
-                        deadline,
-                        selection_epoch.clone(),
-                    )
+                    read_active_dtcs(c, self.logger.as_ref(), &self.st, deadline, || {
+                        if selection_epoch.0.load(Ordering::Acquire) != selection_epoch.1 {
+                            return Err(Error::Other(
+                                "selected vehicle changed during active DTC scan".into(),
+                            ));
+                        }
+                        Ok(())
+                    })
                     .and_then(|codes| {
                         if selection_epoch.0.load(Ordering::Acquire) != selection_epoch.1 {
                             return Err(Error::Other(

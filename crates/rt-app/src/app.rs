@@ -63,6 +63,8 @@ mod profile_ui;
 mod rom_compare_ui;
 #[path = "telemetry_ui.rs"]
 pub(crate) mod telemetry_ui;
+#[path = "tune_assist_ui.rs"]
+mod tune_assist_ui;
 #[path = "tuning_workflow.rs"]
 mod tuning_workflow;
 #[path = "vehicle_ui.rs"]
@@ -122,6 +124,7 @@ pub struct RtApp {
     show_all_channels: bool,
     /// Logger shows its Setup view instead of the gauges
     logger_setup: bool,
+    assist: tune_assist_ui::AssistUi,
     // editor tab
     pub rom_path_text: String,
     pub defs_path_text: String,
@@ -330,6 +333,7 @@ impl RtApp {
             parameter_filter: String::new(),
             show_all_channels: true,
             logger_setup: false,
+            assist: Default::default(),
             rom_path_text: String::new(),
             defs_path_text: default_defs_path(cfg.as_ref()).unwrap_or_default(),
             defs_dirty: false,
@@ -743,9 +747,11 @@ impl RtApp {
         self.poll_ram_connection();
         self.poll_files();
 
+        self.poll_assist();
         self.tuning_status(ui);
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        self.trial_banner(ui);
         // AI chat lives in the left pane, reachable from every tab. The
         // toggle in the tab bar hides it and shows waiting requests.
         self.poll_chat();
@@ -964,6 +970,16 @@ impl RtApp {
 
 impl eframe::App for RtApp {
     fn on_exit(&mut self) {
+        // Pending approvals and trials must settle even if a chat or MCP
+        // task still owns the session after the last window closes.
+        self.session.worker.trial_control.set_read_only(true);
+        if self.session.worker.trial.load().busy() {
+            let (reply, rx) = std::sync::mpsc::channel();
+            self.session.command(WorkerCommand::Stop);
+            self.session
+                .command(WorkerCommand::RamTuneBarrier { reply });
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(15));
+        }
         self.save_defs_if_changed();
         // Background work may still hold the session, so do not rely on its drop.
         self.session.finish_recording();

@@ -1,3 +1,4 @@
+pub mod assist;
 pub mod defs;
 pub mod dtype;
 pub mod dynamic_push;

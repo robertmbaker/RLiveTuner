@@ -7,6 +7,7 @@ use egui::{Button, Ui};
 use serde_json::{Value, json};
 
 use rt_agent::registry;
+use rt_core::assist::{STAGES, Stage};
 use rt_core::tunestore::LogProfile;
 
 use super::RtApp;
@@ -16,6 +17,9 @@ use crate::theme;
 impl RtApp {
     pub(super) fn profile(&self) -> Option<&LogProfile> {
         let name = self.prof_pick.as_ref()?;
+        if Stage::named(name).is_some() {
+            return None;
+        }
         self.profiles.iter().find(|p| p.name == *name)
     }
 
@@ -23,7 +27,10 @@ impl RtApp {
         if let Some(s) = self.mgr_store.as_ref() {
             self.profiles = s.list_profiles();
         }
-        if self.prof_pick.is_some() && self.profile().is_none() {
+        if self.prof_pick.is_some()
+            && self.profile().is_none()
+            && self.prof_pick.as_deref().and_then(Stage::named).is_none()
+        {
             self.prof_pick = None; // deleted elsewhere
         }
         if let Some(result) = self.prof_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -46,10 +53,19 @@ impl RtApp {
         ui.label("Profile");
         let mut pick = self.prof_pick.clone();
         egui::ComboBox::from_id_salt("prof_pick")
-            .width(170.0)
+            .width(215.0)
             .selected_text(pick.as_deref().unwrap_or("(none)"))
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut pick, None, "(none)");
+                ui.weak("Built-in tuning profiles · Poll");
+                for stage in STAGES {
+                    ui.selectable_value(&mut pick, Some(stage.name.to_owned()), stage.name)
+                        .on_hover_text(stage.notes);
+                }
+                if !self.profiles.is_empty() {
+                    ui.separator();
+                    ui.weak("Saved profiles");
+                }
                 for p in &self.profiles {
                     ui.selectable_value(&mut pick, Some(p.name.clone()), &p.name);
                 }
@@ -59,7 +75,7 @@ impl RtApp {
             self.load_profile();
         }
         if ui
-            .add_enabled(self.prof_pick.is_some(), Button::new("Save"))
+            .add_enabled(self.profile().is_some(), Button::new("Save"))
             .on_hover_text("Save the selected channels, Push rates and notes to this profile")
             .on_disabled_hover_text("Choose a profile, or use More to save a new one")
             .clicked()
@@ -72,13 +88,21 @@ impl RtApp {
 
     /// Apply the picked profile through the same tool agents use.
     pub(super) fn load_profile(&mut self) {
+        self.clear_assist_report();
         self.mgr_confirm = None;
-        let Some(profile) = self.profile() else {
+        let Some(name) = self.prof_pick.clone() else {
             self.prof_note.clear();
             return;
         };
-        let args = json!({"name": profile.name});
-        self.prof_note = profile.notes.clone();
+        let args = json!({"name": name});
+        if let Some(stage) = Stage::named(&name) {
+            self.prof_note = stage.notes.into();
+            self.assist.stage = stage.key;
+        } else if let Some(profile) = self.profile() {
+            self.prof_note = profile.notes.clone();
+        } else {
+            return;
+        }
         self.show_all_channels = false;
         self.push_draft.undo();
         let session = self.session.clone();
@@ -109,6 +133,9 @@ impl RtApp {
     }
 
     fn try_save_profile(&mut self, name: &str) -> Result<LogProfile, String> {
+        if Stage::named(name).is_some() {
+            return Err("Built-in profile. Save a copy with a new name.".into());
+        }
         let store = self
             .mgr_store
             .as_ref()
@@ -158,11 +185,12 @@ impl RtApp {
         );
         let name = self.prof_name.trim().to_owned();
         // Names that differ only in case or punctuation share a file.
-        let taken = !name.is_empty()
-            && self
-                .mgr_store
-                .as_ref()
-                .is_some_and(|s| s.get_profile(&name).is_some());
+        let taken = Stage::named(&name).is_some()
+            || !name.is_empty()
+                && self
+                    .mgr_store
+                    .as_ref()
+                    .is_some_and(|s| s.get_profile(&name).is_some());
         let free = !name.is_empty() && !taken;
         if taken {
             ui.colored_label(theme::WARN, "That name is already used.");
@@ -255,6 +283,7 @@ impl RtApp {
             "" => "general drive-quality logging",
             task => task,
         };
+        self.assist.explanation = None;
         self.chat_input = format!(
             "Build a logging profile for this tuning task: {task}. Call \
              list_logging_params to see what this ECU supports, choose the \
@@ -292,6 +321,15 @@ fn loaded_text(v: &Value) -> String {
     let missing = v["unknown_to_current_ecu"].as_array().map_or(0, Vec::len);
     if missing > 0 {
         text.push_str(&format!(". {missing} not available on this ECU"));
+        if let Some(items) = v["unknown_to_current_ecu"].as_array() {
+            let names = items
+                .iter()
+                .filter_map(Value::as_str)
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!(" ({names}{})", if missing > 3 { "…" } else { "" }));
+        }
     }
     if let Some(n @ 1..) = v["push_polled_instead"].as_u64() {
         text.push_str(&format!(". Push channels polled instead: {n}"));

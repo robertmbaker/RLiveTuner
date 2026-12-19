@@ -15,3 +15,4 @@ pub mod policy;
 pub mod provider;
 pub mod registry;
 mod rom_compare;
+pub mod tune_assist;

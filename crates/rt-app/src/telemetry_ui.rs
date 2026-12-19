@@ -469,6 +469,7 @@ impl RtApp {
             let root = self.session.store_root.lock().unwrap().clone();
             if let Some(draft) = self.log_comparison.show(ui, &mut self.telem, &root) {
                 self.set_ai_open(true);
+                self.assist.explanation = None;
                 self.chat_input = draft;
             }
             return;

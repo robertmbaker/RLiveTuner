@@ -158,6 +158,12 @@ pub struct Session {
 
     /// opened ROM + defs (map editor); None until a ROM is opened
     pub rom: Mutex<Option<RomState>>,
+    /// The only proposal eligible for a one-shot desktop approval.
+    pub(crate) tune_review: Mutex<Option<crate::tune_assist::Pending>>,
+    /// Serialize approval with changes to the reviewed calibration. Revert
+    /// and the bus watchdog never acquire this lock.
+    pub(crate) trial_dispatch: Mutex<()>,
+    trial_audit: Option<thread::JoinHandle<()>>,
 
     /// action-tool policy (Policy::{ReadOnly=0, Confirm=1, Unattended=2})
     pub policy: AtomicU8,
@@ -278,15 +284,35 @@ impl Session {
                 .expect("spawn fan-out");
         }
 
+        let audit_path = app_dir().join("audit.jsonl");
+        let path = audit_path.clone();
+        let events = worker.trial_events.clone();
+        let trial_audit = thread::Builder::new()
+            .name("rt-trial-audit".into())
+            .spawn(move || {
+                while let Ok(event) = events.recv() {
+                    audit(
+                        &path,
+                        "worker",
+                        "tune_assist_status",
+                        &serde_json::json!(event),
+                        &event.message,
+                    );
+                }
+            })
+            .expect("spawn trial audit");
         let s = Arc::new(Self {
             worker,
             columns,
             history,
             rom: Mutex::new(None),
+            tune_review: Mutex::new(None),
+            trial_dispatch: Mutex::new(()),
+            trial_audit: Some(trial_audit),
             policy: AtomicU8::new(1), // Confirm (spec default)
             next_confirm_id: AtomicU64::new(1),
             pending: Mutex::new(Vec::new()),
-            audit_path: app_dir().join("audit.jsonl"),
+            audit_path,
             mcp_port: AtomicU16::new(0),
             mcp_alive: Arc::new(AtomicBool::new(true)),
             mcp_thread: Mutex::new(None),
@@ -322,6 +348,9 @@ impl Session {
         Policy::from_u8(self.policy.load(Ordering::Relaxed))
     }
     pub fn set_policy(&self, p: Policy) {
+        self.worker
+            .trial_control
+            .set_read_only(p == Policy::ReadOnly);
         self.policy.store(p as u8, Ordering::Relaxed);
     }
 
@@ -525,9 +554,12 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.finish_recording();
         self.worker.send(WorkerCommand::Shutdown).ok();
         self.worker.shutdown();
+        if let Some(th) = self.trial_audit.take() {
+            let _ = th.join();
+        }
+        self.finish_recording();
         if let Some(th) = self.mcp_thread.lock().unwrap().take() {
             self.mcp_alive.store(false, Ordering::Relaxed);
             // unblock accept(): connect to self once

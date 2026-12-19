@@ -697,7 +697,7 @@ that every firmware variant or physical configuration has been tested.
 | 1 | Enhanced diagnostics | Shipped | General ECM clear acknowledged on A2TB000N; individual learned values not measured. |
 | 2 | Push v2 | Shipped | Broader catalogs and ECU-side buffering are separate firmware work. |
 | 3 | Session comparison | Shipped | Pull pairing is heuristic. |
-| 4 | Closed-loop tuning assist | Planned | Analysis, bounded proposals, approval and rollback. |
+| 4 | Closed-loop tuning assist | Partial | Host implementation tested in simulation. Physical qualification pending. |
 | 5 | ROM and definition comparison | Shipped | Table/span preflight is not a full flash verification. |
 | 6 | Event markers | Shipped | Switch-controlled recording is separate. |
 | 7 | Independent sensor acquisition | Shipped | Serial health, TGV and MerpMod source comparison, mock protocol simulation and target error. Physical qualification pending. |
@@ -705,7 +705,7 @@ that every firmware variant or physical configuration has been tested.
 | 9 | Patch catalog / live manager | Shipped | A2TBAM16 OpenPort retest passed: all four signatures verified on connection (`rt-app-1797140398.log`, 2026-12-13 05:40:04 UTC). |
 | 10 | Backup, write and checksum | Shipped | Resident readback and reconnect passed on A2TB000N; recovery drill outstanding. |
 
-**Totals:** 9 shipped, 0 partial, 1 planned. Firmware (§13.2) and secondary
+**Totals:** 9 shipped, 1 partial, 0 planned. Firmware (§13.2) and secondary
 ideas (§13.3) are not counted twice. See §13.4 for proposed sequencing.
 
 1. **Vehicle active DTC scans; stored diagnostics (simulated and experimental OBD).**
@@ -804,14 +804,13 @@ ideas (§13.3) are not counted twice. See §13.4 for proposed sequencing.
    Pulls are paired by order, not by verified operating conditions.
    `compare_csv_logs` exposes the same analysis; the Telemetry report can
    request narration from the configured copilot.
-4. **AI closed-loop tune assist with guardrails.** The moat feature. The
-   copilot watches a live logged pull (AFR vs target on patched
-   flex-fuel/speed-density ECUs, knock retard, per-gear boost error) and
-   proposes *bounded* per-cell trims: hard safety caps per table class,
-   Confirm policy per push, auto-revert on knock spike, staged into the
-   commit workflow. Building blocks all exist (`edit_map_cells`, verified
-   B7 push, map tracing, logging profiles); what's new is the loop +
-   guardrail model. This loop is not implemented.
+4. **AI closed-loop tune assist with guardrails.** [Logger → Tune Assist](docs/guide/tune-assist.md)
+   provides nine Poll profiles and local live or CSV review. The copilot can
+   explain evidence and request an exact, time-limited proposal. A human
+   must approve each RAM push. Only the reviewed A2TBAM16 single-source MAF
+   and VE paths are eligible. The bus worker verifies the baseline, monitors
+   fresh samples, attempts rollback on guard violations and requires improved
+   observations before manual acceptance. Capture and flash remain separate.
 5. **ROM/definition diff between revisions.** Editor → Compare ROM and
    Vehicles → Tunes → Compare both compare open edits, local images, and
    archived revisions against their respective definitions. Heat shading
@@ -995,8 +994,9 @@ the same release.
    on hardware. Add live Logger profile import.
 3. Extend patch detection to other linked builds and add per-cylinder knock telemetry. Review
    the remaining §13.2 items against linked firmware and runtime evidence.
-4. Deliver AI assistance in stages: read-only analysis, reviewable bounded
-   proposals, then human-approved trials with monitoring and rollback.
+4. Qualify Tune Assist on an isolated bench before operational use. Measure
+   polling and recovery latency, verify active lookup routing and exercise
+   interrupted writes, link loss, persistent RAM and manual recovery.
 5. Revisit definition authoring/discovery, remote read-only dashboards and
    TunerPro/A2L interoperability. None are implied by current XML loading.
 

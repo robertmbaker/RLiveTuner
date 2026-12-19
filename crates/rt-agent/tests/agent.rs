@@ -670,7 +670,11 @@ fn failed_agent_actions_are_audited() {
     let s = mock_hub();
     s.set_policy(Policy::Unattended);
     let args = json!({"name": format!("no table {}", std::process::id())});
-    registry::call(&s, "ramtune_load_table", &args, "agent").unwrap_err();
+    let queued = registry::call(&s, "ramtune_load_table", &args, "agent").unwrap();
+    let request = s
+        .take_confirmation(queued["confirmation_id"].as_u64().unwrap(), true)
+        .unwrap();
+    registry::run_approved(&s, &request.tool, &request.args).unwrap_err();
     let body = std::fs::read_to_string(&s.audit_path).unwrap();
     assert!(
         body.lines()

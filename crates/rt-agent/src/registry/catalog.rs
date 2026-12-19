@@ -357,7 +357,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "list_logging_profiles",
-            desc: "saved named logging profiles (param sets for repeatable sessions)",
+            desc: "personal and built-in stage profiles, matched logger channels and unavailable signals",
             action: false,
             schema: json!({"type":"object","properties":{}}),
         },
@@ -369,7 +369,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "apply_logging_profile",
-            desc: "make the live logging set exactly one saved profile's params",
+            desc: "select a logging profile by exact name. Built-in tuning stages use Poll and report unavailable channels.",
             action: true,
             schema: json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
         },
@@ -499,6 +499,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
     ];
     tools.extend(crate::diagnostics::tools());
+    tools.extend(crate::tune_assist::tools());
     tools.extend([
         T { name: "get_dtc_history", desc: "Read the open saved vehicle's combined DTC reports, code descriptions and capture context. Works offline.", action: false,
             schema: json!({"type":"object","additionalProperties":false}) },

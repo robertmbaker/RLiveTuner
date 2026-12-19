@@ -4,6 +4,8 @@
 
 ## Record a repeatable session
 
+For a starting selection, choose one of the nine built-in [Tune Assist profiles](tune-assist.md) in **Profile**. These use Poll, replace the selected channels and clear Push rates. Check unavailable channels after connecting. Use **More → Save as new profile** for a personal version.
+
 1. Open the intended vehicle and connect an adapter. On **Logger**, use **Find a channel** to find a small group of related channels. For a first log, try engine speed, throttle position and coolant temperature where available.
 2. Click **Poll** on each channel you want. Click it again to stop logging that channel. The search matches words in names and units in any order. In the **Poll ▾** menu, **Poll all shown** and **Poll none shown** leave channels hidden by the search alone. Choose **Selected** to see only what is being logged, grouped by source.
 

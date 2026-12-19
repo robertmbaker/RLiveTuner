@@ -2,7 +2,7 @@
 
 [User guide](README.md) · [Troubleshooting](troubleshooting.md)
 
-RLiveTuner was developed with AI assistance. The optional runtime copilot can inspect application state and request tools. You can log, edit and review files without a model. Automated closed-loop calibration and automatic rollback are not implemented.
+RLiveTuner was developed with AI assistance. The optional runtime copilot can inspect application state and request tools. You can log, edit and review files without a model. [Tune Assist](tune-assist.md) provides local analysis, optional AI explanations and individually approved RAM trials with a host-side watchdog.
 
 The **AI** button at the left of the tab bar hides or shows the copilot pane, and the app remembers your choice. While the pane is hidden, the button shows how many agent actions are waiting for approval.
 
@@ -44,7 +44,7 @@ The policies apply to copilot and MCP requests. Direct desktop actions have thei
 | --- | --- |
 | **read-only** | Blocks tools classified as actions. Some ECU reads also require action permission because they initiate traffic. |
 | **confirm** | Default. Review the tool name, target, path and arguments on the approval card. Choose **Approve** or **Deny**. |
-| **unattended** | Allows many actions without per-call review. Physical writes, restores, general ECM reset, confirmed fault clearing and wideband configuration still require approval. |
+| **unattended** | Allows many actions without per-call review. Physical writes, restores, general ECM reset, confirmed fault clearing, wideband configuration, RAM loads, RAM edits, activation, release, capture and trial actions still require approval. |
 
 A queued request has not executed. Check the resulting state and logs after approval. Deny stale requests after switching a vehicle, reconnecting or changing the open image. The application keeps an action audit at `%APPDATA%\RLiveTuner\audit.jsonl`.
 
@@ -53,6 +53,8 @@ In this example, the request would save only RPM, TPS and CLT in the Warm-up pro
 ![Confirm policy with a pending save_logging_profile request and Approve and Deny buttons.](images/automation-confirm.png)
 
 ## Connect a local MCP client
+
+For Tune Assist, start with `list_logging_profiles` and use a returned stage key in `analyze_tune`, for example `{"stage":"maf","seconds":30}`. A unit-tagged CSV path selects offline analysis. `tune_assist_status` returns monitoring progress and recovery results. Only an exact live `proposal_id` can be submitted to `request_tune_trial`, `revert_tune_trial` or `accept_tune_trial`. Each agent action requires human review. For immediate manual recovery, use **Revert now** on the desktop. Read-only policy blocks trial approval and acceptance. Switching to it during a trial requests rollback.
 
 The app hosts newline-delimited JSON-RPC over TCP on `127.0.0.1`. Check the displayed MCP port. The default is 7381. `RLIVETUNER_MCP_PORT` selects a different port and 0 requests a free port. If the requested port is busy the app can choose another. Use a client that supports this transport. Keep the listener local and restrict access to trusted software.
 

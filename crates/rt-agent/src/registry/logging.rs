@@ -5,6 +5,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use rt_comms::worker::{WorkerCommand, read_log_csv};
+use rt_core::assist::{self, Layout, Stage};
 use rt_core::tunestore::LogProfile;
 
 use super::round2;
@@ -189,19 +190,64 @@ pub(super) fn set_dynamic_push_v2(s: &Session, args: &Value) -> Result<Value, St
     Ok(json!(s.worker.status.load().dynamic_push_v2))
 }
 
+/// A derived measurement also needs its physical input enabled. Resolving
+/// the calibrated binding itself remains the wideband worker's job.
+fn include_wideband(s: &Session, columns: &[(String, String)], profile: &mut assist::Profile) {
+    use rt_comms::wideband_analysis::{Input, Target};
+    let Some(run) = s.worker.analysis.active.load_full() else {
+        return;
+    };
+    if run.scenario.is_some() || run.epoch != s.worker.status.load().connection_epoch {
+        return;
+    }
+    let mut include = |name: &'static str| {
+        if columns.iter().any(|(c, _)| c == name) {
+            if !profile.params.iter().any(|n| n == name) {
+                profile.params.push(name.into());
+            }
+        } else if !profile.missing.contains(&name) {
+            profile.missing.push(name);
+        }
+    };
+    match run.setup.input {
+        Input::Off => {}
+        Input::Left => include("Tumble Valve Position Sensor Left"),
+        Input::Right => include("Tumble Valve Position Sensor Right"),
+        Input::MerpLeft => include("MerpMod TGV Volts Left"),
+        Input::MerpRight => include("MerpMod TGV Volts Right"),
+        Input::MerpLambda => include("Merpmod Wideband"),
+    }
+    if run.setup.target == Target::ClosedLoop {
+        include("Closed Loop Fueling Target (4-byte)*");
+    }
+}
+
 pub(super) fn list_logging_profiles(s: &Session) -> Result<Value, String> {
-    let store = s.store()?;
-    let profiles: Vec<Value> = store
-        .list_profiles()
+    let store = s.store().ok();
+    let mut profiles: Vec<Value> = store
+        .as_ref()
+        .map(|s| s.list_profiles())
+        .unwrap_or_default()
         .into_iter()
         .map(|pr| json!({"name": pr.name, "notes": pr.notes, "params": pr.params}))
         .collect();
-    Ok(json!({"profiles": profiles, "root": store.root().display().to_string()}))
+    let columns = s.column_list();
+    profiles.extend(assist::profiles(&columns).into_iter().map(|mut pr| {
+        include_wideband(s, &columns, &mut pr);
+        json!({"name":pr.name,"stage":pr.stage,"built_in":true,"notes":pr.notes,
+            "params":pr.params,"unavailable":pr.missing})
+    }));
+    Ok(json!({"profiles": profiles, "root": store.as_ref().map(|s|s.root().display().to_string())}))
 }
 
 pub(super) fn save_logging_profile(s: &Session, args: &Value) -> Result<Value, String> {
     let store = s.store()?;
     let name = args["name"].as_str().unwrap_or("");
+    if Stage::named(name).is_some() {
+        return Err(
+            "Built-in tuning profiles are read-only. Save a copy under another name.".into(),
+        );
+    }
     let mut pr = LogProfile {
         name: name.to_string(),
         params: args["params"]
@@ -225,13 +271,38 @@ pub(super) fn save_logging_profile(s: &Session, args: &Value) -> Result<Value, S
 }
 
 pub(super) fn apply_logging_profile(s: &Session, args: &Value) -> Result<Value, String> {
-    let store = s.store()?;
     let name = req_str(args, "name")?;
-    let pr = store
-        .get_profile(name)
-        .ok_or_else(|| format!("no profile named {name}"))?;
-    let known: Vec<String> = s.column_list().into_iter().map(|(n, _)| n).collect();
-    let unknown: Vec<&String> = pr.params.iter().filter(|n| !known.contains(n)).collect();
+    let columns = s.column_list();
+    let (pr, unknown) = if let Some(stage) = Stage::named(name) {
+        let mut p = stage.profile(&Layout::new(&columns), &columns);
+        include_wideband(s, &columns, &mut p);
+        if p.params.is_empty() {
+            return Err("No compatible channels for this profile".into());
+        }
+        // A deliberate empty Push selection makes the evidence simultaneous.
+        (
+            LogProfile {
+                name: p.name,
+                notes: p.notes.into(),
+                params: p.params,
+                push: Some(Default::default()),
+                created: 0,
+            },
+            p.missing.into_iter().map(String::from).collect::<Vec<_>>(),
+        )
+    } else {
+        let pr = s
+            .store()?
+            .get_profile(name)
+            .ok_or_else(|| format!("no profile named {name}"))?;
+        let unknown = pr
+            .params
+            .iter()
+            .filter(|n| !columns.iter().any(|(c, _)| c == *n))
+            .cloned()
+            .collect();
+        (pr, unknown)
+    };
     // Push first: selecting params keeps every applied Push channel enabled.
     let push = &s.worker.status.load().dynamic_push_v2;
     let can_push = push.capable && !push.catalog_mismatch;
@@ -239,7 +310,8 @@ pub(super) fn apply_logging_profile(s: &Session, args: &Value) -> Result<Value, 
     let (pushed, polled): (Vec<_>, Vec<_>) = rates
         .into_iter()
         .partition(|(n, _)| can_push && push.available.iter().any(|(a, _)| a == n));
-    if can_push && pr.push.is_some() {
+    if (can_push || !push.selected.is_empty() && Stage::named(name).is_some()) && pr.push.is_some()
+    {
         s.configure_dynamic_push_v2(pushed.clone())?;
     }
     s.command(WorkerCommand::ApplyParamSelection {
@@ -247,7 +319,7 @@ pub(super) fn apply_logging_profile(s: &Session, args: &Value) -> Result<Value, 
     });
     Ok(json!({
         "profile": name,
-        "enabled": pr.params.len(),
+        "enabled": pr.params.iter().filter(|n|columns.iter().any(|(c,_)|c==*n)).count(),
         "unknown_to_current_ecu": unknown,
         "push": pushed.len(),
         "push_polled_instead": polled.len(),
@@ -255,6 +327,9 @@ pub(super) fn apply_logging_profile(s: &Session, args: &Value) -> Result<Value, 
 }
 
 pub(super) fn delete_logging_profile(s: &Session, args: &Value) -> Result<Value, String> {
+    if Stage::named(req_str(args, "name")?).is_some() {
+        return Err("Built-in tuning profiles are read-only".into());
+    }
     let store = s.store()?;
     store
         .delete_profile(args["name"].as_str().unwrap_or(""))

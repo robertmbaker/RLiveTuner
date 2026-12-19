@@ -4,6 +4,8 @@ Free, open-source Subaru ECU logging, diagnostics and calibration software for 6
 
 **AI-assisted development.** We used AI tools to write parts of RLiveTuner’s code, create tests, and draft documentation. You can log data, review diagnostics, and edit calibration tables without enabling AI.
 
+**[Tune Assist](docs/guide/tune-assist.md)** adds nine logging profiles, local analysis of live and recorded data, and optional AI explanations in Logger. Experimental MAF and VE trials require individual approval and a verified MerpMod configuration. Monitoring and rollback have been tested in simulation only.
+
 **Early alpha.** Hardware testing has been limited to a bench ECU from a 2008 Subaru Legacy 2.5 GT Limited. No other vehicle or ECU combination is verified. A successful bench test does not establish roadworthiness or emissions compliance.
 
 ## [User guide](docs/guide/README.md)

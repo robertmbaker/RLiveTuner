@@ -112,6 +112,23 @@ impl Columns {
     pub fn contains(&self, i: usize) -> bool {
         self.start.is_some_and(|s| i >= s && i < s + self.len)
     }
+
+    pub(crate) fn assist_wideband_fault(&self, source: &Wideband, frame: &SampleFrame) -> bool {
+        let Some(i) = self.start else {
+            return false;
+        };
+        let serial = source.current().is_some();
+        let ecu = self
+            .run
+            .as_ref()
+            .is_some_and(|r| r.setup.input != Input::Off);
+        let age = frame.values[i + 2];
+        self.simulated
+            || serial && !(0.0..=250.).contains(&age)
+            || self.run.is_some() && !frame.values[i + 5].is_finite()
+            || ecu && !frame.values[i + 4].is_finite()
+            || serial && ecu && frame.values[i + 11] != 0.
+    }
     pub fn merge(
         &mut self,
         source: &Wideband,

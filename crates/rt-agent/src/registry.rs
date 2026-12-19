@@ -10,6 +10,7 @@ use rt_comms::worker::WorkerCommand;
 use crate::args::{req_bool, req_str};
 use crate::hub::Session;
 use crate::policy::Policy;
+use crate::tune_assist::{self, ACCEPT, REQUEST, REVERT};
 
 mod catalog;
 mod logcfg;
@@ -28,6 +29,15 @@ pub(crate) use rom::{ecu_cell_addr, find_table};
 /// path is destructive by nature; the policy knob is not authority to
 /// skip the human.
 const ALWAYS_CONFIRM: &[&str] = &[
+    REQUEST,
+    REVERT,
+    ACCEPT,
+    "ramtune_load_table",
+    "ramtune_enable",
+    "ramtune_disable",
+    "ramtune_release",
+    "commit_live_tune_to_rom",
+    "copy_ram_table_to_rom",
     "configure_wideband",
     crate::flash_write::TOOL,
     crate::flash_write::TOOL_RESTORE,
@@ -51,6 +61,9 @@ pub fn call(s: &Session, name: &str, args: &Value, caller: &str) -> Result<Value
         .ok_or_else(|| format!("unknown tool: {name}"))?;
 
     if def.action && caller == "agent" {
+        if matches!(name, REQUEST | REVERT | ACCEPT) && s.policy() != Policy::ReadOnly {
+            tune_assist::validate_request(s, name, args)?;
+        }
         match s.policy() {
             Policy::ReadOnly => {
                 s.audit(caller, name, args, "blocked(read-only)");
@@ -58,6 +71,7 @@ pub fn call(s: &Session, name: &str, args: &Value, caller: &str) -> Result<Value
             }
             Policy::Confirm | Policy::Unattended
                 if ALWAYS_CONFIRM.contains(&name)
+                    || (name == "edit_map_cells" && args["target"] == "ram")
                     || (name == "clear_dtcs" && args["confirm"] == true) =>
             {
                 let id = s.next_confirm_id.fetch_add(1, Ordering::Relaxed);
@@ -69,7 +83,7 @@ pub fn call(s: &Session, name: &str, args: &Value, caller: &str) -> Result<Value
                 });
                 s.audit(caller, name, args, "queued(always-confirm)");
                 return Ok(json!({"queued": true, "confirmation_id": id,
-                    "note": "SAFETY: this tool always requires explicit user approval in the Agent tab, even under Unattended policy" }));
+                    "note": "SAFETY: this tool always requires explicit user approval in the AI pane, even under Unattended policy" }));
             }
             Policy::Confirm => {
                 let id = s.next_confirm_id.fetch_add(1, Ordering::Relaxed);
@@ -81,7 +95,7 @@ pub fn call(s: &Session, name: &str, args: &Value, caller: &str) -> Result<Value
                 });
                 s.audit(caller, name, args, "queued(confirm)");
                 return Ok(json!({"queued": true, "confirmation_id": id,
-                    "note": "user must approve in the Agent tab before this runs"}));
+                    "note": "user must approve in the AI pane before this runs"}));
             }
             Policy::Unattended => {}
         }
@@ -95,7 +109,11 @@ pub fn call(s: &Session, name: &str, args: &Value, caller: &str) -> Result<Value
 
 /// Re-run a user-approved confirmation (gate already passed).
 pub fn run_approved(s: &Session, tool: &str, args: &Value) -> Result<Value, String> {
-    let out = exec(s, tool, args);
+    let out = if s.policy() == Policy::ReadOnly && tool != REVERT {
+        Err("Policy changed to read-only. The approved action was cancelled.".into())
+    } else {
+        exec(s, tool, args)
+    };
     audit_execution(s, "agent", tool, args, &out, "ok(after-approval)");
     out
 }
@@ -115,11 +133,70 @@ fn audit_execution(
 }
 
 fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
+    let alters_calibration = matches!(
+        name,
+        "open_rom"
+            | "close_rom"
+            | "save_rom"
+            | "edit_map_cell"
+            | "edit_map_cells"
+            | "revert_map_table"
+            | "edit_map_axis"
+            | "copy_ram_table_to_rom"
+            | "commit_live_tune_to_rom"
+            | "ramtune_load_table"
+            | "ramtune_enable"
+            | "ramtune_disable"
+            | "ramtune_release"
+            | "ramtune_sync"
+            | "ramtune_pull"
+            | "configure_wideband"
+            | "set_param_enabled"
+            | "apply_logging_profile"
+            | "set_dynamic_push_v2"
+            | crate::flash_write::TOOL
+            | crate::flash_write::TOOL_RESTORE
+    );
+    let _dispatch = if alters_calibration || matches!(name, REQUEST | ACCEPT) {
+        Some(
+            s.trial_dispatch
+                .try_lock()
+                .map_err(|_| "Another calibration or trial request is in progress")?,
+        )
+    } else {
+        None
+    };
+    let trial = s.worker.trial.load_full();
+    if trial.blocks_commit()
+        && (matches!(
+            name,
+            "commit_live_tune_to_rom"
+                | "copy_ram_table_to_rom"
+                | "ramtune_enable"
+                | "ramtune_load_table"
+                | crate::flash_write::TOOL
+                | crate::flash_write::TOOL_RESTORE
+        ) || name == "edit_map_cells" && args["target"] == "ram")
+    {
+        return Err("Resolve the monitored trial or verify rollback before changing RAM or capturing a tune".into());
+    }
+    if trial.busy() && alters_calibration {
+        return Err("Revert or finish the monitored RAM trial first".into());
+    }
+    if alters_calibration {
+        *s.tune_review.lock().unwrap() = None;
+    }
     if let Some(op) = crate::diagnostics::operation(name) {
         return crate::diagnostics::execute(s, op, args);
     }
     let st = s.worker.status.load_full();
     match name {
+        "analyze_tune" => Ok(json!(tune_assist::analyze(s, args)?)),
+        "tune_assist_status" if args.as_object().is_some_and(|a| a.is_empty()) => {
+            Ok(tune_assist::status(s))
+        }
+        "tune_assist_status" => Err("tune_assist_status takes no arguments".into()),
+        REQUEST | REVERT | ACCEPT => tune_assist::execute(s, name, args),
         "wideband_status" => Ok(s.wideband_status()),
         "wideband_ports" => rt_comms::wideband::ports().map(|ports| json!({"ports":ports})),
         "configure_wideband" => s.configure_wideband(args),

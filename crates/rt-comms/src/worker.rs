@@ -37,6 +37,7 @@ use crate::diagnostics::{Operation, Report};
 use crate::markers::MarkerPort;
 use crate::phy::Phy;
 
+pub mod assist;
 mod commands;
 mod link;
 mod log_csv;
@@ -50,6 +51,20 @@ pub use log_csv::{LogData, read_log_csv, write_csv, write_take_csv};
 pub type CellEdit = Box<dyn FnOnce(&[u8]) -> Result<Vec<(usize, Vec<u8>)>> + Send>;
 
 pub enum WorkerCommand {
+    TuneWindow {
+        seconds: u32,
+        reply: std::sync::mpsc::Sender<assist::Window>,
+    },
+    BeginTrial {
+        proposal: Box<rt_core::assist::Proposal>,
+        ticket: u64,
+        reply: std::sync::mpsc::Sender<std::result::Result<(), String>>,
+    },
+    EndTrial {
+        id: String,
+        keep: bool,
+        reply: std::sync::mpsc::Sender<std::result::Result<(), String>>,
+    },
     Start,
     Stop,
     ConfigureDynamicPushV2 {
@@ -205,6 +220,9 @@ pub enum WorkerCommand {
 }
 
 pub struct WorkerHandle {
+    pub trial: Arc<ArcSwap<assist::TrialStatus>>,
+    pub trial_events: crossbeam_channel::Receiver<assist::TrialStatus>,
+    pub trial_control: Arc<assist::Control>,
     cmds: Sender<WorkerCommand>,
     pub latest: Arc<ArcSwap<ParamSnapshot>>,
     pub status: Arc<ArcSwap<WorkerStatus>>,
@@ -237,6 +255,18 @@ pub fn ram_snapshot_wire_address(address: u32, length: usize) -> Option<u32> {
 
 impl WorkerHandle {
     pub fn send(&self, cmd: WorkerCommand) -> Result<()> {
+        if matches!(
+            cmd,
+            WorkerCommand::Stop
+                | WorkerCommand::Disconnect
+                | WorkerCommand::Connect { .. }
+                | WorkerCommand::Shutdown
+        ) || matches!(&cmd,WorkerCommand::EndTrial{id,keep:false,..} if self.trial.load().id==*id)
+        {
+            // The bus may be in read-only preflight. Cancel before queueing
+            // so a pending human request cannot turn into a later write.
+            self.trial_control.cancel();
+        }
         self.cmds
             .send(cmd)
             .map_err(|_| Error::Other("worker gone".into()))
@@ -359,6 +389,9 @@ fn spawn_worker_inner(
     let latest = Arc::new(ArcSwap::from_pointee(ParamSnapshot::default()));
     let status = Arc::new(ArcSwap::from_pointee(WorkerStatus::default()));
     let ramtune = Arc::new(ArcSwap::from_pointee(ramtune::empty_ramtune()));
+    let trial = Arc::new(ArcSwap::from_pointee(assist::TrialStatus::default()));
+    let trial_control = Arc::new(assist::Control::default());
+    let (trial_tx, trial_events) = bounded(128);
     let shutdown = Arc::new(AtomicBool::new(false));
     let markers = Arc::new(MarkerPort::new());
     let gauges = Arc::new(Mutex::new(Dashboard::default()));
@@ -366,6 +399,9 @@ fn spawn_worker_inner(
     let analysis = Arc::new(crate::wideband_analysis::Control::default());
 
     let io = run::WorkerIo {
+        trial: trial.clone(),
+        trial_tx,
+        trial_control: trial_control.clone(),
         cmd_rx,
         log_tx,
         latest: latest.clone(),
@@ -397,6 +433,9 @@ fn spawn_worker_inner(
         .expect("spawn rt-comms thread");
 
     WorkerHandle {
+        trial,
+        trial_events,
+        trial_control,
         cmds: cmd_tx,
         latest,
         status,

@@ -96,7 +96,12 @@ impl RtApp {
     pub(super) fn ai_tab(&mut self, ui: &mut Ui) {
         self.policy_row(ui);
         ui.separator();
-        self.approval_cards(ui);
+        if !self.session.pending.lock().unwrap().is_empty() {
+            egui::ScrollArea::vertical()
+                .id_salt("agent_approvals")
+                .max_height((ui.available_height() * 0.52).max(90.))
+                .show(ui, |ui| self.approval_cards(ui));
+        }
         self.transcript(ui);
         ui.separator();
         self.composer(ui);
@@ -152,12 +157,61 @@ impl RtApp {
                 // gets the full pane width instead of overflowing, and
                 // the buttons never collide with either
                 ui.colored_label(theme::WARN, format!("agent requests: {tool}"));
-                ui.colored_label(theme::MUTED, args.to_string());
+                let valid = if tool == rt_agent::tune_assist::REQUEST {
+                    let review = rt_agent::tune_assist::review(
+                        &self.session,
+                        args["proposal_id"].as_str().unwrap_or(""),
+                    );
+                    if let Some(p) = review {
+                        super::tune_assist_ui::review_details(ui, &p);
+                        self.session.policy() != Policy::ReadOnly
+                    } else {
+                        ui.colored_label(
+                            theme::WARN,
+                            "Expired or superseded. Deny and analyze fresh data.",
+                        );
+                        false
+                    }
+                } else if matches!(
+                    tool.as_str(),
+                    rt_agent::tune_assist::REVERT | rt_agent::tune_assist::ACCEPT
+                ) {
+                    let t = self.session.worker.trial.load();
+                    let matching =
+                        Some(t.id.as_str()) == args["proposal_id"].as_str() && t.blocks_commit();
+                    if matching {
+                        ui.label(format!(
+                            "{} · {}/{} cells improved",
+                            t.table, t.validated, t.total
+                        ));
+                        ui.label(&t.message);
+                    } else {
+                        ui.colored_label(
+                            theme::WARN,
+                            "Trial ended or replaced. Deny this request.",
+                        );
+                    }
+                    matching
+                        && (tool == rt_agent::tune_assist::REVERT
+                            || t.ready && self.session.policy() != Policy::ReadOnly)
+                } else {
+                    ui.colored_label(theme::MUTED, args.to_string());
+                    true
+                };
                 ui.horizontal(|ui| {
-                    if ui.button("Approve").clicked() {
+                    if ui
+                        .add_enabled(valid, egui::Button::new("Approve"))
+                        .clicked()
+                    {
                         self.approve(id);
                     }
                     if ui.button("Deny").clicked() {
+                        if tool == rt_agent::tune_assist::REQUEST {
+                            rt_agent::tune_assist::dismiss(
+                                &self.session,
+                                args["proposal_id"].as_str().unwrap_or(""),
+                            );
+                        }
                         self.session.take_confirmation(id, false);
                     }
                 });
@@ -181,7 +235,11 @@ impl RtApp {
     /// visible (an uncapped auto_shrink ScrollArea claims the whole remaining
     /// pane and clips the input row off-screen).
     fn transcript(&self, ui: &mut Ui) {
-        let composer_h = 64.0; // separator + composer row + slack
+        let composer_h = if self.assist.explanation.is_some() {
+            128.0
+        } else {
+            64.0
+        };
         egui::ScrollArea::vertical()
             .id_salt("chat_scroll")
             .stick_to_bottom(true)
@@ -210,6 +268,14 @@ impl RtApp {
     }
 
     fn composer(&mut self, ui: &mut Ui) {
+        if self.assist.explanation.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Send includes the Tune Assist summary. Tools off.");
+                if ui.button("Remove summary").clicked() {
+                    self.assist.explanation = None;
+                }
+            });
+        }
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 130.0).max(120.0);
             let re = ui.add_sized(
@@ -229,6 +295,7 @@ impl RtApp {
     /// Ask the model in the background; `poll_chat` picks the reply up.
     fn send_chat(&mut self) {
         let text = std::mem::take(&mut self.chat_input);
+        let explanation = self.assist.explanation.take();
         self.chat_msgs
             .push(json!({"role": "user", "content": text}));
         let Some(p) = self.provider.clone() else {
@@ -244,7 +311,11 @@ impl RtApp {
         let (tx, rx) = unbounded();
         self.chat_rx = rx;
         std::thread::spawn(move || {
-            let out = p.chat(&s, &mut msgs);
+            let out = if let Some(summary) = explanation {
+                p.explain_tune(&text, &summary)
+            } else {
+                p.chat(&s, &mut msgs)
+            };
             let _ = tx.send(out);
         });
     }

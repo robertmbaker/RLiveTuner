@@ -52,6 +52,8 @@ When the calibration matches but the live window is unsupported, the Editor show
 
 ### Live tuning
 
+For experimental monitored MAF and VE trials, read the [Tune Assist limits and recovery procedure](tune-assist.md) first. Resolve any pending trial or unverified rollback before capturing RAM. **Keep in RAM** ends active monitoring without saving or flashing.
+
 **Live tuning** requires compatible modified MerpMod firmware and a verified RAM window. The patch catalog reports each feature separately. An advertised stream or another verified patch cannot establish live tuning support.
 
 ![Live tuning toolbar with the power-loss warning and Capture RAM and review write button.](images/tuning-live.png)
