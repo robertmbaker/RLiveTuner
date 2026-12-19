@@ -94,8 +94,17 @@ impl RtApp {
     }
 
     pub(super) fn ai_tab(&mut self, ui: &mut Ui) {
-        // action-tool policy picker + MCP status (wrapped: the pane is
-        // narrow and a plain horizontal row overflowed into overlap)
+        self.policy_row(ui);
+        ui.separator();
+        self.approval_cards(ui);
+        self.transcript(ui);
+        ui.separator();
+        self.composer(ui);
+    }
+
+    /// Action-tool policy picker + MCP status (wrapped: the pane is narrow
+    /// and a plain horizontal row overflowed into overlap).
+    fn policy_row(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label("agent policy:");
             let cur = self.session.policy();
@@ -122,10 +131,11 @@ impl RtApp {
                 None => kv(ui, theme::WARN, "offline:", "RLIVETUNER_AI_KEY unset"),
             }
         });
-        ui.separator();
+    }
 
-        // confirmation cards for queued agent actions
-        let ids: Vec<(u64, String, Value)> = self
+    /// Agent actions waiting for Approve or Deny.
+    fn approval_cards(&mut self, ui: &mut Ui) {
+        let waiting: Vec<(u64, String, Value)> = self
             .session
             .pending
             .lock()
@@ -133,7 +143,7 @@ impl RtApp {
             .iter()
             .map(|c| (c.id, c.tool.clone(), c.args.clone()))
             .collect();
-        for (id, tool, args) in ids {
+        for (id, tool, args) in waiting {
             let frame = egui::Frame::new()
                 .fill(Color32::from_rgb(0x2D, 0x24, 0x14))
                 .inner_margin(egui::Margin::same(6));
@@ -144,20 +154,8 @@ impl RtApp {
                 ui.colored_label(theme::WARN, format!("agent requests: {tool}"));
                 ui.colored_label(theme::MUTED, args.to_string());
                 ui.horizontal(|ui| {
-                    if ui.button("Approve").clicked()
-                        && let Some(c) = self.session.take_confirmation(id, true)
-                    {
-                        let s = self.session.clone();
-                        std::thread::spawn(move || {
-                            match registry::run_approved(&s, &c.tool, &c.args) {
-                                Ok(v) => {
-                                    log::info!("approved agent action {} -> ok: {v}", c.tool)
-                                }
-                                Err(e) => {
-                                    log::warn!("approved agent action {} failed: {e}", c.tool)
-                                }
-                            }
-                        });
+                    if ui.button("Approve").clicked() {
+                        self.approve(id);
                     }
                     if ui.button("Deny").clicked() {
                         self.session.take_confirmation(id, false);
@@ -165,60 +163,89 @@ impl RtApp {
                 });
             });
         }
+    }
 
-        // transcript — cap its height so the composer row below stays
-        // visible (an uncapped auto_shrink ScrollArea claims the whole
-        // remaining pane and clips the input row off-screen)
+    /// Run a waiting agent action in the background.
+    fn approve(&self, id: u64) {
+        let Some(c) = self.session.take_confirmation(id, true) else {
+            return;
+        };
+        let s = self.session.clone();
+        std::thread::spawn(move || match registry::run_approved(&s, &c.tool, &c.args) {
+            Ok(v) => log::info!("approved agent action {} -> ok: {v}", c.tool),
+            Err(e) => log::warn!("approved agent action {} failed: {e}", c.tool),
+        });
+    }
+
+    /// The chat so far. Its height is capped so the composer row below stays
+    /// visible (an uncapped auto_shrink ScrollArea claims the whole remaining
+    /// pane and clips the input row off-screen).
+    fn transcript(&self, ui: &mut Ui) {
         let composer_h = 64.0; // separator + composer row + slack
-        let transcript_h = (ui.available_height() - composer_h).max(80.0);
         egui::ScrollArea::vertical()
             .id_salt("chat_scroll")
             .stick_to_bottom(true)
             .auto_shrink([false, false])
-            .max_height(transcript_h)
+            .max_height((ui.available_height() - composer_h).max(80.0))
             .show(ui, |ui| {
                 for m in &self.chat_msgs {
-                    let role = m["role"].as_str().unwrap_or("?");
                     let content = m["content"].as_str().unwrap_or("");
-                    if role == "user" {
-                        ui.colored_label(theme::ACCENT, format!("you: {content}"));
-                    } else if role == "assistant" {
-                        ui.label(content);
+                    match m["role"].as_str() {
+                        Some("user") => {
+                            ui.colored_label(theme::ACCENT, format!("you: {content}"));
+                        }
+                        Some("assistant") => {
+                            ui.label(content);
+                        }
+                        _ => {}
                     }
                 }
                 if self.chat_busy {
-                    ui.colored_label(theme::MUTED, "thinking… (tool rounds run against the same registry the MCP server serves)");
+                    ui.colored_label(
+                        theme::MUTED,
+                        "thinking… (tool rounds run against the same registry the MCP server serves)",
+                    );
                 }
             });
-        ui.separator();
+    }
+
+    fn composer(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 130.0).max(120.0);
             let re = ui.add_sized(
                 [w, 22.0],
-                egui::TextEdit::singleline(&mut self.chat_input).hint_text("ask about logs, params, or tuning…"),
+                egui::TextEdit::singleline(&mut self.chat_input)
+                    .hint_text("ask about logs, params, or tuning…"),
             );
-            let send = ui.button(if self.chat_busy { "…" } else { "Send" }).clicked()
+            let label = if self.chat_busy { "…" } else { "Send" };
+            let send = ui.button(label).clicked()
                 || (re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             if send && !self.chat_busy && !self.chat_input.trim().is_empty() {
-                let text = std::mem::take(&mut self.chat_input);
-                self.chat_msgs.push(json!({"role": "user", "content": text}));
-                if let Some(p) = self.provider.clone() {
-                    self.chat_busy = true;
-                    let s = self.session.clone();
-                    let mut msgs = self.chat_msgs.clone();
-                    let (tx, rx) = unbounded();
-                    self.chat_rx = rx;
-                    std::thread::spawn(move || {
-                        let out = p.chat(&s, &mut msgs);
-                        let _ = tx.send(out);
-                    });
-                } else {
-                    self.chat_msgs.push(json!({"role": "assistant", "content":
-                        "no model configured: set RLIVETUNER_AI_KEY (and optionally RLIVETUNER_AI_BASE / RLIVETUNER_AI_MODEL), \
-                         or an ai:{base_url,model} block in %APPDATA%\\RLiveTuner\\config.json (keyless local servers OK). \
-                         External agents can already drive the app over MCP on the tool registry."}));
-                }
+                self.send_chat();
             }
+        });
+    }
+
+    /// Ask the model in the background; `poll_chat` picks the reply up.
+    fn send_chat(&mut self) {
+        let text = std::mem::take(&mut self.chat_input);
+        self.chat_msgs
+            .push(json!({"role": "user", "content": text}));
+        let Some(p) = self.provider.clone() else {
+            self.chat_msgs.push(json!({"role": "assistant", "content":
+                "no model configured: set RLIVETUNER_AI_KEY (and optionally RLIVETUNER_AI_BASE / RLIVETUNER_AI_MODEL), \
+                 or an ai:{base_url,model} block in %APPDATA%\\RLiveTuner\\config.json (keyless local servers OK). \
+                 External agents can already drive the app over MCP on the tool registry."}));
+            return;
+        };
+        self.chat_busy = true;
+        let s = self.session.clone();
+        let mut msgs = self.chat_msgs.clone();
+        let (tx, rx) = unbounded();
+        self.chat_rx = rx;
+        std::thread::spawn(move || {
+            let out = p.chat(&s, &mut msgs);
+            let _ = tx.send(out);
         });
     }
 }

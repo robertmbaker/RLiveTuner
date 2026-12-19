@@ -103,7 +103,43 @@ impl Default for Telemetry {
     }
 }
 
+/// A live column's value at `t` seconds, unless its last sample is too old.
+fn held(history: &History, i: usize, t: f64) -> Option<f64> {
+    let (time, v) = history.column(i)?.at((t * 1e6) as i64)?;
+    (t - time as f64 / 1e6 <= GAP_S).then_some(v)
+}
+
 impl Telemetry {
+    /// Redo the activity strip of the graphed live channels twice a second,
+    /// and at once when other channels are graphed.
+    fn refresh_overview(
+        &mut self,
+        history: &History,
+        span: (f64, f64),
+        channels: &[Channel],
+        index: &[usize],
+    ) {
+        let recent = |made: Instant| made.elapsed() <= Duration::from_millis(500);
+        if self.overview.made.is_some_and(recent) && self.overview.graphs == self.graphs {
+            return;
+        }
+        let shown = channels
+            .iter()
+            .zip(index)
+            .filter(|(c, _)| self.graphs.contains(&c.lane))
+            .filter_map(|(c, &i)| {
+                let all = history.column(i)?.window(i64::MIN, i64::MAX);
+                Some((c.name.as_str(), all.map(|(t, v)| (t as f64 / 1e6, v))))
+            });
+        let cells = activity(span, ACTIVITY_BUCKETS, shown);
+        self.overview = Overview {
+            cells,
+            graphs: self.graphs.clone(),
+            made: Some(Instant::now()),
+            span,
+        };
+    }
+
     /// Show a log file that finished loading.
     pub fn open_file(&mut self, log: &LogData) {
         let columns = log.names.iter().zip(&log.columns).enumerate();
@@ -515,6 +551,41 @@ impl RtApp {
         });
     }
 
+    /// The channels being logged, and their column numbers. Values are the
+    /// latest ones, or those held at `at` seconds.
+    fn live_channels(&self, history: &History, at: Option<f64>) -> (Vec<usize>, Vec<Channel>) {
+        let snapshot = self.session.worker.latest.load_full();
+        let mut index = Vec::new();
+        let mut channels = Vec::new();
+        for (i, (name, unit)) in self.telem.live.0.iter().enumerate() {
+            if snapshot.enabled.get(i) != Some(&true) {
+                continue;
+            }
+            let value = match at {
+                Some(t) => held(history, i, t).unwrap_or(f64::NAN),
+                None => snapshot.values.get(i).copied().unwrap_or(f64::NAN),
+            };
+            let detail = match self.live_source(i, name) {
+                Some(source) => (source.label().to_owned(), source.color()),
+                None => (String::new(), theme::MUTED),
+            };
+            index.push(i);
+            channels.push(Channel {
+                lane: self.telem.live.1[i].clone(),
+                name: name.clone(),
+                unit: unit.clone(),
+                detail,
+                value: with_unit(value, unit),
+                graph_value: with_unit(value, unit),
+                flat: history
+                    .column(i)
+                    .is_some_and(|c| !c.is_empty() && c.is_flat()),
+                apart: false,
+            });
+        }
+        (index, channels)
+    }
+
     fn live_view(&mut self, ui: &mut Ui) {
         let columns = self.session.column_list();
         if self.telem.live.0 != columns {
@@ -525,7 +596,6 @@ impl RtApp {
             self.telem.live.0 = columns;
             self.telem.paused = None; // its columns are numbered differently
         }
-        let snapshot = self.session.worker.latest.load_full();
         let paused = self.telem.paused.clone();
         let current = self.session.history.clone();
         let guard = paused.is_none().then(|| current.lock().unwrap());
@@ -553,60 +623,10 @@ impl RtApp {
         let cursor = self.telem.cursor.filter(|t| (from..=to).contains(t));
         let at = cursor.or(paused.is_some().then_some(to));
 
-        let held = |i: usize, t: f64| {
-            let (time, v) = history.column(i)?.at((t * 1e6) as i64)?;
-            (t - seconds(time) <= GAP_S).then_some(v)
-        };
-        let mut index = Vec::new();
-        let mut channels = Vec::new();
-        for (i, (name, unit)) in self.telem.live.0.iter().enumerate() {
-            if snapshot.enabled.get(i) != Some(&true) {
-                continue;
-            }
-            let value = match at {
-                Some(t) => held(i, t).unwrap_or(f64::NAN),
-                None => snapshot.values.get(i).copied().unwrap_or(f64::NAN),
-            };
-            let detail = match self.live_source(i, name) {
-                Some(source) => (source.label().to_owned(), source.color()),
-                None => (String::new(), theme::MUTED),
-            };
-            index.push(i);
-            channels.push(Channel {
-                lane: self.telem.live.1[i].clone(),
-                name: name.clone(),
-                unit: unit.clone(),
-                detail,
-                value: with_unit(value, unit),
-                graph_value: with_unit(value, unit),
-                flat: history
-                    .column(i)
-                    .is_some_and(|c| !c.is_empty() && c.is_flat()),
-                apart: false,
-            });
-        }
+        let (index, channels) = self.live_channels(history, at);
 
         let telem = &mut self.telem;
-        let made = telem.overview.made;
-        if made.is_none_or(|t| t.elapsed() > Duration::from_millis(500))
-            || telem.overview.graphs != telem.graphs
-        {
-            let shown = channels
-                .iter()
-                .zip(&index)
-                .filter(|(c, _)| telem.graphs.contains(&c.lane))
-                .filter_map(|(c, &i)| {
-                    let all = history.column(i)?.window(i64::MIN, i64::MAX);
-                    Some((c.name.as_str(), all.map(|(t, v)| (t as f64 / 1e6, v))))
-                });
-            let cells = activity((lo, hi), ACTIVITY_BUCKETS, shown);
-            telem.overview = Overview {
-                cells,
-                graphs: telem.graphs.clone(),
-                made: Some(Instant::now()),
-                span: (lo, hi),
-            };
-        }
+        telem.refresh_overview(history, (lo, hi), &channels, &index);
 
         let foot = match (cursor, &paused) {
             (Some(t), _) => format!("Values at {t:.2} s"),
@@ -635,7 +655,7 @@ impl RtApp {
                 style: Style::Solid,
                 caption: String::new(),
                 runs: decimate(points, (from, to), steps, GAP_S),
-                at_cursor: cursor.and_then(|t| held(i, t)),
+                at_cursor: cursor.and_then(|t| held(history, i, t)),
             }]
         };
         let text = (foot.as_str(), empty);

@@ -66,6 +66,20 @@ pub struct LoggerParam {
     pub depends_refs: Vec<String>,
 }
 
+impl LoggerParam {
+    /// Address and length on the ECU with this lower-case id, or `None` when
+    /// the definitions give none for it.
+    pub fn address_for(&self, ecu: &str) -> Option<(u32, u8)> {
+        if self.ecu_addresses.is_empty() {
+            return Some((self.address, self.len));
+        }
+        self.ecu_addresses
+            .iter()
+            .find(|e| e.ecu_ids.iter().any(|id| id == ecu))
+            .map(|e| (e.address, e.len))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LoggerSwitch {
     pub id: String,
@@ -382,17 +396,8 @@ impl LoggerDef {
             if p.depends {
                 continue;
             }
-            let (address, len) = if p.ecu_addresses.is_empty() {
-                (p.address, p.len)
-            } else {
-                match p
-                    .ecu_addresses
-                    .iter()
-                    .find(|e| e.ecu_ids.iter().any(|i| i == &ecu))
-                {
-                    Some(e) => (e.address, e.len),
-                    None => continue, // not on this ECU
-                }
+            let Some((address, len)) = p.address_for(&ecu) else {
+                continue; // not on this ECU
             };
             let Some(dtype) = dtype_for_len(len) else {
                 continue;

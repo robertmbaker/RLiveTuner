@@ -275,6 +275,107 @@ impl DynamicPushV2 {
         }
     }
 
+    /// The ECU announces Push v2 and is not sending: adopt its channels, or
+    /// drop the selection if its catalog is not ours.
+    fn idle_beacon(&mut self, catalog_matches: bool, tr: &Translator) {
+        let was_capable = self.status.capable;
+        self.status.catalog_mismatch = !catalog_matches;
+        self.status.capable = catalog_matches;
+        if !catalog_matches {
+            self.status.diagnostics.mismatched_capabilities += 1;
+            self.status.available.clear();
+            // A selection is scoped to the confirmed catalog. Keep its
+            // ordinary Poll channels enabled, but no longer lock them on.
+            self.layout = Layout::default();
+            self.cols.fill(None);
+            self.status.selected.clear();
+            self.invalidate();
+            return;
+        }
+        self.status.diagnostics.matching_capabilities += 1;
+        if self.confirmation_pending()
+            && let Some(attempt) = &mut self.status.diagnostics.latest_attempt
+        {
+            attempt.idle_beacons_while_confirming += 1;
+        }
+        if !was_capable {
+            self.status.available = tr
+                .set
+                .params
+                .iter()
+                .filter_map(|p| wire::binding(&p.def).map(|bind| (p.def.name.clone(), bind.id)))
+                .collect();
+        }
+        // An idle beacon after confirmation means the ECU reset or
+        // expired. Renew with a new token; do not admit stale frames.
+        if self.last_valid.is_some() {
+            self.invalidate();
+        }
+    }
+
+    /// Count a frame of the older Push v1 firmware.
+    fn note_v1_frame(&mut self, idle: bool, running: bool) {
+        let confirming = running && self.confirmation_pending();
+        let diag = &mut self.status.diagnostics;
+        if idle {
+            diag.v1_idle_beacons += 1;
+        } else {
+            diag.v1_sample_shapes += 1;
+        }
+        if confirming && let Some(attempt) = &mut diag.latest_attempt {
+            if idle {
+                attempt.v1_idle_beacons_while_confirming += 1;
+            } else {
+                attempt.v1_sample_shapes_while_confirming += 1;
+            }
+        }
+    }
+
+    /// Record a frame shaped like a v2 sample. False when it came too late to
+    /// confirm the upload.
+    fn note_candidate(
+        &mut self,
+        lease: Lease,
+        received: wire::SampleMetadata,
+        frame: &[u8],
+        now: Instant,
+    ) -> bool {
+        let glimpse = DynamicPushV2Candidate {
+            expected_generation: lease.token,
+            received,
+        };
+        if let Some(attempt) = &mut self.status.diagnostics.latest_attempt
+            && received.generation != lease.token
+        {
+            attempt.first_generation_mismatch.get_or_insert(glimpse);
+        }
+        if self.last_valid.is_some() {
+            return true;
+        }
+        let Some(sent) = lease.commit_sent else {
+            return false;
+        };
+        let elapsed = now.duration_since(sent);
+        if let Some(attempt) = &mut self.status.diagnostics.latest_attempt {
+            attempt.v2_candidates_while_confirming += 1;
+            attempt.first_candidate.get_or_insert(glimpse);
+            attempt
+                .first_candidate_after_commit_ms
+                .get_or_insert(elapsed.as_millis() as u64);
+        }
+        if elapsed < MAX_SEQUENCE_GAP {
+            return true;
+        }
+        // Classify a late candidate without letting it arm the real decoder.
+        let reason = Receiver::default()
+            .receive_result(self.layout, lease.token, frame)
+            .err()
+            .map_or("confirmation_deadline", wire::SampleReject::label);
+        self.note_reject(reason);
+        false
+    }
+
+    /// Take in one 0x643 frame. Returns the columns a valid sample updates.
     pub fn receive(
         &mut self,
         frame: &[u8],
@@ -285,65 +386,17 @@ impl DynamicPushV2 {
         self.status.diagnostics.raw_643 += 1;
         use wire::SharedDataKind::*;
         let kind = wire::classify_shared_data(frame);
-        if let V2Idle { catalog_matches } = kind {
-            let was_capable = self.status.capable;
-            self.status.catalog_mismatch = !catalog_matches;
-            self.status.capable = !self.status.catalog_mismatch;
-            if self.status.capable {
-                self.status.diagnostics.matching_capabilities += 1;
-                if self.confirmation_pending()
-                    && let Some(attempt) = &mut self.status.diagnostics.latest_attempt
-                {
-                    attempt.idle_beacons_while_confirming += 1;
-                }
-                if !was_capable {
-                    self.status.available = tr
-                        .set
-                        .params
-                        .iter()
-                        .filter_map(|p| {
-                            wire::binding(&p.def).map(|bind| (p.def.name.clone(), bind.id))
-                        })
-                        .collect();
-                }
-                // An idle beacon after confirmation means the ECU reset or
-                // expired. Renew with a new token; do not admit stale frames.
-                if self.last_valid.is_some() {
-                    self.invalidate();
-                }
-            } else {
-                self.status.diagnostics.mismatched_capabilities += 1;
-                self.status.available.clear();
-                // A selection is scoped to the confirmed catalog. Keep its
-                // ordinary Poll channels enabled, but no longer lock them on.
-                self.layout = Layout::default();
-                self.cols.fill(None);
-                self.status.selected.clear();
-                self.invalidate();
-            }
-            return None;
-        }
         match kind {
+            V2Idle { catalog_matches } => {
+                self.idle_beacon(catalog_matches, tr);
+                return None;
+            }
             V1Idle | V1Sample => {
-                let confirming = running && self.confirmation_pending();
-                let diag = &mut self.status.diagnostics;
-                if kind == V1Idle {
-                    diag.v1_idle_beacons += 1;
-                } else {
-                    diag.v1_sample_shapes += 1;
-                }
-                if confirming && let Some(attempt) = &mut diag.latest_attempt {
-                    if kind == V1Idle {
-                        attempt.v1_idle_beacons_while_confirming += 1;
-                    } else {
-                        attempt.v1_sample_shapes_while_confirming += 1;
-                    }
-                }
+                self.note_v1_frame(kind == V1Idle, running);
                 return None;
             }
             V2Candidate(_) => self.status.diagnostics.v2_candidate_shapes += 1,
             InvalidLength | OutsideV2Index => self.status.diagnostics.unclassified_643 += 1,
-            V2Idle { .. } => unreachable!(),
         }
         if !running || !self.status.capable || self.release {
             return None;
@@ -362,33 +415,8 @@ impl DynamicPushV2 {
             });
             return None;
         };
-        let glimpse = DynamicPushV2Candidate {
-            expected_generation: lease.token,
-            received,
-        };
-        if let Some(attempt) = &mut self.status.diagnostics.latest_attempt
-            && received.generation != lease.token
-        {
-            attempt.first_generation_mismatch.get_or_insert(glimpse);
-        }
-        if self.last_valid.is_none() {
-            let elapsed = now.duration_since(lease.commit_sent?);
-            if let Some(attempt) = &mut self.status.diagnostics.latest_attempt {
-                attempt.v2_candidates_while_confirming += 1;
-                attempt.first_candidate.get_or_insert(glimpse);
-                attempt
-                    .first_candidate_after_commit_ms
-                    .get_or_insert(elapsed.as_millis() as u64);
-            }
-            if elapsed >= MAX_SEQUENCE_GAP {
-                // Classify a late candidate without letting it arm the real decoder.
-                let reason = Receiver::default()
-                    .receive_result(self.layout, lease.token, frame)
-                    .err()
-                    .map_or("confirmation_deadline", wire::SampleReject::label);
-                self.note_reject(reason);
-                return None;
-            }
+        if !self.note_candidate(lease, received, frame, now) {
+            return None;
         }
         let data = match self.decoder.receive_result(self.layout, lease.token, frame) {
             Ok(data) => data,

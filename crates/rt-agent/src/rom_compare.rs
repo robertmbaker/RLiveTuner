@@ -313,10 +313,19 @@ fn table_delta(
     Ok(out)
 }
 
-pub fn ecu_flash(s: &Session, args: &Value) -> Result<Value, String> {
-    let selected = optional_table(args)?;
-    let scale = scale_index(args)?;
-    let (doc, id, table, mut file_spans) = {
+/// What `ecu_flash` compares: the open ROM, and where to look in it.
+struct FlashTarget {
+    doc: RomDoc,
+    /// The calibration ID the ECU must report: its flash address and bytes.
+    id: (u32, Vec<u8>),
+    table: Option<TableDef>,
+    /// File offset and length of each stretch.
+    spans: Vec<(u32, usize)>,
+}
+
+impl FlashTarget {
+    /// The table named `selected`, or the byte range in `args`.
+    fn in_open_rom(s: &Session, selected: Option<&str>, args: &Value) -> Result<Self, String> {
         let g = s.rom.lock().unwrap();
         let rs = g.as_ref().ok_or("no ROM open")?;
         let rd = &rs.store.roms[rs.rom_def_idx];
@@ -338,24 +347,19 @@ pub fn ecu_flash(s: &Session, args: &Value) -> Result<Value, String> {
                 .ok_or("calibration address overflow")?,
             token.as_bytes().to_vec(),
         );
-        let table = if let Some(name) = &selected {
+        let (table, spans) = if let Some(name) = selected {
             if args.get("offset").is_some() || args.get("length").is_some() {
                 return Err("choose table or offset and length, not both".into());
             }
             let t = rd
                 .tables
                 .iter()
-                .find(|t| t.name.trim().to_lowercase() == *name)
+                .find(|t| t.name.trim().to_lowercase() == name)
                 .ok_or("no exact matching table name in the open ROM")?;
             if !usable_table(t, &rs.doc) {
                 return Err("table is not fully defined inside the open ROM".into());
             }
-            Some(t.clone())
-        } else {
-            None
-        };
-        let spans = if let Some(t) = &table {
-            RomDoc::table_span(t)
+            (Some(t.clone()), RomDoc::table_span(t))
         } else {
             let offset = args["offset"]
                 .as_u64()
@@ -365,22 +369,54 @@ pub fn ecu_flash(s: &Session, args: &Value) -> Result<Value, String> {
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or("length must be a positive integer")?;
-            vec![(offset, len)]
+            (None, vec![(offset, len)])
         };
-        (rs.doc.clone(), id, table, spans)
-    };
-    if file_spans.iter().any(|&(offset, len)| {
+        Ok(Self {
+            doc: rs.doc.clone(),
+            id,
+            table,
+            spans: merge_spans(spans)?,
+        })
+    }
+
+    /// Each span's flash address, checked against the ROM and the range the
+    /// comparison may read.
+    fn flash_spans(&self) -> Result<Vec<(u32, usize)>, String> {
+        self.spans
+            .iter()
+            .map(|&(offset, len)| {
+                let addr = self
+                    .doc
+                    .origin
+                    .checked_add(offset)
+                    .ok_or("flash address overflow")?;
+                if addr
+                    .checked_add(len as u32)
+                    .is_none_or(|end| end > FLASH_COMPARE_END)
+                    || self.doc.get(offset, len).is_none()
+                {
+                    return Err(
+                        "comparison span outside the open ROM or supported low flash range".into(),
+                    );
+                }
+                Ok((addr, len))
+            })
+            .collect()
+    }
+}
+
+/// Some definitions alias cells/axes. Count/read each address once without
+/// touching the gap between distinct table components.
+fn merge_spans(mut spans: Vec<(u32, usize)>) -> Result<Vec<(u32, usize)>, String> {
+    let size_error = || format!("comparison must cover 1–{FLASH_COMPARE_MAX_BYTES} bytes");
+    if spans.iter().any(|&(offset, len)| {
         !(1..=FLASH_COMPARE_MAX_BYTES).contains(&len) || offset.checked_add(len as u32).is_none()
     }) {
-        return Err(format!(
-            "comparison must cover 1–{FLASH_COMPARE_MAX_BYTES} bytes"
-        ));
+        return Err(size_error());
     }
-    // Some definitions alias cells/axes. Count/read each address once without
-    // touching the gap between distinct table components.
-    file_spans.sort_unstable();
+    spans.sort_unstable();
     let mut unique: Vec<(u32, usize)> = Vec::new();
-    for (offset, len) in file_spans {
+    for (offset, len) in spans {
         if let Some((last, count)) = unique.last_mut() {
             let end = *last + *count as u32;
             if offset <= end {
@@ -390,29 +426,18 @@ pub fn ecu_flash(s: &Session, args: &Value) -> Result<Value, String> {
         }
         unique.push((offset, len));
     }
-    let file_spans = unique;
-    if file_spans.iter().map(|&(_, len)| len).sum::<usize>() > FLASH_COMPARE_MAX_BYTES {
-        return Err(format!(
-            "comparison must cover 1–{FLASH_COMPARE_MAX_BYTES} bytes"
-        ));
+    if unique.iter().map(|&(_, len)| len).sum::<usize>() > FLASH_COMPARE_MAX_BYTES {
+        return Err(size_error());
     }
-    let spans = file_spans
-        .iter()
-        .map(|&(offset, len)| {
-            let addr = doc
-                .origin
-                .checked_add(offset)
-                .ok_or("flash address overflow")?;
-            if addr
-                .checked_add(len as u32)
-                .is_none_or(|end| end > FLASH_COMPARE_END)
-                || doc.get(offset, len).is_none()
-            {
-                return Err("comparison span outside the open ROM or supported low flash range");
-            }
-            Ok((addr, len))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    Ok(unique)
+}
+
+/// Read `spans` from the connected ECU, which must report `rom_id`.
+fn read_flash(
+    s: &Session,
+    rom_id: (u32, Vec<u8>),
+    spans: Vec<(u32, usize)>,
+) -> Result<Vec<Vec<u8>>, String> {
     if !s.worker.status.load().connected {
         return Err("no ECU connected".into());
     }
@@ -420,44 +445,65 @@ pub fn ecu_flash(s: &Session, args: &Value) -> Result<Value, String> {
     let budget = Duration::from_secs(12);
     s.worker
         .send(WorkerCommand::ReadFlashSpans {
-            expected_rom_id: id.clone(),
-            spans: spans.clone(),
+            expected_rom_id: rom_id,
+            spans,
             deadline: Instant::now() + budget,
             reply,
         })
         .map_err(|e| e.to_string())?;
-    let readback = recv
-        .recv_timeout(budget)
+    recv.recv_timeout(budget)
         .map_err(|e| format!("ECU flash comparison did not complete: {e}"))?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+pub fn ecu_flash(s: &Session, args: &Value) -> Result<Value, String> {
+    const MAX_SAMPLES: usize = 128;
+    let selected = optional_table(args)?;
+    let scale = scale_index(args)?;
+    let target = FlashTarget::in_open_rom(s, selected.as_deref(), args)?;
+    let FlashTarget { doc, table, .. } = &target;
+    let flash = target.flash_spans()?;
+    let readback = read_flash(s, target.id.clone(), flash.clone())?;
+    // the open ROM with the ECU's bytes in the table, to compare as a table
     let mut ecu = table.as_ref().map(|_| doc.clone());
     let mut mismatches = Vec::new();
     let (mut count, mut bytes_compared) = (0, 0);
-    const MAX_SAMPLES: usize = 128;
-    for ((&(offset, len), &(addr, _)), bytes) in file_spans.iter().zip(&spans).zip(readback) {
+    for ((&(offset, len), (addr, _)), bytes) in target.spans.iter().zip(&flash).zip(readback) {
         bytes_compared += len;
-        for (i, (&before, &after)) in doc.get(offset, len).unwrap().iter().zip(&bytes).enumerate() {
-            if before != after {
-                count += 1;
-                if mismatches.len() < MAX_SAMPLES {
-                    mismatches.push(json!({"offset":offset+i as u32,"address":addr+i as u32,"rom":before,"ecu":after}));
-                }
+        let pairs = doc.get(offset, len).unwrap().iter().zip(&bytes);
+        for (i, (&before, &after)) in pairs.enumerate().filter(|(_, (a, b))| a != b) {
+            count += 1;
+            if mismatches.len() < MAX_SAMPLES {
+                let i = i as u32;
+                mismatches.push(json!({
+                    "offset": offset + i, "address": addr + i, "rom": before, "ecu": after,
+                }));
             }
         }
         if let Some(ecu) = &mut ecu {
             ecu.image[offset as usize..offset as usize + len].copy_from_slice(&bytes);
         }
     }
-    let detail = if let (Some(t), Some(ecu)) = (&table, ecu) {
-        Some(table_delta(&doc, t, &ecu, t, scale, true)?)
-    } else {
-        None
+    let detail = match (table, ecu) {
+        (Some(t), Some(ecu)) => Some(table_delta(doc, t, &ecu, t, scale, true)?),
+        _ => None,
     };
-    Ok(
-        json!({"status":if count == 0 { "match" } else { "different" },"rom_path":doc.path,
-        "calibration_id":String::from_utf8_lossy(&id.1),"table":table.map(|t| t.name.trim().to_owned()),
-        "spans":file_spans.iter().zip(spans).map(|(&(offset, len), (address, _))| json!({"offset":offset,"address":address,"length":len})).collect::<Vec<_>>(),
-        "bytes_compared":bytes_compared,"different_bytes":count,"sample_truncated":count>MAX_SAMPLES,
-        "mismatches":mismatches,"detail":detail}),
-    )
+    let spans: Vec<_> = target
+        .spans
+        .iter()
+        .zip(&flash)
+        .map(|((offset, len), (address, _))| json!({"offset": offset, "address": address, "length": len}))
+        .collect();
+    Ok(json!({
+        "status": if count == 0 { "match" } else { "different" },
+        "rom_path": doc.path,
+        "calibration_id": String::from_utf8_lossy(&target.id.1),
+        "table": table.as_ref().map(|t| t.name.trim()),
+        "spans": spans,
+        "bytes_compared": bytes_compared,
+        "different_bytes": count,
+        "sample_truncated": count > MAX_SAMPLES,
+        "mismatches": mismatches,
+        "detail": detail,
+    }))
 }

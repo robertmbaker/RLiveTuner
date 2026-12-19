@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::Result;
-use crate::loggerdef::{LoggerConversion, LoggerDef, LoggerParam};
+use crate::loggerdef::{LoggerConversion, LoggerDef, LoggerParam, LoggerSwitch};
 use crate::maps::parse_tree;
 
 /// OpenPort 2.0 firmware supports up to 60 parameters per `logcfg.txt`.
@@ -323,7 +323,7 @@ fn replace_ref_in_rpn(rpn: &str, ref_id: &str, replacement: &str) -> String {
         .join(",")
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct EmittedParam {
     comment: String,
     paramname: String,
@@ -369,326 +369,254 @@ impl EmittedParam {
     }
 }
 
-/// Generate an OpenPort 2.0 standalone `logcfg.txt` from a `LoggerDef` and options.
-pub fn generate_logcfg(def: &LoggerDef, opts: &LogCfgOptions) -> LogCfgOutput {
-    let ecu_lower = opts.ecu_id.trim().to_ascii_lowercase();
-    let param_by_id: HashMap<&str, &LoggerParam> =
-        def.params.iter().map(|p| (p.id.as_str(), p)).collect();
-    let switch_by_id: HashMap<&str, &crate::loggerdef::LoggerSwitch> =
-        def.switches.iter().map(|s| (s.id.as_str(), s)).collect();
+/// The entries of a `logcfg.txt` while it is put together.
+struct Builder<'a> {
+    opts: &'a LogCfgOptions,
+    /// in lower case, as the definitions list them
+    ecu: String,
+    params: HashMap<&'a str, &'a LoggerParam>,
+    logged: Vec<EmittedParam>,
+    hidden: BTreeMap<String, EmittedParam>,
+    calculated: Vec<EmittedParam>,
+    warnings: Vec<String>,
+    /// (units, paramname) of the logged parameters by id, so calculated
+    /// ones can reuse them instead of duplicating them as hidden.
+    visible_names: HashMap<String, (String, String)>,
+    used_paramnames: HashSet<String>,
+}
 
-    // Sort selected IDs naturally (P* before E* before S*)
-    let mut selected = opts.selected.clone();
-    selected.sort_by_key(|a| param_id_sort_key(&a.id));
-    selected.dedup_by(|a, b| a.id == b.id);
-
-    let mut warnings = Vec::new();
-    let mut logged: Vec<EmittedParam> = Vec::new();
-    let mut hidden: BTreeMap<String, EmittedParam> = BTreeMap::new();
-    let mut calculated: Vec<EmittedParam> = Vec::new();
-
-    // Track (id, units) -> paramname for already-selected visible params so
-    // calculated params can reuse them instead of duplicating them as hidden.
-    let mut visible_names: HashMap<String, (String, String)> = HashMap::new();
-    let mut used_paramnames: HashSet<String> = HashSet::new();
-
-    let mut unique_name = |base: String| -> String {
-        if used_paramnames.insert(base.clone()) {
+impl Builder<'_> {
+    fn unique_name(&mut self, base: String) -> String {
+        if self.used_paramnames.insert(base.clone()) {
             return base;
         }
         for i in 2..=99 {
             let cand = format!("{base}_{i}");
-            if used_paramnames.insert(cand.clone()) {
+            if self.used_paramnames.insert(cand.clone()) {
                 return cand;
             }
         }
         base
-    };
+    }
 
-    // Pass 1: emit non-calculated params and switches
-    for sel in &selected {
-        if let Some(sw) = switch_by_id.get(sel.id.as_str()) {
-            let pname = unique_name(format_op2_param_name(&sw.name, ""));
-            logged.push(EmittedParam {
-                comment: format!("{} - {}", sw.id, sw.name),
-                paramname: pname,
-                paramid: Some(sw.byte_addr),
-                databits: Some(1),
-                offsetbits: Some(sw.bit),
-                isfloat: false,
-                scalingrpn: None,
-                sampgroup: sel.sampgroup.min(15),
-                is_visible: true,
-            });
-            continue;
-        }
-        let Some(p) = param_by_id.get(sel.id.as_str()) else {
-            warnings.push(format!("unknown parameter ID {}", sel.id));
-            continue;
-        };
-        if p.depends {
-            continue; // handled in Pass 2
-        }
-        let conv = pick_conversion(p, sel.units.as_deref());
+    /// An entry read from the ECU, or `None` without an address for it.
+    fn read_from_ecu(
+        &mut self,
+        p: &LoggerParam,
+        conv: Option<&LoggerConversion>,
+    ) -> Option<EmittedParam> {
+        let (address, len) = p.address_for(&self.ecu)?;
         let (units, expr) = units_and_expr(p, conv);
-        let storagetype = conv.map(|c| c.storagetype.as_str()).unwrap_or("");
-
-        let (addr, len, is_ecu) = if p.ecu_addresses.is_empty() {
-            (p.address, p.len, false)
-        } else {
-            match p
-                .ecu_addresses
-                .iter()
-                .find(|b| b.ecu_ids.iter().any(|i| i == &ecu_lower))
-            {
-                Some(b) => (b.address, b.len, true),
-                None => {
-                    warnings.push(format!(
-                        "{} ({}) has no address for ECU '{}'",
-                        p.id, p.name, opts.ecu_id
-                    ));
-                    continue;
-                }
-            }
-        };
-
-        let isfloat = storagetype.eq_ignore_ascii_case("float") || (is_ecu && len == 4);
-        let databits = if isfloat {
-            None
-        } else {
-            Some(len.saturating_mul(8))
-        };
-        let scalingrpn = expr.map(infix_to_rpn).filter(|r| !r.is_empty() && r != "x");
-        let pname = unique_name(format_op2_param_name(&p.name, units));
-        visible_names.insert(p.id.clone(), (units.to_string(), pname.clone()));
-        logged.push(EmittedParam {
+        let isfloat = conv.is_some_and(|c| c.storagetype.eq_ignore_ascii_case("float"))
+            || (!p.ecu_addresses.is_empty() && len == 4);
+        Some(EmittedParam {
             comment: format!("{} - {} ({})", p.id, p.name, units),
-            paramname: pname,
-            paramid: Some(addr),
-            databits,
-            offsetbits: None,
+            paramname: self.unique_name(format_op2_param_name(&p.name, units)),
+            paramid: Some(address),
+            databits: (!isfloat).then(|| len.saturating_mul(8)),
             isfloat,
-            scalingrpn,
+            scalingrpn: expr.map(infix_to_rpn),
+            ..Default::default()
+        })
+    }
+
+    fn add_switch(&mut self, sw: &LoggerSwitch, sel: &LogCfgParamSelection) {
+        let paramname = self.unique_name(format_op2_param_name(&sw.name, ""));
+        self.logged.push(EmittedParam {
+            comment: format!("{} - {}", sw.id, sw.name),
+            paramname,
+            paramid: Some(sw.byte_addr),
+            databits: Some(1),
+            offsetbits: Some(sw.bit),
             sampgroup: sel.sampgroup.min(15),
             is_visible: true,
+            ..Default::default()
         });
     }
 
-    // Pass 2: emit calculated (`<depends>`) parameters + any missing hidden dependencies
-    for sel in &selected {
-        let Some(p) = param_by_id.get(sel.id.as_str()) else {
-            continue;
+    fn add_logged(&mut self, p: &LoggerParam, sel: &LogCfgParamSelection) {
+        let conv = pick_conversion(p, sel.units.as_deref());
+        let Some(mut entry) = self.read_from_ecu(p, conv) else {
+            self.warnings.push(format!(
+                "{} ({}) has no address for ECU '{}'",
+                p.id, p.name, self.opts.ecu_id
+            ));
+            return;
         };
-        if !p.depends {
-            continue;
-        }
+        entry.sampgroup = sel.sampgroup.min(15);
+        entry.is_visible = true;
+        let units = units_and_expr(p, conv).0.to_string();
+        self.visible_names
+            .insert(p.id.clone(), (units, entry.paramname.clone()));
+        self.logged.push(entry);
+    }
+
+    /// A calculated (`<depends>`) parameter, plus the hidden entries it needs.
+    fn add_calculated(&mut self, p: &LoggerParam, sel: &LogCfgParamSelection) {
         let conv = pick_conversion(p, sel.units.as_deref());
         let (units, expr) = units_and_expr(p, conv);
         let expr = expr.unwrap_or("");
         if expr.is_empty() {
-            warnings.push(format!(
+            self.warnings.push(format!(
                 "{} ({}) has no conversion expression",
                 p.id, p.name
             ));
-            continue;
+            return;
         }
-
         let mut rpn = infix_to_rpn(expr);
-        let mut ok = true;
+        let mut complete = true;
         for ref_id in &p.depends_refs {
-            let want_u = extract_ref_units(expr, ref_id);
-            let ref_name = if let Some((vis_u, vis_name)) = visible_names.get(ref_id) {
-                if want_u
-                    .as_deref()
-                    .is_none_or(|wu| wu.eq_ignore_ascii_case(vis_u))
-                {
-                    Some(vis_name.clone())
-                } else {
-                    None
+            match self.dependency(p, expr, ref_id) {
+                Ok(name) => rpn = replace_ref_in_rpn(&rpn, ref_id, &name),
+                Err(warning) => {
+                    self.warnings.push(warning);
+                    complete = false;
                 }
-            } else {
-                None
-            };
-
-            let resolved_name = if let Some(n) = ref_name {
-                n
-            } else if let Some(rp) = param_by_id.get(ref_id.as_str()) {
-                let rc = pick_conversion(rp, want_u.as_deref());
-                let ru = rc.map(|c| c.units.as_str()).unwrap_or(rp.unit.as_str());
-                let re = rc
-                    .map(|c| c.expr.as_str())
-                    .filter(|e| !e.is_empty())
-                    .or(rp.expr.as_deref());
-                let rstorage = rc.map(|c| c.storagetype.as_str()).unwrap_or("");
-                let key = format!("{}:{ru}", rp.id);
-                if let Some(existing) = hidden.get(&key) {
-                    existing.paramname.clone()
-                } else {
-                    let (raddr, rlen, ris_ecu) = if rp.ecu_addresses.is_empty() {
-                        (rp.address, rp.len, false)
-                    } else if let Some(b) = rp
-                        .ecu_addresses
-                        .iter()
-                        .find(|b| b.ecu_ids.iter().any(|i| i == &ecu_lower))
-                    {
-                        (b.address, b.len, true)
-                    } else {
-                        warnings.push(format!(
-                            "dependency {} of {} has no address for ECU '{}'",
-                            ref_id, p.id, opts.ecu_id
-                        ));
-                        ok = false;
-                        continue;
-                    };
-                    let risfloat = rstorage.eq_ignore_ascii_case("float") || (ris_ecu && rlen == 4);
-                    let rbits = if risfloat {
-                        None
-                    } else {
-                        Some(rlen.saturating_mul(8))
-                    };
-                    let rrpn = re.map(infix_to_rpn).filter(|r| !r.is_empty() && r != "x");
-                    let hname = unique_name(format_op2_param_name(&rp.name, ru));
-                    hidden.insert(
-                        key,
-                        EmittedParam {
-                            comment: format!("{} - {} ({})", rp.id, rp.name, ru),
-                            paramname: hname.clone(),
-                            paramid: Some(raddr),
-                            databits: rbits,
-                            offsetbits: None,
-                            isfloat: risfloat,
-                            scalingrpn: rrpn,
-                            sampgroup: 0,
-                            is_visible: false,
-                        },
-                    );
-                    hname
-                }
-            } else {
-                warnings.push(format!("missing dependency {} for {}", ref_id, p.id));
-                ok = false;
-                continue;
-            };
-
-            rpn = replace_ref_in_rpn(&rpn, ref_id, &resolved_name);
+            }
         }
-
-        if ok {
-            let pname = unique_name(format_op2_param_name(&p.name, units));
-            calculated.push(EmittedParam {
+        if complete {
+            let paramname = self.unique_name(format_op2_param_name(&p.name, units));
+            self.calculated.push(EmittedParam {
                 comment: format!("{} - {} ({})", p.id, p.name, units),
-                paramname: pname,
-                paramid: None,
-                databits: None,
-                offsetbits: None,
-                isfloat: false,
+                paramname,
                 scalingrpn: Some(rpn),
                 sampgroup: sel.sampgroup.min(15),
                 is_visible: true,
+                ..Default::default()
             });
         }
     }
 
-    // Trigger prerequisites (hidden parameter if needed)
-    let mut trigger_rpm_name = String::from("Engine_Speed(rpm)");
-    match opts.trigger {
-        LogCfgTrigger::Defogger => {
-            hidden
-                .entry("trigger:defogger".into())
-                .or_insert_with(|| EmittedParam {
-                    comment: "Defogger Switch Trigger".into(),
-                    paramname: "defogger_trigger".into(),
-                    paramid: Some(0x64),
-                    databits: Some(1),
-                    offsetbits: Some(5),
-                    isfloat: false,
-                    scalingrpn: None,
-                    sampgroup: 0,
-                    is_visible: false,
-                });
+    /// The name `p` uses for `ref_id`: a logged entry in the right units, or
+    /// else a hidden one.
+    fn dependency(
+        &mut self,
+        p: &LoggerParam,
+        expr: &str,
+        ref_id: &str,
+    ) -> std::result::Result<String, String> {
+        let want_units = extract_ref_units(expr, ref_id);
+        if let Some((units, name)) = self.visible_names.get(ref_id)
+            && want_units
+                .as_deref()
+                .is_none_or(|want| want.eq_ignore_ascii_case(units))
+        {
+            return Ok(name.clone());
         }
-        LogCfgTrigger::EngineRunning => {
-            // Reuse P8 (Engine Speed) if already selected in rpm; otherwise add hidden P8
-            let selected = visible_names.get("P8");
-            if let Some((_, name)) = selected.filter(|(u, _)| u.eq_ignore_ascii_case("rpm")) {
-                trigger_rpm_name = name.clone();
-            } else {
-                let hname = unique_name("Engine_Speed(rpm)".into());
-                trigger_rpm_name = hname.clone();
-                hidden
-                    .entry("trigger:rpm".into())
-                    .or_insert_with(|| EmittedParam {
+        let Some(&source) = self.params.get(ref_id) else {
+            return Err(format!("missing dependency {} for {}", ref_id, p.id));
+        };
+        let conv = pick_conversion(source, want_units.as_deref());
+        let key = format!("{}:{}", source.id, units_and_expr(source, conv).0);
+        if let Some(existing) = self.hidden.get(&key) {
+            return Ok(existing.paramname.clone());
+        }
+        let Some(entry) = self.read_from_ecu(source, conv) else {
+            return Err(format!(
+                "dependency {} of {} has no address for ECU '{}'",
+                ref_id, p.id, self.opts.ecu_id
+            ));
+        };
+        let name = entry.paramname.clone();
+        self.hidden.insert(key, entry);
+        Ok(name)
+    }
+
+    /// The hidden entry the trigger tests, unless a logged one will do.
+    /// Returns the engine speed's name.
+    fn add_trigger(&mut self) -> String {
+        match self.opts.trigger {
+            LogCfgTrigger::Defogger => {
+                self.hidden.insert(
+                    "trigger:defogger".into(),
+                    EmittedParam {
+                        comment: "Defogger Switch Trigger".into(),
+                        paramname: "defogger_trigger".into(),
+                        paramid: Some(0x64),
+                        databits: Some(1),
+                        offsetbits: Some(5),
+                        ..Default::default()
+                    },
+                );
+            }
+            LogCfgTrigger::EngineRunning => {
+                // Reuse P8 (Engine Speed) if already selected in rpm; otherwise add hidden P8
+                let selected = self.visible_names.get("P8");
+                if let Some((_, name)) = selected.filter(|(u, _)| u.eq_ignore_ascii_case("rpm")) {
+                    return name.clone();
+                }
+                let name = self.unique_name("Engine_Speed(rpm)".into());
+                self.hidden.insert(
+                    "trigger:rpm".into(),
+                    EmittedParam {
                         comment: "P8 - Engine Speed (rpm) [trigger]".into(),
-                        paramname: hname,
+                        paramname: name.clone(),
                         paramid: Some(0x0E),
                         databits: Some(16),
-                        offsetbits: None,
-                        isfloat: false,
                         scalingrpn: Some("x,0.25,*".into()),
-                        sampgroup: 0,
-                        is_visible: false,
-                    });
+                        ..Default::default()
+                    },
+                );
+                return name;
+            }
+            LogCfgTrigger::AlwaysOn => {}
+        }
+        String::new()
+    }
+
+    fn render(&self, version: &str, rpm_name: &str) -> String {
+        let opts = self.opts;
+        let mut out = String::new();
+        out.push_str(";------------------------------ABOUT------------------------------;\n");
+        out.push_str("; Generated by RLiveTuner for Tactrix OpenPort 2.0 standalone     ;\n");
+        out.push_str("; microSD logging. Save as logcfg.txt in the root of the SD card. ;\n");
+        if !opts.ecu_id.trim().is_empty() {
+            out.push_str(&format!(
+                "; ECU ID: {:<55} ;\n",
+                opts.ecu_id.trim().to_ascii_uppercase()
+            ));
+        }
+        if !version.is_empty() {
+            out.push_str(&format!("; Logger Defs: v{version:<48} ;\n"));
+        }
+        out.push_str(";-----------------------------------------------------------------;\n\n");
+
+        if opts.debug_noout {
+            out.push_str("debug = noout\n\n");
+        }
+        out.push_str(&format!("type = {}\n", opts.protocol.as_str()));
+        if opts.zero_sample_count {
+            out.push_str("zerosamplecount = 1\n");
+        }
+        if opts.zero_time_count {
+            out.push_str("zerotimecount = 1\n");
+        }
+        out.push('\n');
+
+        out.push_str(";--------------------LOGGED PARAMETERS--------------------;\n\n");
+        for p in &self.logged {
+            p.write_to(&mut out);
+        }
+        if !self.hidden.is_empty() {
+            out.push_str(";----------------HIDDEN/TRIGGER PARAMETERS----------------;\n\n");
+            for p in self.hidden.values() {
+                p.write_to(&mut out);
             }
         }
-        LogCfgTrigger::AlwaysOn => {}
-    }
-
-    let param_count = logged.len() + hidden.len() + calculated.len();
-    if param_count > OP2_MAX_PARAMS {
-        warnings.push(format!(
-            "total parameters ({param_count}) exceeds OpenPort 2.0 limit of {OP2_MAX_PARAMS}"
-        ));
-    }
-
-    // Render logcfg.txt
-    let mut out = String::new();
-    out.push_str(";------------------------------ABOUT------------------------------;\n");
-    out.push_str("; Generated by RLiveTuner for Tactrix OpenPort 2.0 standalone     ;\n");
-    out.push_str("; microSD logging. Save as logcfg.txt in the root of the SD card. ;\n");
-    if !opts.ecu_id.trim().is_empty() {
-        out.push_str(&format!(
-            "; ECU ID: {:<55} ;\n",
-            opts.ecu_id.trim().to_ascii_uppercase()
-        ));
-    }
-    if !def.version.is_empty() {
-        out.push_str(&format!("; Logger Defs: v{:<48} ;\n", def.version));
-    }
-    out.push_str(";-----------------------------------------------------------------;\n\n");
-
-    if opts.debug_noout {
-        out.push_str("debug = noout\n\n");
-    }
-    out.push_str(&format!("type = {}\n", opts.protocol.as_str()));
-    if opts.zero_sample_count {
-        out.push_str("zerosamplecount = 1\n");
-    }
-    if opts.zero_time_count {
-        out.push_str("zerotimecount = 1\n");
-    }
-    out.push('\n');
-
-    out.push_str(";--------------------LOGGED PARAMETERS--------------------;\n\n");
-    for p in &logged {
-        p.write_to(&mut out);
-    }
-
-    if !hidden.is_empty() {
-        out.push_str(";----------------HIDDEN/TRIGGER PARAMETERS----------------;\n\n");
-        for p in hidden.values() {
-            p.write_to(&mut out);
+        if !self.calculated.is_empty() {
+            out.push_str(";------------------CALCULATED PARAMETERS------------------;\n\n");
+            out.push_str("type = calc\n\n");
+            for p in &self.calculated {
+                p.write_to(&mut out);
+            }
         }
+        write_trigger(opts.trigger, rpm_name, &mut out);
+        out
     }
+}
 
-    if !calculated.is_empty() {
-        out.push_str(";------------------CALCULATED PARAMETERS------------------;\n\n");
-        out.push_str("type = calc\n\n");
-        for p in &calculated {
-            p.write_to(&mut out);
-        }
-    }
-
-    match opts.trigger {
+fn write_trigger(trigger: LogCfgTrigger, rpm_name: &str, out: &mut String) {
+    match trigger {
         LogCfgTrigger::Defogger => {
             out.push_str(";-------------------------TRIGGER-------------------------;\n");
             out.push_str("; Start log when defogger_trigger == 1\n");
@@ -701,19 +629,69 @@ pub fn generate_logcfg(def: &LoggerDef, opts: &LogCfgOptions) -> LogCfgOutput {
         LogCfgTrigger::EngineRunning => {
             out.push_str(";-------------------------TRIGGER-------------------------;\n");
             out.push_str("; Start log when RPM > 0\n");
-            out.push_str(&format!("conditionrpn = {trigger_rpm_name},0,>\n"));
+            out.push_str(&format!("conditionrpn = {rpm_name},0,>\n"));
             out.push_str("action = start\n\n");
             out.push_str("; Stop log when RPM == 0\n");
-            out.push_str(&format!("conditionrpn = {trigger_rpm_name},0,==\n"));
+            out.push_str(&format!("conditionrpn = {rpm_name},0,==\n"));
             out.push_str("action = stop\n");
         }
         LogCfgTrigger::AlwaysOn => {}
     }
+}
 
+/// Generate an OpenPort 2.0 standalone `logcfg.txt` from a `LoggerDef` and options.
+pub fn generate_logcfg(def: &LoggerDef, opts: &LogCfgOptions) -> LogCfgOutput {
+    let switches: HashMap<&str, &LoggerSwitch> =
+        def.switches.iter().map(|s| (s.id.as_str(), s)).collect();
+
+    // Sort selected IDs naturally (P* before E* before S*)
+    let mut selected = opts.selected.clone();
+    selected.sort_by_key(|a| param_id_sort_key(&a.id));
+    selected.dedup_by(|a, b| a.id == b.id);
+
+    let mut cfg = Builder {
+        opts,
+        ecu: opts.ecu_id.trim().to_ascii_lowercase(),
+        params: def.params.iter().map(|p| (p.id.as_str(), p)).collect(),
+        logged: Vec::new(),
+        hidden: BTreeMap::new(),
+        calculated: Vec::new(),
+        warnings: Vec::new(),
+        visible_names: HashMap::new(),
+        used_paramnames: HashSet::new(),
+    };
+    for sel in &selected {
+        if let Some(sw) = switches.get(sel.id.as_str()) {
+            cfg.add_switch(sw, sel);
+            continue;
+        }
+        match cfg.params.get(sel.id.as_str()).copied() {
+            // below, once the names they can reuse are known
+            Some(p) if p.depends => {}
+            Some(p) => cfg.add_logged(p, sel),
+            None => cfg
+                .warnings
+                .push(format!("unknown parameter ID {}", sel.id)),
+        }
+    }
+    for sel in &selected {
+        let p = cfg.params.get(sel.id.as_str()).copied();
+        if let Some(p) = p.filter(|p| p.depends) {
+            cfg.add_calculated(p, sel);
+        }
+    }
+    let rpm_name = cfg.add_trigger();
+
+    let param_count = cfg.logged.len() + cfg.hidden.len() + cfg.calculated.len();
+    if param_count > OP2_MAX_PARAMS {
+        cfg.warnings.push(format!(
+            "total parameters ({param_count}) exceeds OpenPort 2.0 limit of {OP2_MAX_PARAMS}"
+        ));
+    }
     LogCfgOutput {
-        text: out,
+        text: cfg.render(&def.version, &rpm_name),
         param_count,
-        warnings,
+        warnings: cfg.warnings,
     }
 }
 

@@ -112,6 +112,18 @@ pub(super) struct Grid {
     pub(super) ram_active: bool,
 }
 
+impl Grid {
+    /// tri-color heat of one cell: cold blue -> yellow -> hot red, at full
+    /// saturation so the gradient pops. None when the table is flat or the
+    /// value is not a number.
+    fn heat(&self, i: usize) -> Option<Color32> {
+        let v = self.cell_eng.get(i).copied().filter(|v| v.is_finite())?;
+        let span = self.heat_max - self.heat_min;
+        (self.heat_max > self.heat_min)
+            .then(|| heat_tint(((v - self.heat_min) / span).clamp(0.0, 1.0)))
+    }
+}
+
 /// uniform cell size for one map grid: monospace glyph width times the
 /// longest text present in the grid (data cells AND both axis headers)
 /// plus padding — every cell (including X/Y headers) gets that same
@@ -801,8 +813,6 @@ impl RtApp {
             self.surfaces.get_mut(&gd.ti).unwrap().draw(ui, gd);
             return;
         }
-        let (cw, ch) = cell_metrics(ui.ctx(), gd);
-
         // RAM view gets a frame, so the copy being edited is clear at a glance:
         // green while the ECU runs it, amber while the ECU still uses the ROM
         let frame_color = match (gd.from_ram, gd.ram_active) {
@@ -810,7 +820,6 @@ impl RtApp {
             (true, false) => theme::WARN,
             (false, _) => Color32::TRANSPARENT,
         };
-        let selyx = self.sel.get(&gd.ti).copied();
         // Preserve readable cell widths. Reserve real space for each needed
         // scrollbar instead of overlaying the final row or column.
         let grid_h = (ui.available_height() - FOOTER_H).max(60.0);
@@ -829,126 +838,115 @@ impl RtApp {
                         egui::Grid::new(("mapgrid", gd.ti))
                             .num_columns(gd.sizex + 1)
                             .spacing([2.0, 2.0])
-                            .show(ui, |ui| {
-                                let grid = ui.make_persistent_id((
-                                    "map_edit",
-                                    ui.ctx().viewport_id(),
-                                    gd.ti,
-                                    gd.ecu_addr,
-                                    gd.from_ram,
-                                    cur_si,
-                                ));
-                                ui.weak("");
-                                for x in 0..gd.sizex {
-                                    let value = gd.x_txt.get(x).map_or("", String::as_str);
-                                    let (_, commit) =
-                                        map_field(ui, grid.with(("x", x)), value, [cw, ch], |te| {
-                                            te
-                                        });
-                                    if let Some(txt) = commit {
-                                        self.commit_axis(gd.ti, true, x, &txt);
-                                    }
-                                }
-                                ui.end_row();
-                                for y in 0..gd.sizey {
-                                    let value = gd.y_txt.get(y).map_or("", String::as_str);
-                                    let (_, commit) =
-                                        map_field(ui, grid.with(("y", y)), value, [cw, ch], |te| {
-                                            te
-                                        });
-                                    if let Some(txt) = commit {
-                                        self.commit_axis(gd.ti, false, y, &txt);
-                                    }
-                                    for x in 0..gd.sizex {
-                                        let idx = y * gd.sizex + x;
-                                        let value = gd.cell_txt.get(idx).map_or("", String::as_str);
-                                        let edited =
-                                            gd.cell_edited.get(idx).copied().unwrap_or(false);
-                                        // tri-color heat: cold blue -> yellow -> hot red,
-                                        // full-saturation fill so the gradient pops
-                                        let v = gd.cell_eng.get(idx).copied().unwrap_or(f64::NAN);
-                                        let hot = gd.heat_max > gd.heat_min && v.is_finite();
-                                        let fill = if hot {
-                                            let t = ((v - gd.heat_min)
-                                                / (gd.heat_max - gd.heat_min))
-                                                .clamp(0.0, 1.0);
-                                            heat_tint(t)
-                                        } else {
-                                            theme::SIDE
-                                        };
-                                        let selected = selyx.is_some_and(|(sy0, sx0, sy1, sx1)| {
-                                            (sy0..=sy1).contains(&y) && (sx0..=sx1).contains(&x)
-                                        });
-                                        let traced = self.tracing
-                                            && self.trace_cells.get(&gd.ti) == Some(&(y, x));
-                                        let stroke = if selected {
-                                            Stroke::new(1.6, theme::ACCENT)
-                                        } else if traced {
-                                            Stroke::new(1.6, theme::GOOD)
-                                        } else {
-                                            Stroke::NONE
-                                        };
-                                        let (re, commit) = map_field(
-                                            ui,
-                                            grid.with((y, x)),
-                                            value,
-                                            [cw, ch],
-                                            |te| {
-                                                let mut te = te
-                                                    // fill via the TextEdit's own frame: a wrapping
-                                                    // egui::Frame gets covered by TextEdit's default
-                                                    // rounded background (text_edit_bg_color), which
-                                                    // hid the heat fill down to 4 corner pixels
-                                                    .frame(
-                                                        egui::Frame::new()
-                                                            .fill(fill)
-                                                            .corner_radius(2.0)
-                                                            .inner_margin(0.0)
-                                                            .stroke(stroke),
-                                                    );
-                                                if edited {
-                                                    te = te.text_color(theme::WARN);
-                                                } else if hot {
-                                                    te = te.text_color(heat_text(fill));
-                                                }
-                                                te
-                                            },
-                                        );
-                                        if re.clicked() {
-                                            // select (click also focuses the editor, so
-                                            // typing over the value still works as before)
-                                            if ui.input(|i| i.modifiers.shift) {
-                                                if let Some((ay, ax)) =
-                                                    self.sel_anchor.get(&gd.ti).copied()
-                                                {
-                                                    self.sel.insert(
-                                                        gd.ti,
-                                                        (
-                                                            ay.min(y),
-                                                            ax.min(x),
-                                                            ay.max(y),
-                                                            ax.max(x),
-                                                        ),
-                                                    );
-                                                } else {
-                                                    self.sel_anchor.insert(gd.ti, (y, x));
-                                                    self.sel.insert(gd.ti, (y, x, y, x));
-                                                }
-                                            } else {
-                                                self.sel_anchor.insert(gd.ti, (y, x));
-                                                self.sel.insert(gd.ti, (y, x, y, x));
-                                            }
-                                        }
-                                        if let Some(txt) = commit {
-                                            self.commit_cell(gd, y, x, &txt);
-                                        }
-                                    }
-                                    ui.end_row();
-                                }
-                            });
+                            .show(ui, |ui| self.map_cells(ui, gd, cur_si));
                     });
             });
         self.map_footer(ui, gd);
+    }
+
+    /// The X axis, then each row's Y axis value and cells.
+    fn map_cells(&mut self, ui: &mut Ui, gd: &Grid, cur_si: usize) {
+        let size = cell_metrics(ui.ctx(), gd).into();
+        // a click below selects from the next frame on
+        let selection = self.sel.get(&gd.ti).copied();
+        let grid = ui.make_persistent_id((
+            "map_edit",
+            ui.ctx().viewport_id(),
+            gd.ti,
+            gd.ecu_addr,
+            gd.from_ram,
+            cur_si,
+        ));
+        ui.weak("");
+        for x in 0..gd.sizex {
+            self.axis_cell(ui, gd, grid.with(("x", x)), (true, x), size);
+        }
+        ui.end_row();
+        for y in 0..gd.sizey {
+            self.axis_cell(ui, gd, grid.with(("y", y)), (false, y), size);
+            for x in 0..gd.sizex {
+                let selected = selection.is_some_and(|(y0, x0, y1, x1)| {
+                    (y0..=y1).contains(&y) && (x0..=x1).contains(&x)
+                });
+                self.map_cell(ui, gd, grid.with((y, x)), (y, x), size, selected);
+            }
+            ui.end_row();
+        }
+    }
+
+    fn axis_cell(
+        &mut self,
+        ui: &mut Ui,
+        gd: &Grid,
+        id: egui::Id,
+        (is_x, i): (bool, usize),
+        size: [f32; 2],
+    ) {
+        let axis = if is_x { &gd.x_txt } else { &gd.y_txt };
+        let value = axis.get(i).map_or("", String::as_str);
+        let (_, commit) = map_field(ui, id, value, size, |te| te);
+        if let Some(txt) = commit {
+            self.commit_axis(gd.ti, is_x, i, &txt);
+        }
+    }
+
+    fn map_cell(
+        &mut self,
+        ui: &mut Ui,
+        gd: &Grid,
+        id: egui::Id,
+        (y, x): (usize, usize),
+        size: [f32; 2],
+        selected: bool,
+    ) {
+        let i = y * gd.sizex + x;
+        let value = gd.cell_txt.get(i).map_or("", String::as_str);
+        let edited = gd.cell_edited.get(i).copied().unwrap_or(false);
+        let heat = gd.heat(i);
+        let traced = self.tracing && self.trace_cells.get(&gd.ti) == Some(&(y, x));
+        let stroke = if selected {
+            Stroke::new(1.6, theme::ACCENT)
+        } else if traced {
+            Stroke::new(1.6, theme::GOOD)
+        } else {
+            Stroke::NONE
+        };
+        // fill via the TextEdit's own frame: a wrapping egui::Frame gets
+        // covered by TextEdit's default rounded background
+        // (text_edit_bg_color), which hid the heat fill down to 4 corner pixels
+        let frame = egui::Frame::new()
+            .fill(heat.unwrap_or(theme::SIDE))
+            .corner_radius(2.0)
+            .inner_margin(0.0)
+            .stroke(stroke);
+        let (re, commit) = map_field(ui, id, value, size, |te| {
+            let te = te.frame(frame);
+            if edited {
+                te.text_color(theme::WARN)
+            } else if let Some(fill) = heat {
+                te.text_color(heat_text(fill))
+            } else {
+                te
+            }
+        });
+        // a click also focuses the editor, so typing over the value still
+        // works as before
+        if re.clicked() {
+            self.select_cell(gd.ti, (y, x), ui.input(|i| i.modifiers.shift));
+        }
+        if let Some(txt) = commit {
+            self.commit_cell(gd, y, x, &txt);
+        }
+    }
+
+    /// Select one cell or, to `extend`, the area from the last cell selected
+    /// on its own.
+    fn select_cell(&mut self, ti: usize, (y, x): (usize, usize), extend: bool) {
+        let anchor = self.sel_anchor.get(&ti).copied().filter(|_| extend);
+        let (ay, ax) = anchor.unwrap_or((y, x));
+        self.sel_anchor.insert(ti, (ay, ax));
+        self.sel
+            .insert(ti, (ay.min(y), ax.min(x), ay.max(y), ax.max(x)));
     }
 
     /// commit one edited grid cell — routes to the grid's current source:

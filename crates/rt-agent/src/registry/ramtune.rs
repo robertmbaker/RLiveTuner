@@ -5,13 +5,15 @@
 //! load (register+allocate) -> enable; enable of an unallocated
 //! table is rejected there with an explicit reason.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use rt_comms::worker::WorkerCommand;
 use rt_core::snapshot::{RamTableStatus, RamTuneSnapshot};
 
 use super::rom::{ecu_cell_addr, rom_table};
-use crate::hub::Session;
+use crate::hub::{RomState, Session};
 
 pub(super) fn tune_state(s: &Session) -> Result<Value, String> {
     let st = s.worker.status.load_full();
@@ -291,6 +293,46 @@ pub(super) fn copy_ram_table_to_rom(s: &Session, args: &Value) -> Result<Value, 
     )
 }
 
+/// The internal ID the ECU must report to match the open ROM: its 24-bit ECU
+/// address and bytes. The error says why the definition has none.
+fn open_rom_id(rs: &RomState) -> Result<(u32, Vec<u8>), &'static str> {
+    let rd = &rs.store.roms[rs.rom_def_idx];
+    let (Some(addr), Some(id)) = (rd.id_addr, rd.id_string.as_deref()) else {
+        return Err("open ROM definition has no internal ID address/string");
+    };
+    if id.is_empty() {
+        return Err("open ROM definition has empty internal ID");
+    }
+    Ok(((rs.doc.origin + addr) & 0x00FF_FFFF, id.as_bytes().to_vec()))
+}
+
+/// The open ROM's tables that have a slot in the ECU's RAM window, with their
+/// ECU addresses and ROM bytes.
+fn tables_in_ram(rs: &RomState, snap: &RamTuneSnapshot) -> Vec<(String, u32, Vec<u8>)> {
+    let wanted: HashSet<u32> = snap
+        .tables
+        .iter()
+        .filter(|t| t.allocated)
+        .map(|t| t.rom_addr)
+        .collect();
+    let mut matched = HashSet::new();
+    let mut out = Vec::new();
+    for t in &rs.store.roms[rs.rom_def_idx].tables {
+        let Some(addr) = t.addr.filter(|_| t.complete() && t.fits(&rs.doc)) else {
+            continue;
+        };
+        let ecu_addr = (rs.doc.origin + addr) & 0x00FF_FFFF;
+        if !wanted.contains(&ecu_addr) || !matched.insert(ecu_addr) {
+            continue;
+        }
+        let len = t.sizex * t.sizey * t.st.size();
+        if let Some(bytes) = rs.doc.get(addr, len) {
+            out.push((t.name.trim().to_string(), ecu_addr, bytes.to_vec()));
+        }
+    }
+    out
+}
+
 pub(super) fn ramtune_sync(s: &Session) -> Result<Value, String> {
     let st = s.worker.status.load_full();
     if !st.connected {
@@ -298,24 +340,10 @@ pub(super) fn ramtune_sync(s: &Session) -> Result<Value, String> {
     }
     let expected_rom_id = {
         let g = s.rom.lock().unwrap();
-        let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
-        let rd = &rs.store.roms[rs.rom_def_idx];
-        let (Some(id_addr), Some(id_str)) = (rd.id_addr, rd.id_string.as_deref()) else {
-            return Ok(json!({
-                "status": "rom_mismatch",
-                "reason": "open ROM definition has no internal ID address/string",
-            }));
-        };
-        if id_str.is_empty() {
-            return Ok(json!({
-                "status": "rom_mismatch",
-                "reason": "open ROM definition has empty internal ID",
-            }));
+        match open_rom_id(g.as_ref().ok_or("no ROM open (use open_rom)")?) {
+            Ok(id) => id,
+            Err(reason) => return Ok(json!({"status": "rom_mismatch", "reason": reason})),
         }
-        (
-            ((rs.doc.origin + id_addr) & 0x00FF_FFFF),
-            id_str.as_bytes().to_vec(),
-        )
     };
     let (reply, recv) = std::sync::mpsc::channel();
     s.worker
@@ -347,39 +375,13 @@ pub(super) fn ramtune_sync(s: &Session) -> Result<Value, String> {
     if !snap.directory_verified() {
         return Err("RAM-tune directory is not valid; no table definitions adopted".into());
     }
-    let to_register: Vec<(String, u32, Vec<u8>)> = {
+    let to_register = {
         let g = s.rom.lock().unwrap();
         let rs = g.as_ref().ok_or("no ROM open")?;
-        let rd = &rs.store.roms[rs.rom_def_idx];
-        let current_addr = rd.id_addr.map(|a| (rs.doc.origin + a) & 0x00FF_FFFF);
-        if current_addr != Some(expected_rom_id.0)
-            || rd.id_string.as_deref().map(str::as_bytes) != Some(expected_rom_id.1.as_slice())
-        {
+        if open_rom_id(rs) != Ok(expected_rom_id) {
             return Err("open ROM changed during RAM sync; refresh again".into());
         }
-        let wanted: std::collections::HashSet<u32> = snap
-            .tables
-            .iter()
-            .filter(|t| t.allocated)
-            .map(|t| t.rom_addr)
-            .collect();
-        let mut out = Vec::new();
-        let mut matched = std::collections::HashSet::new();
-        for t in &rd.tables {
-            if !(t.complete() && t.fits(&rs.doc)) {
-                continue;
-            }
-            let Some(addr) = t.addr else { continue };
-            let ecu_addr = (rs.doc.origin + addr) & 0x00FF_FFFF;
-            if !wanted.contains(&ecu_addr) || !matched.insert(ecu_addr) {
-                continue;
-            }
-            let len = t.sizex * t.sizey * t.st.size();
-            if let Some(bytes) = rs.doc.get(addr, len) {
-                out.push((t.name.trim().to_string(), ecu_addr, bytes.to_vec()));
-            }
-        }
-        out
+        tables_in_ram(rs, &snap)
     };
     let final_snap = if to_register.is_empty() {
         snap

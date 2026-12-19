@@ -29,13 +29,7 @@ pub(super) fn list_logcfg_params(s: &Session, args: &Value) -> Result<Value, Str
         if p.depends && !inc_calc {
             continue;
         }
-        if !p.ecu_addresses.is_empty()
-            && (ecu_lower.is_empty()
-                || !p
-                    .ecu_addresses
-                    .iter()
-                    .any(|b| b.ecu_ids.iter().any(|i| i == &ecu_lower)))
-        {
+        if p.address_for(&ecu_lower).is_none() {
             continue;
         }
         if !filt.is_empty()

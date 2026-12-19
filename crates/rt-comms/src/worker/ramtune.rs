@@ -150,97 +150,40 @@ pub(super) fn ramtune_handle(
     if !st.connected {
         return;
     }
-    if !matches!(op, RtOp::Init | RtOp::Probe) {
+    let refresh = matches!(op, RtOp::Init | RtOp::Probe);
+    if !refresh {
         // whatever fails below is reported again; an old failure is not
         rt.last_error = None;
     }
     rt.probed = true;
     rt.connection_epoch = st.connection_epoch;
 
-    if !matches!(op, RtOp::Init | RtOp::Probe)
-        && lt.as_ref().is_some_and(MerpModLiveTune::needs_pull)
-    {
+    if !refresh && lt.as_ref().is_some_and(MerpModLiveTune::needs_pull) {
         rt.last_error = Some("previous push could not be verified; refresh the RAM-tune window before editing or activating".into());
         return;
     }
 
-    // probe (first use) or refresh (RamTuneInit / RamTuneProbe) the ECU window
-    let need_pull = !rt.supported
-        || lt
-            .as_ref()
-            .is_none_or(|l| !l.state().contains(LiveTuneState::INITIALIZED))
-        || matches!(op, RtOp::Init | RtOp::Probe);
-    if need_pull {
-        let (start, end) = match ramtune_window(client) {
-            Ok(window) => window,
-            Err(e) => {
-                if matches!(op, RtOp::Probe) {
-                    ramtune_invalidate(lt, names, rt, None);
-                    rt.probed = true;
-                    rt.connection_epoch = st.connection_epoch;
-                } else {
-                    ramtune_invalidate(
-                        lt,
-                        names,
-                        rt,
-                        Some(format!("RAM-tune firmware profile: {e}")),
-                    );
-                }
-                return;
-            }
-        };
-        if lt
-            .as_ref()
-            .is_none_or(|l| (l.start_address(), l.end_address()) != (start, end))
-        {
-            *lt = Some(MerpModLiveTune::new(start, end));
-            names.clear();
-        }
-        let l = lt.as_mut().unwrap();
-        let cell = std::cell::RefCell::new(&mut *client);
-        let mut read = |addr: u32, len: usize| -> Result<Vec<u8>> {
-            // A8 (read_addresses) — bench ECU 52125A5007 never answers A0
-            cell.borrow_mut().read_consecutive(addr, len)
-        };
-        match l.pull_directory_first(&mut read) {
-            Ok(()) => {
-                rt.supported = true;
-                rt.last_error = None;
-                rt.pull_seq += 1;
-            }
-            Err(e) => {
-                rt.supported = false;
-                rt.last_error = Some(format!("window pull: {e}"));
-                log::warn!("RAM-tune window unavailable: {e}");
-                ramtune_publish(l, names, rt);
-                return;
-            }
-        }
-    } else if !matches!(op, RtOp::Register { .. }) {
-        // No command runs concurrently on this worker. Verify the running
-        // profile before touching the staged model, not after staging.
-        let l = lt.as_ref().unwrap();
-        let error = match ramtune_window(client) {
-            Ok(window) if window == (l.start_address(), l.end_address()) => None,
-            Ok(_) => Some("RAM-tune profile changed; refresh the window before writing".into()),
-            Err(e) => Some(format!("RAM-tune firmware profile: {e}")),
-        };
-        if error.is_some() {
-            ramtune_invalidate(lt, names, rt, error);
+    let writes = !refresh && !matches!(op, RtOp::Register { .. });
+    let initialized = lt
+        .as_ref()
+        .is_some_and(|l| l.state().contains(LiveTuneState::INITIALIZED));
+    if refresh || !rt.supported || !initialized {
+        if !pull_window(client, lt, names, rt, matches!(op, RtOp::Probe)) {
             return;
         }
+    } else if writes && let Err(e) = check_window(client, lt.as_ref().unwrap()) {
+        ramtune_invalidate(lt, names, rt, Some(e));
+        return;
     }
 
     let l = lt.as_mut().unwrap();
-    if !matches!(op, RtOp::Init | RtOp::Probe | RtOp::Register { .. })
-        && !l.can_write_current_layout()
-    {
+    if writes && !l.can_write_current_layout() {
         rt.last_error = Some("RAM-tune layout is not verified; register definitions for all allocated tables and refresh before writing".into());
         ramtune_publish(l, names, rt);
         return;
     }
-    match op {
-        RtOp::Init | RtOp::Probe => {}
+    let outcome = match op {
+        RtOp::Init | RtOp::Probe => Ok(false),
         RtOp::Register {
             name,
             rom_addr,
@@ -248,89 +191,165 @@ pub(super) fn ramtune_handle(
         } => {
             l.register_table(RamTable::new(rom_addr, rom_bytes));
             names.insert(rom_addr, name);
+            Ok(false)
         }
-        RtOp::Allocate { rom_addr, on } => {
-            let allocated = |l: &MerpModLiveTune| l.rom_addresses().contains(&rom_addr);
-            // livatune silently vetoes (un)allocation of active tables
-            // (merpmod.py veto); surface the reason instead of a no-op
-            if allocated(l) == on {
-                // already there; staging is a toggle and would undo it
-            } else if l.table(rom_addr).is_none() {
-                rt.last_error = Some(format!("table 0x{rom_addr:X} is not registered"));
-            } else if l.table(rom_addr).map(|t| t.is_active()).unwrap_or(false) {
-                rt.last_error = Some(format!(
-                    "table 0x{rom_addr:X} is running from RAM — stop it before releasing its slot"
-                ));
-            } else if let Err(e) = l.stage_allocation(rom_addr) {
-                rt.last_error = Some(format!("stage allocation: {e}"));
-            } else if let Err(e) = ramtune_push(client, l) {
-                rt.last_error = Some(format!("push: {e}"));
-            } else if allocated(l) != on {
-                rt.last_error = Some(format!(
-                    "table 0x{rom_addr:X} does not fit in the remaining RAM-tune window"
-                ));
-            } else {
-                st.security_unlocked = true;
-            }
+        RtOp::Allocate { rom_addr, on } => allocate(client, l, rom_addr, on),
+        RtOp::Activate { rom_addr, on } => activate(client, l, rom_addr, on),
+        RtOp::EditCells { rom_addr, edit } => edit_cells(client, l, rom_addr, edit),
+    };
+    match outcome {
+        Ok(written) => st.security_unlocked |= written,
+        Err(msg) => {
+            log::warn!("ramtune: {msg}");
+            rt.last_error = Some(msg);
         }
-        RtOp::Activate { rom_addr, on } => {
-            // stage_activation silently refuses unallocated tables: the
-            // allocate step can never be skipped, and we say why
-            if l.table(rom_addr).is_some_and(|t| t.is_active() == on)
-                && (!on || l.rom_addresses().contains(&rom_addr))
-            {
-                // already there; staging is a toggle and would undo it
-            } else if l.table(rom_addr).is_none() {
-                rt.last_error = Some(format!("table 0x{rom_addr:X} is not registered"));
-            } else if !l.rom_addresses().contains(&rom_addr) {
-                rt.last_error = Some(format!(
-                    "table 0x{rom_addr:X} has no RAM slot yet — allocate it first"
-                ));
-            } else if let Err(e) = l.stage_activation(rom_addr) {
-                rt.last_error = Some(format!("stage activation: {e}"));
-            } else if let Err(e) = ramtune_push(client, l) {
-                rt.last_error = Some(format!("push: {e}"));
-            } else {
-                st.security_unlocked = true;
-            }
-        }
-        RtOp::EditCells { rom_addr, edit } => {
-            // computed from the CURRENT staged copy (not a stale caller
-            // snapshot): read-modify-write on the bus thread
-            let Some(mut base) = l.table_bytes(rom_addr).map(|b| b.to_vec()) else {
-                rt.last_error = Some(format!("table 0x{rom_addr:X} is not registered"));
-                ramtune_publish(l, names, rt);
-                return;
-            };
-            let edited = edit(&base).and_then(|patches| {
-                for (off, bytes) in patches {
-                    base.get_mut(off..off + bytes.len())
-                        .ok_or_else(|| {
-                            Error::Other("a cell lies past the end of the RAM copy".into())
-                        })?
-                        .copy_from_slice(&bytes);
-                }
-                Ok(())
-            });
-            if let Err(e) = edited {
-                rt.last_error = Some(format!("edit cells: {e}"));
-            } else if let Err(e) = l.set_table_bytes(rom_addr, &base) {
-                rt.last_error = Some(format!("stage bytes: {e}"));
-            } else if let Err(e) = ramtune_push(client, l) {
-                rt.last_error = Some(format!("push: {e}"));
-            } else {
-                st.security_unlocked = true;
-            }
-        }
-    }
-    if let Some(msg) = rt.last_error.as_ref() {
-        log::warn!("ramtune: {msg}");
     }
     ramtune_publish(l, names, rt);
 }
 
+/// Read the ECU's RAM-tune window: on first use, and for RamTuneInit and
+/// RamTuneProbe. False when that failed, with the reason in `rt`.
+fn pull_window(
+    client: &mut SsmCan,
+    lt: &mut Option<MerpModLiveTune>,
+    names: &mut BTreeMap<u32, String>,
+    rt: &mut RamTuneSnapshot,
+    probing: bool,
+) -> bool {
+    let (start, end) = match ramtune_window(client) {
+        Ok(window) => window,
+        Err(e) => {
+            // a probe asks whether the firmware is there: "no" is an answer
+            let error = (!probing).then(|| format!("RAM-tune firmware profile: {e}"));
+            ramtune_invalidate(lt, names, rt, error);
+            rt.probed = true;
+            return false;
+        }
+    };
+    if lt
+        .as_ref()
+        .is_none_or(|l| (l.start_address(), l.end_address()) != (start, end))
+    {
+        *lt = Some(MerpModLiveTune::new(start, end));
+        names.clear();
+    }
+    let l = lt.as_mut().unwrap();
+    // A8 (read_addresses) — bench ECU 52125A5007 never answers A0
+    let mut read = |addr: u32, len: usize| client.read_consecutive(addr, len);
+    match l.pull_directory_first(&mut read) {
+        Ok(()) => {
+            rt.supported = true;
+            rt.last_error = None;
+            rt.pull_seq += 1;
+            true
+        }
+        Err(e) => {
+            rt.supported = false;
+            rt.last_error = Some(format!("window pull: {e}"));
+            log::warn!("RAM-tune window unavailable: {e}");
+            ramtune_publish(l, names, rt);
+            false
+        }
+    }
+}
+
+/// Check that the ECU still runs the profile `l` was read from. No command
+/// runs concurrently on this worker, so this goes before the staged model is
+/// touched, not after staging.
+fn check_window(client: &mut SsmCan, l: &MerpModLiveTune) -> std::result::Result<(), String> {
+    match ramtune_window(client) {
+        Ok(window) if window == (l.start_address(), l.end_address()) => Ok(()),
+        Ok(_) => Err("RAM-tune profile changed; refresh the window before writing".into()),
+        Err(e) => Err(format!("RAM-tune firmware profile: {e}")),
+    }
+}
+
+/// What an operation did: whether it wrote to the ECU, or why it failed.
+type Outcome = std::result::Result<bool, String>;
+
+fn not_registered(rom_addr: u32) -> String {
+    format!("table 0x{rom_addr:X} is not registered")
+}
+
+/// Give a table a slot in the RAM window, or release it.
+fn allocate(client: &mut SsmCan, l: &mut MerpModLiveTune, rom_addr: u32, on: bool) -> Outcome {
+    let allocated = |l: &MerpModLiveTune| l.rom_addresses().contains(&rom_addr);
+    if allocated(l) == on {
+        // already there; staging is a toggle and would undo it
+        return Ok(false);
+    }
+    let table = l.table(rom_addr).ok_or_else(|| not_registered(rom_addr))?;
+    // livatune silently vetoes (un)allocation of active tables
+    // (merpmod.py veto); surface the reason instead of a no-op
+    if table.is_active() {
+        return Err(format!(
+            "table 0x{rom_addr:X} is running from RAM — stop it before releasing its slot"
+        ));
+    }
+    l.stage_allocation(rom_addr)
+        .map_err(|e| format!("stage allocation: {e}"))?;
+    push(client, l)?;
+    if allocated(l) != on {
+        return Err(format!(
+            "table 0x{rom_addr:X} does not fit in the remaining RAM-tune window"
+        ));
+    }
+    Ok(true)
+}
+
+/// Make the ECU run a table from RAM, or from ROM again.
+fn activate(client: &mut SsmCan, l: &mut MerpModLiveTune, rom_addr: u32, on: bool) -> Outcome {
+    let allocated = l.rom_addresses().contains(&rom_addr);
+    let table = l.table(rom_addr).ok_or_else(|| not_registered(rom_addr))?;
+    if table.is_active() == on && (!on || allocated) {
+        // already there; staging is a toggle and would undo it
+        return Ok(false);
+    }
+    // stage_activation silently refuses unallocated tables: the
+    // allocate step can never be skipped, and we say why
+    if !allocated {
+        return Err(format!(
+            "table 0x{rom_addr:X} has no RAM slot yet — allocate it first"
+        ));
+    }
+    l.stage_activation(rom_addr)
+        .map_err(|e| format!("stage activation: {e}"))?;
+    push(client, l)
+}
+
+/// Change cells in a table's RAM copy.
+fn edit_cells(
+    client: &mut SsmCan,
+    l: &mut MerpModLiveTune,
+    rom_addr: u32,
+    edit: CellEdit,
+) -> Outcome {
+    // computed from the CURRENT staged copy (not a stale caller
+    // snapshot): read-modify-write on the bus thread
+    let mut bytes = l
+        .table_bytes(rom_addr)
+        .ok_or_else(|| not_registered(rom_addr))?
+        .to_vec();
+    let patches = edit(&bytes).map_err(|e| format!("edit cells: {e}"))?;
+    for (off, patch) in patches {
+        bytes
+            .get_mut(off..off + patch.len())
+            .ok_or("edit cells: a cell lies past the end of the RAM copy")?
+            .copy_from_slice(&patch);
+    }
+    l.set_table_bytes(rom_addr, &bytes)
+        .map_err(|e| format!("stage bytes: {e}"))?;
+    push(client, l)
+}
+
+fn push(client: &mut SsmCan, l: &mut MerpModLiveTune) -> Outcome {
+    ramtune_push(client, l)
+        .map(|_| true)
+        .map_err(|e| format!("push: {e}"))
+}
+
 /// Push staged RAM-table changes, with firmware-qualified A8 batching.
-pub(super) fn ramtune_push(client: &mut SsmCan, l: &mut MerpModLiveTune) -> Result<usize> {
+fn ramtune_push(client: &mut SsmCan, l: &mut MerpModLiveTune) -> Result<usize> {
     let cell = std::cell::RefCell::new(&mut *client);
     let mut write =
         |addr: u32, data: &[u8]| -> Result<()> { write_ram(&mut cell.borrow_mut(), addr, data) };

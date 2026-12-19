@@ -98,6 +98,107 @@ impl ComparePanel {
         };
     }
 
+    /// Pick up a finished comparison.
+    fn poll(&mut self) {
+        use crossbeam_channel::TryRecvError;
+        let Some(rx) = &self.rx else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("comparison worker exited without a result".into())
+            }
+        };
+        self.output = Some(result);
+        self.rx = None;
+    }
+
+    /// What to compare. True when the user starts it.
+    fn form(
+        &mut self,
+        ui: &mut Ui,
+        selection: Option<&(String, usize)>,
+        have_rom: bool,
+        connected: bool,
+    ) -> bool {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.ecu, false, "ROM revisions / definitions");
+            ui.selectable_value(&mut self.ecu, true, "Open ROM vs ECU flash");
+        });
+        if self.ecu {
+            ui.label(
+                "Read-only A8 check of the chosen span, not a flash operation. A match does not \
+                 verify the entire ROM.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.byte_range, false, "Table (cells + axes)");
+                ui.selectable_value(&mut self.byte_range, true, "Byte span");
+            });
+            if self.byte_range {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("File offset");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.offset)
+                            .hint_text("e.g. 0x2000")
+                            .desired_width(115.0),
+                    );
+                    ui.label("Length (1–4096 bytes)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.length)
+                            .hint_text("e.g. 8")
+                            .desired_width(70.0),
+                    );
+                });
+            }
+            if !have_rom || !connected {
+                ui.label("Open a ROM and connect the ECU to run a flash comparison.");
+            }
+        } else {
+            self.before.draw(ui, "Before", "Opened baseline");
+            self.after
+                .draw(ui, "After", "Current open ROM (including edits)");
+        }
+        if !self.ecu || !self.byte_range {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Exact table name");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.table)
+                        .hint_text(if self.ecu {
+                            "Required"
+                        } else {
+                            "Blank = summary only"
+                        })
+                        .desired_width(260.0),
+                );
+                if ui
+                    .add_enabled(
+                        selection.is_some(),
+                        egui::Button::new("Use Editor selection"),
+                    )
+                    .clicked()
+                    && let Some((name, scale)) = selection
+                {
+                    self.table.clone_from(name);
+                    self.scale = *scale;
+                }
+                ui.label("Scale index");
+                ui.add(
+                    egui::DragValue::new(&mut self.scale)
+                        .range(0..=99)
+                        .speed(0.1),
+                );
+            });
+        }
+        let (enabled, label) = if self.ecu {
+            (have_rom && connected, "Read and compare flash")
+        } else {
+            (true, "Compare revisions")
+        };
+        ui.add_enabled(enabled, egui::Button::new(label)).clicked()
+    }
+
     fn start(&mut self, session: Arc<Session>, ctx: &Context, defs: &str) {
         let table = self.table.trim();
         let mut args = json!({"scale_idx":self.scale});
@@ -178,23 +279,11 @@ impl RtApp {
         if !self.rom_compare.open {
             return;
         }
-        let active_table = self.selected_comparison_table();
+        let selection = self.selected_comparison_table();
         let connected = self.session.worker.status.load().connected;
         let have_rom = self.session.rom.lock().unwrap().is_some();
         let p = &mut self.rom_compare;
-        if let Some(rx) = &p.rx {
-            match rx.try_recv() {
-                Ok(r) => {
-                    p.output = Some(r);
-                    p.rx = None;
-                }
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    p.output = Some(Err("comparison worker exited without a result".into()));
-                    p.rx = None;
-                }
-                Err(crossbeam_channel::TryRecvError::Empty) => {}
-            }
-        }
+        p.poll();
         let mut open = p.open;
         egui::Window::new("ROM comparison")
             .pivot(egui::Align2::CENTER_CENTER)
@@ -204,60 +293,39 @@ impl RtApp {
             .vscroll(true)
             .show(ctx, |ui| {
                 let busy = p.rx.is_some();
-                let mut run = false;
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut p.ecu, false, "ROM revisions / definitions");
-                        ui.selectable_value(&mut p.ecu, true, "Open ROM vs ECU flash");
-                    });
-                    if p.ecu {
-                        ui.label("Read-only A8 check of the chosen span, not a flash operation. A match does not verify the entire ROM.");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut p.byte_range, false, "Table (cells + axes)");
-                            ui.selectable_value(&mut p.byte_range, true, "Byte span");
-                        });
-                        if p.byte_range {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("File offset");
-                                ui.add(egui::TextEdit::singleline(&mut p.offset).hint_text("e.g. 0x2000").desired_width(115.0));
-                                ui.label("Length (1–4096 bytes)");
-                                ui.add(egui::TextEdit::singleline(&mut p.length).hint_text("e.g. 8").desired_width(70.0));
-                            });
-                        }
-                        if !have_rom || !connected { ui.label("Open a ROM and connect the ECU to run a flash comparison."); }
-                    } else {
-                        p.before.draw(ui, "Before", "Opened baseline");
-                        p.after.draw(ui, "After", "Current open ROM (including edits)");
+                let run = ui
+                    .add_enabled_ui(!busy, |ui| {
+                        p.form(ui, selection.as_ref(), have_rom, connected)
+                    })
+                    .inner;
+                if busy {
+                    ui.spinner();
+                    ui.label("Comparing…");
+                }
+                if run {
+                    p.start(self.session.clone(), ctx, &self.defs_path_text);
+                }
+                let Some(output) = &p.output else {
+                    return;
+                };
+                ui.separator();
+                let table = match output {
+                    Err(e) => {
+                        ui.colored_label(theme::BAD, e);
+                        None
                     }
-                    if !p.ecu || !p.byte_range {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Exact table name");
-                            ui.add(egui::TextEdit::singleline(&mut p.table).hint_text(if p.ecu { "Required" } else { "Blank = summary only" }).desired_width(260.0));
-                            if ui.add_enabled(active_table.is_some(), egui::Button::new("Use Editor selection")).clicked()
-                                && let Some((name, scale)) = &active_table { p.table.clone_from(name); p.scale = *scale; }
-                            ui.label("Scale index");
-                            ui.add(egui::DragValue::new(&mut p.scale).range(0..=99).speed(0.1));
-                        });
+                    Ok(v) if v["bytes_compared"].is_number() => {
+                        flash_result(ui, v);
+                        None
                     }
-                    let enabled = !p.ecu || (have_rom && connected);
-                    run = ui.add_enabled(enabled, egui::Button::new(if p.ecu { "Read and compare flash" } else { "Compare revisions" })).clicked();
-                });
-                if busy { ui.spinner(); ui.label("Comparing…"); }
-                if run { p.start(self.session.clone(), ctx, &self.defs_path_text); }
-                if let Some(output) = &p.output {
-                    ui.separator();
-                    match output {
-                        Err(e) => { ui.colored_label(theme::BAD, e); }
-                        Ok(v) if v["bytes_compared"].is_number() => flash_result(ui, v),
-                        Ok(v) => {
-                            if let Some(table) = revision_result(ui, v)
-                                && !busy {
-                                    p.table = table;
-                                    p.ecu = false;
-                                    p.start(self.session.clone(), ctx, &self.defs_path_text);
-                                }
-                        }
-                    }
+                    Ok(v) => revision_result(ui, v),
+                };
+                if let Some(table) = table
+                    && !busy
+                {
+                    p.table = table;
+                    p.ecu = false;
+                    p.start(self.session.clone(), ctx, &self.defs_path_text);
                 }
             });
         p.open = open;

@@ -828,151 +828,176 @@ fn scan_rom_headers_file(path: &Path) -> Vec<RomHeaderMeta> {
     reader.config_mut().trim_text(true);
     reader.config_mut().check_end_names = false;
 
-    let mut out: Vec<RomHeaderMeta> = Vec::new();
-    let mut file_includes: Vec<String> = Vec::new();
-    let mut root_is_single_rom = false;
-    let mut saw_root = false;
-    let mut in_rom = false;
-    let mut in_romid = false;
-    let mut romid_done = false;
-    let mut cur_tag: Option<&'static str> = None;
-    let mut cur_xmlid = String::new();
-    let mut cur_base: Option<String> = None;
-    let mut cur_id_addr: Option<u32> = None;
-    let mut cur_id_string: Option<String> = None;
-    let mut skip_depth: usize = 0;
-
+    let mut scan = HeaderScan::new(path);
     let mut buf = Vec::with_capacity(256);
     loop {
         buf.clear();
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let local = e.local_name();
-                let name: &str = local.as_ref();
-                if skip_depth > 0 {
-                    skip_depth += 1;
-                    continue;
-                }
-                if !saw_root {
-                    saw_root = true;
-                    if name == "rom" {
-                        root_is_single_rom = true;
-                    }
-                }
-                if name == "table" || name == "scaling" {
-                    // For single-<rom> files, once <romid> is finished we have
-                    // all header metadata (and any leading <include> tags).
-                    if root_is_single_rom && romid_done {
-                        break;
-                    }
-                    skip_depth = 1;
-                    continue;
-                }
-                if name == "rom" {
-                    in_rom = true;
-                    in_romid = false;
-                    romid_done = false;
-                    cur_xmlid.clear();
-                    cur_base = None;
-                    cur_id_addr = None;
-                    cur_id_string = None;
-                    #[allow(deprecated)]
-                    for a in e.attributes().with_checks(false).flatten() {
-                        let k = a.key.local_name();
-                        if k.as_ref() == "xmlid" {
-                            if let Ok(v) = a.unescape_value() {
-                                cur_xmlid = v.trim().to_string();
-                            }
-                        } else if k.as_ref() == "base"
-                            && let Ok(v) = a.unescape_value()
-                        {
-                            cur_base = Some(v.trim().to_string());
-                        }
-                    }
-                } else if in_rom && name == "romid" {
-                    in_romid = true;
-                } else if name == "include" {
-                    cur_tag = Some("include");
-                } else if in_romid && name == "xmlid" {
-                    cur_tag = Some("xmlid");
-                } else if in_romid && name == "internalidaddress" {
-                    cur_tag = Some("internalidaddress");
-                } else if in_romid && name == "internalidstring" {
-                    cur_tag = Some("internalidstring");
-                }
-            }
-            Ok(Event::Empty(e)) => {
-                if skip_depth > 0 {
-                    continue;
-                }
-                let local = e.local_name();
-                if !saw_root {
-                    saw_root = true;
-                }
-                if (local.as_ref() == "table" || local.as_ref() == "scaling")
-                    && root_is_single_rom
-                    && romid_done
-                {
+                if scan.header_ends_at(e.local_name().as_ref()) {
                     break;
                 }
+                scan.start(&e);
             }
-            Ok(Event::Text(t)) => {
-                if skip_depth > 0 {
-                    continue;
+            Ok(Event::Empty(e)) => {
+                if scan.header_ends_at(e.local_name().as_ref()) {
+                    break;
                 }
-                if let Some(tag) = cur_tag {
-                    let txt = t.as_ref().trim().to_string();
-                    if !txt.is_empty() {
-                        match tag {
-                            "include" => file_includes.push(txt),
-                            "xmlid" if cur_xmlid.is_empty() => cur_xmlid = txt,
-                            "internalidaddress" => cur_id_addr = parse_hex_u32(&txt),
-                            "internalidstring" => cur_id_string = Some(txt),
-                            _ => {}
-                        }
-                    }
-                }
+                // an empty root holds no definition
+                scan.single_rom.get_or_insert(false);
             }
-            Ok(Event::End(e)) => {
-                if skip_depth > 0 {
-                    skip_depth -= 1;
-                    continue;
-                }
-                let local = e.local_name();
-                let name: &str = local.as_ref();
-                cur_tag = None;
-                if name == "romid" && in_romid {
-                    in_romid = false;
-                    romid_done = true;
-                } else if name == "rom" && in_rom {
-                    in_rom = false;
-                    if !cur_xmlid.is_empty() {
-                        out.push(RomHeaderMeta {
-                            path: path.to_path_buf(),
-                            xmlid: std::mem::take(&mut cur_xmlid),
-                            base_attr: cur_base.take(),
-                            include_names: file_includes.clone(),
-                            id_addr: cur_id_addr.take(),
-                            id_string: cur_id_string.take(),
-                        });
-                    }
-                }
-            }
+            Ok(Event::Text(t)) => scan.text(t.as_ref().trim()),
+            Ok(Event::End(e)) => scan.end(e.local_name().as_ref()),
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
     }
-    if in_rom && !cur_xmlid.is_empty() {
-        out.push(RomHeaderMeta {
-            path: path.to_path_buf(),
-            xmlid: cur_xmlid,
-            base_attr: cur_base,
-            include_names: file_includes,
-            id_addr: cur_id_addr,
-            id_string: cur_id_string,
-        });
+    scan.finish_rom();
+    scan.found
+}
+
+/// The header tag whose text is being read.
+#[derive(Clone, Copy)]
+enum HeaderTag {
+    Include,
+    XmlId,
+    IdAddress,
+    IdString,
+}
+
+/// Progress of [`scan_rom_headers_file`] through one file.
+struct HeaderScan<'a> {
+    path: &'a Path,
+    found: Vec<RomHeaderMeta>,
+    /// Every `<include>` read so far: they count for the whole file.
+    includes: Vec<String>,
+    /// The root tag is `<rom>`, so the file holds one definition. None until
+    /// the root is read.
+    single_rom: Option<bool>,
+    /// The open `<rom>`.
+    rom: Option<RomHeaderMeta>,
+    in_romid: bool,
+    romid_done: bool,
+    tag: Option<HeaderTag>,
+    /// Open tags inside a `<table>` or `<scaling>` being skipped.
+    skip_depth: usize,
+}
+
+impl<'a> HeaderScan<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            found: Vec::new(),
+            includes: Vec::new(),
+            single_rom: None,
+            rom: None,
+            in_romid: false,
+            romid_done: false,
+            tag: None,
+            skip_depth: 0,
+        }
     }
-    out
+
+    /// `<table>` and `<scaling>` hold no header data.
+    fn is_body(name: &str) -> bool {
+        matches!(name, "table" | "scaling")
+    }
+
+    /// Whether nothing after this opening tag can matter: in a file with one
+    /// `<rom>`, the first table or scaling after `</romid>` (which any leading
+    /// `<include>` tags precede too).
+    fn header_ends_at(&self, name: &str) -> bool {
+        self.skip_depth == 0
+            && Self::is_body(name)
+            && self.single_rom == Some(true)
+            && self.romid_done
+    }
+
+    fn start(&mut self, e: &quick_xml::events::BytesStart) {
+        if self.skip_depth > 0 {
+            self.skip_depth += 1;
+            return;
+        }
+        let local = e.local_name();
+        let name: &str = local.as_ref();
+        self.single_rom.get_or_insert(name == "rom");
+        match name {
+            _ if Self::is_body(name) => self.skip_depth = 1,
+            "rom" => self.start_rom(e),
+            "romid" if self.rom.is_some() => self.in_romid = true,
+            "include" => self.tag = Some(HeaderTag::Include),
+            "xmlid" if self.in_romid => self.tag = Some(HeaderTag::XmlId),
+            "internalidaddress" if self.in_romid => self.tag = Some(HeaderTag::IdAddress),
+            "internalidstring" if self.in_romid => self.tag = Some(HeaderTag::IdString),
+            _ => {}
+        }
+    }
+
+    /// Older files carry the id as attributes: `<rom file=... xmlid=...>`.
+    fn start_rom(&mut self, e: &quick_xml::events::BytesStart) {
+        let mut rom = RomHeaderMeta {
+            path: self.path.to_path_buf(),
+            xmlid: String::new(),
+            base_attr: None,
+            include_names: Vec::new(),
+            id_addr: None,
+            id_string: None,
+        };
+        #[allow(deprecated)]
+        for a in e.attributes().with_checks(false).flatten() {
+            let Ok(v) = a.unescape_value() else {
+                continue;
+            };
+            match a.key.local_name().as_ref() {
+                "xmlid" => rom.xmlid = v.trim().to_string(),
+                "base" => rom.base_attr = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+        self.rom = Some(rom);
+        self.in_romid = false;
+        self.romid_done = false;
+    }
+
+    fn text(&mut self, text: &str) {
+        let Some(tag) = self
+            .tag
+            .filter(|_| self.skip_depth == 0 && !text.is_empty())
+        else {
+            return;
+        };
+        match (tag, &mut self.rom) {
+            (HeaderTag::Include, _) => self.includes.push(text.to_string()),
+            (HeaderTag::XmlId, Some(rom)) if rom.xmlid.is_empty() => rom.xmlid = text.to_string(),
+            (HeaderTag::IdAddress, Some(rom)) => rom.id_addr = parse_hex_u32(text),
+            (HeaderTag::IdString, Some(rom)) => rom.id_string = Some(text.to_string()),
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, name: &str) {
+        if self.skip_depth > 0 {
+            self.skip_depth -= 1;
+            return;
+        }
+        self.tag = None;
+        if name == "romid" && self.in_romid {
+            self.in_romid = false;
+            self.romid_done = true;
+        } else if name == "rom" {
+            self.finish_rom();
+        }
+    }
+
+    /// Keep the open `<rom>`, if it has an id.
+    fn finish_rom(&mut self) {
+        if let Some(rom) = self.rom.take().filter(|r| !r.xmlid.is_empty()) {
+            self.found.push(RomHeaderMeta {
+                include_names: self.includes.clone(),
+                ..rom
+            });
+        }
+    }
 }
 
 fn collect_xml_files(path: &Path) -> Vec<PathBuf> {
@@ -1170,63 +1195,7 @@ fn merge_blocks(
             }
         }
         let mut tables = merge.map;
-        for t in tables.iter_mut() {
-            if t.scalings.is_empty() {
-                t.scalings.push(Scaling::passthrough("Default"));
-            }
-            // RomRaider 2D tables carry only sizex; treat them as one row
-            if t.kind == Kind::D2 && t.sizey == 0 {
-                t.sizey = 1;
-            }
-            // Most base defs never spell out axis addresses — they are
-            // implied by the table address.
-            let declared_axis = t.x.is_some() || t.y.is_some();
-            // 1D scalar with no axis nodes and no elements: single value.
-            // Some defs mislabel these type="3D"; with no axes it's a lie
-            if !declared_axis && (t.sizex == 0 || t.sizey == 0) {
-                t.sizex = t.sizex.max(1);
-                t.sizey = 1;
-                t.kind = Kind::D2;
-            }
-            // vertical D2 list: only a Y axis declared -> one column
-            if t.kind == Kind::D2 && t.sizex == 0 && t.sizey > 0 {
-                t.sizex = 1;
-            }
-            if let (Some(a), true) = (t.addr, declared_axis && t.sizex > 0 && t.sizey > 0) {
-                // ECUFlash physical layout: [X axis][Y axis][cells] — the
-                // axis arrays sit immediately BEFORE the table address, so
-                // missing axis addresses anchor backwards from it
-                if t.kind == Kind::D3 || (t.x.is_some() && t.y.is_some()) {
-                    let xbytes =
-                        (t.sizex * t.x.as_ref().map(|ax| ax.st).unwrap_or(ST::F32).size()) as u32;
-                    let ybytes =
-                        (t.sizey * t.y.as_ref().map(|ax| ax.st).unwrap_or(ST::F32).size()) as u32;
-                    if let Some(y) = t.y.as_mut().filter(|ax| ax.addr.is_none())
-                        && a > ybytes
-                    {
-                        y.addr = Some(a - ybytes);
-                    }
-                    if let Some(x) = t.x.as_mut().filter(|ax| ax.addr.is_none()) {
-                        let y0 = t.y.as_ref().and_then(|ax| ax.addr);
-                        match y0 {
-                            Some(y0) if y0 >= xbytes => x.addr = Some(y0 - xbytes),
-                            _ if a > xbytes + ybytes => x.addr = Some(a - xbytes - ybytes),
-                            _ => {}
-                        }
-                    }
-                } else {
-                    // single-row / vertical list: one axis array directly
-                    // before the cells
-                    let n = if t.x.is_some() { t.sizex } else { t.sizey };
-                    if let Some(ax) = t.x.as_mut().or(t.y.as_mut()).filter(|ax| ax.addr.is_none()) {
-                        let bytes = (n * ax.st.size()) as u32;
-                        if a > bytes {
-                            ax.addr = Some(a - bytes);
-                        }
-                    }
-                }
-            }
-        }
+        tables.iter_mut().for_each(finish_table);
         tables.sort_by(|a, b| (&a.category, &a.name).cmp(&(&b.category, &b.name)));
         roms.push(RomDef {
             xmlid: blocks[bi].xmlid.clone(),
@@ -1235,25 +1204,93 @@ fn merge_blocks(
             tables,
         });
     }
-    // same xmlid defined in more than one file (base defs + overlay): keep
-    // the most-complete merge, the other is dominated
-    {
-        let mut keep: Vec<RomDef> = Vec::new();
-        let mut at: HashMap<String, usize> = HashMap::new();
-        for r in roms.drain(..) {
-            match at.get(&r.xmlid) {
-                Some(&i) if keep[i].tables.len() > r.tables.len() => {}
-                Some(&i) => keep[i] = r,
-                None => {
-                    at.insert(r.xmlid.clone(), keep.len());
-                    keep.push(r);
-                }
-            }
-        }
-        roms = keep;
-    }
+    let mut roms = keep_most_complete(roms);
     roms.sort_by(|a, b| a.xmlid.cmp(&b.xmlid));
     roms
+}
+
+/// The same xmlid can be defined in more than one file (base defs + overlay):
+/// keep the one with the most tables, the later on a tie. The others are
+/// dominated by it.
+fn keep_most_complete(roms: Vec<RomDef>) -> Vec<RomDef> {
+    let mut keep: Vec<RomDef> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for r in roms {
+        match at.get(&r.xmlid) {
+            Some(&i) if keep[i].tables.len() > r.tables.len() => {}
+            Some(&i) => keep[i] = r,
+            None => {
+                at.insert(r.xmlid.clone(), keep.len());
+                keep.push(r);
+            }
+        }
+    }
+    keep
+}
+
+/// Fill in what the merged definitions leave out: the scaling, the dimensions
+/// of scalars and lists, and the axis addresses.
+fn finish_table(t: &mut TableDef) {
+    if t.scalings.is_empty() {
+        t.scalings.push(Scaling::passthrough("Default"));
+    }
+    // RomRaider 2D tables carry only sizex; treat them as one row
+    if t.kind == Kind::D2 && t.sizey == 0 {
+        t.sizey = 1;
+    }
+    let declared_axis = t.x.is_some() || t.y.is_some();
+    // 1D scalar with no axis nodes and no elements: single value.
+    // Some defs mislabel these type="3D"; with no axes it's a lie
+    if !declared_axis && (t.sizex == 0 || t.sizey == 0) {
+        t.sizex = t.sizex.max(1);
+        t.sizey = 1;
+        t.kind = Kind::D2;
+    }
+    // vertical D2 list: only a Y axis declared -> one column
+    if t.kind == Kind::D2 && t.sizex == 0 && t.sizey > 0 {
+        t.sizex = 1;
+    }
+    if let Some(addr) = t
+        .addr
+        .filter(|_| declared_axis && t.sizex > 0 && t.sizey > 0)
+    {
+        infer_axis_addresses(t, addr);
+    }
+}
+
+/// Most base defs never spell out axis addresses; the table address implies
+/// them. ECUFlash physical layout: [X axis][Y axis][cells], so the axis arrays
+/// sit immediately BEFORE the table address and missing axis addresses anchor
+/// backwards from it.
+fn infer_axis_addresses(t: &mut TableDef, addr: u32) {
+    if t.kind == Kind::D3 || (t.x.is_some() && t.y.is_some()) {
+        let bytes = |ax: &Option<AxisDef>, n: usize| {
+            (n * ax.as_ref().map_or(ST::F32, |ax| ax.st).size()) as u32
+        };
+        let xbytes = bytes(&t.x, t.sizex);
+        let ybytes = bytes(&t.y, t.sizey);
+        if let Some(y) = t.y.as_mut().filter(|ax| ax.addr.is_none())
+            && addr > ybytes
+        {
+            y.addr = Some(addr - ybytes);
+        }
+        if let Some(x) = t.x.as_mut().filter(|ax| ax.addr.is_none()) {
+            match t.y.as_ref().and_then(|ax| ax.addr) {
+                Some(y0) if y0 >= xbytes => x.addr = Some(y0 - xbytes),
+                _ if addr > xbytes + ybytes => x.addr = Some(addr - xbytes - ybytes),
+                _ => {}
+            }
+        }
+        return;
+    }
+    // single-row / vertical list: one axis array directly before the cells
+    let n = if t.x.is_some() { t.sizex } else { t.sizey };
+    if let Some(ax) = t.x.as_mut().or(t.y.as_mut()).filter(|ax| ax.addr.is_none()) {
+        let bytes = (n * ax.st.size()) as u32;
+        if addr > bytes {
+            ax.addr = Some(addr - bytes);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1263,8 +1300,10 @@ struct Merge {
     /// named scaling registry from top-level <scaling> nodes (32BITBASE
     /// style): tables/axes reference these by scaling="NAME"; the registry
     /// entry also carries the storagetype that sizes and decodes the data
-    scal: HashMap<String, (Scaling, Option<ST>)>,
+    scal: ScalingRegistry,
 }
+
+type ScalingRegistry = HashMap<String, (Scaling, Option<ST>)>;
 
 fn registry_scaling(c: &Node) -> Option<((String, Scaling), Option<ST>)> {
     let name = c.attr("name")?;
@@ -1507,48 +1546,58 @@ fn load_def_file(
     Ok(())
 }
 
+/// Apply one `<table>` node on top of what earlier definitions said about the
+/// table: only what the node carries changes.
 fn apply_table(node: &Node, store: &mut Merge) {
     let Some(name) = node.attr("name") else {
         return;
     };
-    let ty = node.attr("type").unwrap_or("");
     let i = store.entry(name);
     let t = &mut store.map[i];
+    let named_scaling = apply_table_attrs(node, t, &store.scal);
+    let mut scalings: Vec<Scaling> = Vec::new();
+    for c in &node.children {
+        match c.name.as_str() {
+            "scaling" => scalings.push(inline_scaling(c, "Default")),
+            "description" => t.desc = c.text.trim().to_string(),
+            "table" => apply_axis(c, t, &store.scal),
+            _ => {}
+        }
+    }
+    if !scalings.is_empty() {
+        t.scalings = scalings;
+    } else if let Some(sc) = named_scaling {
+        // no inline <scaling> children: adopt the named registry scaling
+        t.scalings = vec![sc];
+    }
+}
+
+/// Apply a table's own attributes. Returns the scaling it names, if the
+/// registry has it.
+fn apply_table_attrs(node: &Node, t: &mut TableDef, registry: &ScalingRegistry) -> Option<Scaling> {
     if let Some(v) = node.attr("category")
         && !v.is_empty()
     {
         t.category = v.to_string();
     }
-    match ty {
+    match node.attr("type").unwrap_or("") {
         "3D" => t.kind = Kind::D3,
         "2D" | "1D" => t.kind = Kind::D2,
         _ => {}
     }
-    if let Some(st) = node.attr("storagetype").and_then(ST::parse) {
-        t.st = st;
-    }
     // ECUFlash base defs reference named scalings: scaling="EngineLoad(%)"
     // resolved against the registry; the registry entry's storagetype is
     // the cell dtype unless the table tag declares its own
-    let mut reg_scaling: Option<Scaling> = None;
-    if let Some(sn) = node
+    let named = node
         .attr("scaling")
         .filter(|s| !s.is_empty() && *s != "ChecksumFix")
-        && let Some((sc, st)) = store.scal.get(sn)
-    {
-        if node.attr("storagetype").and_then(ST::parse).is_none()
-            && let Some(st) = st
-        {
-            t.st = *st;
-        }
-        reg_scaling = Some(sc.clone());
+        .and_then(|s| registry.get(s));
+    let own_st = node.attr("storagetype").and_then(ST::parse);
+    if let Some(st) = own_st.or(named.and_then(|(_, st)| *st)) {
+        t.st = st;
     }
     if let Some(e) = node.attr("endian") {
-        t.endian = if e.eq_ignore_ascii_case("little") {
-            Endian::Little
-        } else {
-            Endian::Big
-        };
+        t.endian = parse_endian(e);
     }
     if let Some(v) = node.attr("sizex").and_then(|v| v.parse::<usize>().ok()) {
         t.sizex = v;
@@ -1570,121 +1619,108 @@ fn apply_table(node: &Node, store: &mut Merge) {
             }
         }
     }
-    // ECUFlash defs spell the location `address=`, RomRaider `storageaddress=`
-    let addr_attr = node.attr("storageaddress").or(node.attr("address"));
-    if let Some(a) = addr_attr.and_then(parse_hex_u32) {
+    if let Some(a) = node_address(node) {
         t.addr = Some(a);
     }
-    let mut scalings: Vec<Scaling> = Vec::new();
-    for c in &node.children {
-        match c.name.as_str() {
-            "scaling" => scalings.push(Scaling {
-                name: c.attr("name").unwrap_or("Default").to_string(),
-                units: c.attr("units").unwrap_or("").to_string(),
-                expr: c.attr("expression").unwrap_or("x").to_string(),
-                to_byte: c.attr("to_byte").unwrap_or("x").to_string(),
-            }),
-            "description" => t.desc = c.text.trim().to_string(),
-            "table" => {
-                let aty = c.attr("type").unwrap_or("");
-                let mut is_x = aty.eq_ignore_ascii_case("X Axis");
-                let mut is_y = aty.eq_ignore_ascii_case("Y Axis");
-                // ECU-file override axis nodes carry no type attribute; they
-                // name-match the base def's axis (<table name="Engine Speed"
-                // address=.../>). position fallback: X first, then Y
-                let cname = c.attr("name").unwrap_or("");
-                let locative = c.attr("address").or(c.attr("storageaddress")).is_some()
-                    || c.attr("elements").is_some();
-                if !is_x && !is_y && locative && !cname.is_empty() {
-                    let mx = t.x.as_ref().is_some_and(|a| a.name == cname);
-                    let my = t.y.as_ref().is_some_and(|a| a.name == cname);
-                    if mx && !my {
-                        is_x = true;
-                    } else if my && !mx {
-                        is_y = true;
-                    } else if !mx && !my {
-                        if t.x.as_ref().is_none_or(|a| a.name.is_empty()) && t.x.is_some() {
-                            is_x = true;
-                        } else if t.y.as_ref().is_none_or(|a| a.name.is_empty()) && t.y.is_some() {
-                            is_y = true;
-                        }
-                    }
-                }
-                if !is_x && !is_y {
-                    continue;
-                }
-                let slot = if is_x { &mut t.x } else { &mut t.y };
-                if slot.is_none() {
-                    *slot = Some(AxisDef {
-                        name: String::new(),
-                        st: t.st,
-                        endian: t.endian,
-                        addr: None,
-                        scaling: Scaling::passthrough(if is_x { "X" } else { "Y" }),
-                    });
-                }
-                let ax = slot.as_mut().unwrap();
-                if ax.name.is_empty() {
-                    ax.name = if !cname.is_empty() {
-                        cname.to_string()
-                    } else if is_x {
-                        "X Axis".into()
-                    } else {
-                        "Y Axis".into()
-                    };
-                }
-                if let Some(st) = c.attr("storagetype").and_then(ST::parse) {
-                    ax.st = st;
-                }
-                // axis elements are the authoritative table dimensions in
-                // ECUFlash defs: X axis elements == sizex, Y == sizey
-                if let Some(el) = c.attr("elements").and_then(|v| v.parse::<usize>().ok()) {
-                    if is_x {
-                        t.sizex = el;
-                    } else {
-                        t.sizey = el;
-                    }
-                }
-                // named scaling reference: carries units/expr AND the axis
-                // storagetype (eg axis scaling="volts" -> float)
-                if let Some(sn) = c.attr("scaling")
-                    && let Some((sc, st)) = store.scal.get(sn)
-                {
-                    ax.scaling = sc.clone();
-                    if c.attr("storagetype").and_then(ST::parse).is_none()
-                        && let Some(st) = st
-                    {
-                        ax.st = *st;
-                    }
-                }
-                if let Some(e) = c.attr("endian") {
-                    ax.endian = if e.eq_ignore_ascii_case("little") {
-                        Endian::Little
-                    } else {
-                        Endian::Big
-                    };
-                }
-                let ax_addr = c.attr("storageaddress").or(c.attr("address"));
-                if let Some(a) = ax_addr.and_then(parse_hex_u32) {
-                    ax.addr = Some(a);
-                }
-                if let Some(s) = c.children.iter().find(|g| g.name == "scaling") {
-                    ax.scaling = Scaling {
-                        name: s.attr("name").unwrap_or("").to_string(),
-                        units: s.attr("units").unwrap_or("").to_string(),
-                        expr: s.attr("expression").unwrap_or("x").to_string(),
-                        to_byte: s.attr("to_byte").unwrap_or("x").to_string(),
-                    };
-                }
-            }
-            _ => {}
-        }
+    named.map(|(sc, _)| sc.clone())
+}
+
+/// Apply an axis node: a `<table>` inside a `<table>`.
+fn apply_axis(node: &Node, t: &mut TableDef, registry: &ScalingRegistry) {
+    let Some(axis) = axis_of(node, t) else {
+        return;
+    };
+    let (slot, size, letter) = match axis {
+        Axis::X => (&mut t.x, &mut t.sizex, "X"),
+        Axis::Y => (&mut t.y, &mut t.sizey, "Y"),
+    };
+    let ax = slot.get_or_insert_with(|| AxisDef {
+        name: match node.attr("name") {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => format!("{letter} Axis"),
+        },
+        st: t.st,
+        endian: t.endian,
+        addr: None,
+        scaling: Scaling::passthrough(letter),
+    });
+    // axis elements are the authoritative table dimensions in
+    // ECUFlash defs: X axis elements == sizex, Y == sizey
+    if let Some(n) = node.attr("elements").and_then(|v| v.parse().ok()) {
+        *size = n;
     }
-    if !scalings.is_empty() {
-        t.scalings = scalings;
-    } else if let Some(sc) = reg_scaling {
-        // no inline <scaling> children: adopt the named registry scaling
-        t.scalings = vec![sc];
+    // named scaling reference: carries units/expr AND the axis
+    // storagetype (eg axis scaling="volts" -> float)
+    let named = node.attr("scaling").and_then(|s| registry.get(s));
+    let own_st = node.attr("storagetype").and_then(ST::parse);
+    if let Some(st) = own_st.or(named.and_then(|(_, st)| *st)) {
+        ax.st = st;
+    }
+    if let Some(e) = node.attr("endian") {
+        ax.endian = parse_endian(e);
+    }
+    if let Some(a) = node_address(node) {
+        ax.addr = Some(a);
+    }
+    // an inline <scaling> wins over the named one
+    if let Some(s) = node.children.iter().find(|g| g.name == "scaling") {
+        ax.scaling = inline_scaling(s, "");
+    } else if let Some((sc, _)) = named {
+        ax.scaling = sc.clone();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Axis {
+    X,
+    Y,
+}
+
+/// Which axis of `t` a node describes: what its type says or, for the ECU-file
+/// override nodes that carry no type (`<table name="Engine Speed"
+/// address=.../>`), the one the base def gave that name.
+fn axis_of(node: &Node, t: &TableDef) -> Option<Axis> {
+    let ty = node.attr("type").unwrap_or("");
+    if ty.eq_ignore_ascii_case("X Axis") {
+        return Some(Axis::X);
+    }
+    if ty.eq_ignore_ascii_case("Y Axis") {
+        return Some(Axis::Y);
+    }
+    let locative = ["address", "storageaddress", "elements"]
+        .iter()
+        .any(|a| node.attr(a).is_some());
+    let name = node.attr("name").filter(|_| locative)?;
+    let is_named = |ax: &Option<AxisDef>| ax.as_ref().is_some_and(|a| a.name == name);
+    match (is_named(&t.x), is_named(&t.y)) {
+        (true, false) => Some(Axis::X),
+        (false, true) => Some(Axis::Y),
+        _ => None,
+    }
+}
+
+fn parse_endian(v: &str) -> Endian {
+    if v.eq_ignore_ascii_case("little") {
+        Endian::Little
+    } else {
+        Endian::Big
+    }
+}
+
+/// ECUFlash defs spell the location `address=`, RomRaider `storageaddress=`.
+fn node_address(node: &Node) -> Option<u32> {
+    node.attr("storageaddress")
+        .or(node.attr("address"))
+        .and_then(parse_hex_u32)
+}
+
+/// A `<scaling>` written inside a table or axis, RomRaider style.
+fn inline_scaling(node: &Node, default_name: &str) -> Scaling {
+    Scaling {
+        name: node.attr("name").unwrap_or(default_name).to_string(),
+        units: node.attr("units").unwrap_or("").to_string(),
+        expr: node.attr("expression").unwrap_or("x").to_string(),
+        to_byte: node.attr("to_byte").unwrap_or("x").to_string(),
     }
 }
 

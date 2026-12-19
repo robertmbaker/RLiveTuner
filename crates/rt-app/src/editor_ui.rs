@@ -8,8 +8,10 @@ use crossbeam_channel::unbounded;
 use egui::Ui;
 use serde_json::{Value, json};
 
+use rt_agent::hub::RomState;
 use rt_agent::registry;
-use rt_core::maps::RomDoc;
+use rt_core::maps::{RomDoc, TableDef};
+use rt_core::snapshot::{RamTableStatus, RamTuneSnapshot};
 
 use super::RtApp;
 use crate::session::Session;
@@ -302,37 +304,7 @@ impl RtApp {
                 ui.spinner();
             }
         });
-        if requires_refresh {
-            let pending = rt.tables.iter().filter(|t| t.pending()).count();
-            ui.colored_label(
-                theme::WARN,
-                format!(
-                    "Directory uncertain after a write · {pending} pending · refresh before editing"
-                ),
-            );
-        } else if directory_verified {
-            let allocated = rt.tables.iter().filter(|t| t.allocated).count();
-            let active = rt.tables.iter().filter(|t| t.active).count();
-            let pending = rt.tables.iter().filter(|t| t.pending()).count();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "{allocated} allocated · {active} active · {pending} pending"
-                ));
-                ui.label(match (rt.remaining_bytes, rt.window_bytes()) {
-                    (Some(free), Some(total)) => format!("{free} / {total} bytes remaining"),
-                    _ => "Remaining capacity unknown (layout not verified)".into(),
-                });
-            });
-        } else {
-            ui.colored_label(
-                theme::MUTED,
-                if st.connected {
-                    "RAM window not verified"
-                } else {
-                    "No ECU connected"
-                },
-            );
-        }
+        ram_window_summary(ui, &rt, st.connected, directory_verified, requires_refresh);
         if observed && let Some(message) = &rt.last_error {
             ui.colored_label(theme::WARN, message);
         }
@@ -348,105 +320,91 @@ impl RtApp {
             }
         });
         if directory_verified || requires_refresh {
-            egui::CollapsingHeader::new("RAM table tree").show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("ram_window_slots")
-                    .max_height(200.0)
-                    .show(ui, |ui| {
-                        let groups = ["Active", "Allocated (running from ROM)", "Pending"];
-                        for (group, label) in groups.into_iter().enumerate() {
-                            egui::CollapsingHeader::new(label)
-                                .default_open(true)
-                                .show(ui, |ui| {
-                                    let mut found = false;
-                                    for table in &rt.tables {
-                                        let listed = match group {
-                                            0 => directory_verified && table.active,
-                                            1 => {
-                                                directory_verified
-                                                    && table.allocated
-                                                    && !table.active
-                                            }
-                                            _ => table.pending(),
-                                        };
-                                        if !listed {
-                                            continue;
-                                        }
-                                        found = true;
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.monospace(format!("{:#08X}", table.rom_addr));
-                                            let map = if table.live.is_some() && !self.rom_loading {
-                                                let rom = self.session.rom.lock().unwrap();
-                                                rom.as_ref().and_then(|rs| {
-                                                    rs.store.roms[rs.rom_def_idx]
-                                                        .tables
-                                                        .iter()
-                                                        .position(|t| {
-                                                            t.name.trim() == table.name
-                                                                && t.complete()
-                                                                && t.fits(&rs.doc)
-                                                                && t.addr.map(|a| {
-                                                                    (rs.doc.origin + a)
-                                                                        & 0x00FF_FFFF
-                                                                }) == Some(table.rom_addr)
-                                                                && t.sizex * t.sizey * t.st.size()
-                                                                    == table.num_bytes
-                                                        })
-                                                })
-                                            } else {
-                                                None
-                                            };
-                                            if let Some(index) = map {
-                                                if ui
-                                                    .link(&table.name)
-                                                    .on_hover_text(
-                                                        "Open this map in its own window",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.open_map(ui.ctx(), index);
-                                                }
-                                            } else {
-                                                if table.name != format!("{:#08X}", table.rom_addr)
-                                                {
-                                                    ui.label(&table.name);
-                                                }
-                                                if directory_verified && table.allocated {
-                                                    ui.colored_label(
-                                                        theme::MUTED,
-                                                        "not adopted into open defs",
-                                                    );
-                                                }
-                                            }
-                                            if directory_verified && let Some(addr) = table.ram_addr
-                                            {
-                                                ui.monospace(format!(
-                                                    "RAM {:#08X}",
-                                                    addr & 0x00FF_FFFF
-                                                ));
-                                            }
-                                            if table.num_bytes != 0 {
-                                                ui.label(format!("{} bytes", table.num_bytes));
-                                            }
-                                            if table.pending_alloc {
-                                                ui.label("slot change pending");
-                                            }
-                                            if table.pending_activate {
-                                                ui.label("activation change pending");
-                                            }
-                                            if table.modified {
-                                                ui.label("data change pending");
-                                            }
-                                        });
-                                    }
-                                    if !found {
-                                        ui.label("None");
-                                    }
-                                });
-                        }
-                    });
-            });
+            egui::CollapsingHeader::new("RAM table tree")
+                .show(ui, |ui| self.ram_table_tree(ui, &rt, directory_verified));
         }
+    }
+
+    /// Every table in the ECU's RAM window, by what the ECU does with it.
+    fn ram_table_tree(&mut self, ui: &mut Ui, rt: &RamTuneSnapshot, verified: bool) {
+        let groups = ["Active", "Allocated (running from ROM)", "Pending"];
+        let listed = |group: usize, table: &RamTableStatus| match group {
+            0 => verified && table.active,
+            1 => verified && table.allocated && !table.active,
+            _ => table.pending(),
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("ram_window_slots")
+            .max_height(200.0)
+            .show(ui, |ui| {
+                for (group, label) in groups.into_iter().enumerate() {
+                    egui::CollapsingHeader::new(label)
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let mut found = false;
+                            for table in rt.tables.iter().filter(|t| listed(group, t)) {
+                                found = true;
+                                self.ram_table_row(ui, table, verified);
+                            }
+                            if !found {
+                                ui.label("None");
+                            }
+                        });
+                }
+            });
+    }
+
+    fn ram_table_row(&mut self, ui: &mut Ui, table: &RamTableStatus, verified: bool) {
+        ui.horizontal_wrapped(|ui| {
+            ui.monospace(format!("{:#08X}", table.rom_addr));
+            if let Some(index) = self.map_in_ram(table) {
+                if ui
+                    .link(&table.name)
+                    .on_hover_text("Open this map in its own window")
+                    .clicked()
+                {
+                    self.open_map(ui.ctx(), index);
+                }
+            } else {
+                if table.name != format!("{:#08X}", table.rom_addr) {
+                    ui.label(&table.name);
+                }
+                if verified && table.allocated {
+                    ui.colored_label(theme::MUTED, "not adopted into open defs");
+                }
+            }
+            if verified && let Some(addr) = table.ram_addr {
+                ui.monospace(format!("RAM {:#08X}", addr & 0x00FF_FFFF));
+            }
+            if table.num_bytes != 0 {
+                ui.label(format!("{} bytes", table.num_bytes));
+            }
+            for (pending, note) in [
+                (table.pending_alloc, "slot change pending"),
+                (table.pending_activate, "activation change pending"),
+                (table.modified, "data change pending"),
+            ] {
+                if pending {
+                    ui.label(note);
+                }
+            }
+        });
+    }
+
+    /// The open ROM's editable map that a RAM table is a copy of.
+    fn map_in_ram(&self, table: &RamTableStatus) -> Option<usize> {
+        if table.live.is_none() || self.rom_loading {
+            return None;
+        }
+        let rom = self.session.rom.lock().unwrap();
+        let rs = rom.as_ref()?;
+        rs.store.roms[rs.rom_def_idx].tables.iter().position(|t| {
+            t.name.trim() == table.name
+                && t.complete()
+                && t.fits(&rs.doc)
+                && t.addr.map(|a| (rs.doc.origin + a) & 0x00FF_FFFF) == Some(table.rom_addr)
+                && t.sizex * t.sizey * t.st.size() == table.num_bytes
+        })
     }
 
     pub(super) fn close_map_windows(&mut self) {
@@ -454,126 +412,111 @@ impl RtApp {
         self.map_placement.clear();
     }
 
+    /// Forget what the windows and lists show for the ROM that was open.
+    fn reset_map_views(&mut self) {
+        self.table_sel = None;
+        self.close_map_windows();
+        self.scale_sel.clear();
+        self.edit_step.clear();
+        self.trace_cells.clear();
+        self.grid_ram.clear();
+        self.surfaces.clear();
+        self.ram_loading.clear();
+    }
+
     pub(super) fn editor_tab(&mut self, ui: &mut Ui) {
         self.draw_rom_compare(ui.ctx());
         // background open_rom may have finished — drain before painting
-        if self.rom_loading {
-            let result = match self.rom_rx.try_recv() {
-                Ok(r) => Some(r),
-                Err(crossbeam_channel::TryRecvError::Empty) => None,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    Some(Err("the ROM reader stopped unexpectedly".into()))
-                }
-            };
-            if let Some(r) = result {
-                self.rom_loading = false;
-                match r {
-                    Ok(v) => {
-                        let mut note = format!(
-                            "matched {} — {} tables ({} editable)",
-                            v["xmlid"].as_str().unwrap_or("?"),
-                            v["total_tables"].as_u64().unwrap_or(0),
-                            v["editable"].as_u64().unwrap_or(0),
-                        );
-                        let st = self.session.worker.status.load_full();
-                        if st.connected
-                            && !self.workflow.awaiting_key_cycle()
-                            && v["sync_epoch"].as_u64() != Some(st.connection_epoch)
-                        {
-                            self.start_ram_sync();
-                        } else {
-                            self.workflow.observe_open(&v, &self.session);
-                        }
-                        match v["ramtune_status"].as_str() {
-                            Some("ready") => {
-                                let in_ram = v["ramtune_in_ram"].as_u64().unwrap_or(0);
-                                let running = v["ramtune_running"].as_u64().unwrap_or(0);
-                                if in_ram > 0 {
-                                    note.push_str(&format!(
-                                        " · ECU RAM: {in_ram} in RAM ({running} running)"
-                                    ));
-                                } else {
-                                    note.push_str(" · ECU RAM tuning ready");
-                                }
-                            }
-                            Some("unsupported") => {
-                                note.push_str(" · ECU RAM-tune profile not verified");
-                            }
-                            Some("mismatch") => {
-                                note.push_str(
-                                    " · connected ECU ROM does not match (RAM tuning skipped)",
-                                );
-                            }
-                            _ => {}
-                        }
-                        if let Some(error) = v["ramtune_error"].as_str() {
-                            note.push_str(&format!(" · RAM sync: {error}"));
-                        }
-                        self.editor_note = note;
-                        self.table_sel = None;
-                        self.close_map_windows();
-                        self.scale_sel.clear();
-                        self.edit_step.clear();
-                        self.trace_cells.clear();
-                        self.grid_ram.clear();
-                        self.surfaces.clear();
-                        self.ram_loading.clear();
-                        if !self.startup_map.is_empty() {
-                            // --map NAME: pop the table straight into its
-                            // own window (layout verification + convenience)
-                            let want = std::mem::take(&mut self.startup_map);
-                            let g = self.session.rom.lock().unwrap();
-                            if let Some(rs) = g.as_ref() {
-                                let rd = &rs.store.roms[rs.rom_def_idx];
-                                if let Some(i) = rd.tables.iter().position(|t| {
-                                    // defs can carry a same-named entry
-                                    // with no address (not in this ROM);
-                                    // only the addressed one is decodable
-                                    t.addr.is_some()
-                                        && t.name.trim().eq_ignore_ascii_case(want.trim())
-                                }) {
-                                    self.table_sel = Some(i);
-                                    self.open_maps.push(i);
-                                    self.editor_note = format!(
-                                        "--map: matched '{}' {}x{} addr {:?}",
-                                        rd.tables[i].name.trim(),
-                                        rd.tables[i].sizex,
-                                        rd.tables[i].sizey,
-                                        rd.tables[i].addr
-                                    );
-                                } else {
-                                    let cands: Vec<String> = rd
-                                        .tables
-                                        .iter()
-                                        .filter(|t| {
-                                            t.name.to_lowercase().contains(&want.to_lowercase())
-                                        })
-                                        .map(|t| {
-                                            format!(
-                                                "'{}' {}x{} addr {:?}",
-                                                t.name.trim(),
-                                                t.sizex,
-                                                t.sizey,
-                                                t.addr
-                                            )
-                                        })
-                                        .collect();
-                                    self.editor_note = format!(
-                                        "--map: no table named {want}; cands: {}",
-                                        cands.join(" | ")
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => self.editor_note = format!("open failed: {e}"),
-                }
-            }
-        }
+        self.poll_rom_open();
         if self.editor_workflow(ui) {
             return;
         }
-        // ---- open bar ----
+        self.rom_path_rows(ui);
+        self.open_close_row(ui);
+        ui.label(egui::RichText::new(&self.editor_note).color(theme::MUTED));
+        self.patch_catalog_and_window(ui);
+        self.save_row(ui);
+        ui.separator();
+        // Map contents belong exclusively to their native windows.
+        if let Some(i) = self.table_list(ui) {
+            self.open_map(ui.ctx(), i);
+        }
+    }
+
+    fn poll_rom_open(&mut self) {
+        use crossbeam_channel::TryRecvError;
+        if !self.rom_loading {
+            return;
+        }
+        let result = match self.rom_rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the ROM reader stopped unexpectedly".into()),
+        };
+        self.rom_loading = false;
+        match result {
+            Ok(v) => self.rom_opened(&v),
+            Err(e) => self.editor_note = format!("open failed: {e}"),
+        }
+    }
+
+    /// Show the ROM that `open_rom` just opened, and match it to the ECU.
+    fn rom_opened(&mut self, v: &Value) {
+        let st = self.session.worker.status.load_full();
+        if st.connected
+            && !self.workflow.awaiting_key_cycle()
+            && v["sync_epoch"].as_u64() != Some(st.connection_epoch)
+        {
+            self.start_ram_sync();
+        } else {
+            self.workflow.observe_open(v, &self.session);
+        }
+        self.editor_note = rom_opened_note(v);
+        self.reset_map_views();
+        let wanted = std::mem::take(&mut self.startup_map);
+        if !wanted.is_empty() {
+            self.open_startup_map(&wanted);
+        }
+    }
+
+    /// `--map NAME`: pop the table straight into its own window (layout
+    /// verification + convenience).
+    fn open_startup_map(&mut self, want: &str) {
+        let g = self.session.rom.lock().unwrap();
+        let Some(rs) = g.as_ref() else {
+            return;
+        };
+        let tables = &rs.store.roms[rs.rom_def_idx].tables;
+        let describe = |t: &TableDef| {
+            format!(
+                "'{}' {}x{} addr {:?}",
+                t.name.trim(),
+                t.sizex,
+                t.sizey,
+                t.addr
+            )
+        };
+        // defs can carry a same-named entry with no address (not in this
+        // ROM); only the addressed one is decodable
+        let found = tables
+            .iter()
+            .position(|t| t.addr.is_some() && t.name.trim().eq_ignore_ascii_case(want.trim()));
+        if let Some(i) = found {
+            self.table_sel = Some(i);
+            self.open_maps.push(i);
+            self.editor_note = format!("--map: matched {}", describe(&tables[i]));
+        } else {
+            let cands: Vec<String> = tables
+                .iter()
+                .filter(|t| t.name.to_lowercase().contains(&want.to_lowercase()))
+                .map(describe)
+                .collect();
+            self.editor_note =
+                format!("--map: no table named {want}; cands: {}", cands.join(" | "));
+        }
+    }
+
+    fn rom_path_rows(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label("ROM:");
             let w = (ui.available_width() - 96.0).max(140.0);
@@ -610,23 +553,28 @@ impl RtApp {
                     .set_title("Open definitions XML")
                     .pick_file()
             {
-                self.defs_path_text = p.display().to_string();
-                self.defs_dirty = true;
-                self.save_defs_if_changed();
+                self.use_defs(&p);
             }
             if ui.button("Browse folder…").clicked()
                 && let Some(p) = rfd::FileDialog::new()
                     .set_title("Open defs repo folder (eg MerpMod 'subaru standard')")
                     .pick_folder()
             {
-                self.defs_path_text = p.display().to_string();
-                self.defs_dirty = true;
-                self.save_defs_if_changed();
+                self.use_defs(&p);
             }
         });
-        // Open + load status on their OWN row: the defs row already
-        // carries two browse buttons, and appending the Open button +
-        // spinner to it overflowed the window (spinner off-page)
+    }
+
+    fn use_defs(&mut self, p: &Path) {
+        self.defs_path_text = p.display().to_string();
+        self.defs_dirty = true;
+        self.save_defs_if_changed();
+    }
+
+    /// Open + load status on their OWN row: the defs row already carries two
+    /// browse buttons, and appending the Open button + spinner to it
+    /// overflowed the window (spinner off-page).
+    fn open_close_row(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let busy = self.rom_loading;
             if ui
@@ -652,76 +600,72 @@ impl RtApp {
             {
                 let args = json!({"discard_unsaved": true});
                 let _ = registry::call(&self.session, "close_rom", &args, "ui");
-                self.table_sel = None;
-                self.close_map_windows();
-                self.scale_sel.clear();
-                self.edit_step.clear();
-                self.trace_cells.clear();
-                self.grid_ram.clear();
-                self.surfaces.clear();
-                self.ram_loading.clear();
+                self.reset_map_views();
                 self.editor_note = "ROM closed".into();
             }
             if ui.button("Compare ROM…").clicked() {
                 self.open_rom_compare();
             }
         });
-        ui.label(egui::RichText::new(&self.editor_note).color(theme::MUTED));
-        self.patch_catalog_and_window(ui);
-        if self.session.rom.lock().unwrap().is_some() {
-            // save row
-            let (edited_n, unsaved) = self
-                .session
-                .rom
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map_or((0, false), |rs| (rs.doc.edited.len(), rs.doc.unsaved()));
-            ui.horizontal(|ui| {
-                if ui.button("Save ROM").clicked() {
-                    self.save_rom_now(None);
-                }
-                if ui.button("Save as…").clicked() {
-                    let mut dialog = rfd::FileDialog::new();
-                    if let Ok(Some(dir)) = self
-                        .session
-                        .vehicle_rom_dir(&self.session.worker.status.load())
-                    {
-                        dialog = dialog.set_directory(dir);
-                    }
-                    if let Some(p) = dialog
-                        .add_filter("ROM image", &["hex", "bin"])
-                        .set_title("Save ROM as")
-                        .save_file()
-                    {
-                        self.save_rom_now(Some(p.display().to_string()));
-                    }
-                }
-                if self.workflow.live_matched(&self.session)
-                    && ui
-                        .button("Capture RAM to file…")
-                        .on_hover_text("Save a new revision without writing the ECU")
-                        .clicked()
-                {
-                    self.prepare_edited_rom(true, false);
-                }
-                ui.colored_label(
-                    if unsaved { theme::WARN } else { theme::MUTED },
-                    format!(
-                        "{edited_n} edited location(s){}",
-                        match (unsaved, edited_n) {
-                            (true, _) => " — unsaved",
-                            (false, 0) => "",
-                            (false, _) => " — saved",
-                        }
-                    ),
-                );
-            });
-        }
-        ui.separator();
+    }
 
-        // Map contents belong exclusively to their native windows.
-        let mut open_table = None;
+    /// Save buttons and the number of edits, while a ROM is open.
+    fn save_row(&mut self, ui: &mut Ui) {
+        let edits = self
+            .session
+            .rom
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|rs| (rs.doc.edited.len(), rs.doc.unsaved()));
+        let Some((edited_n, unsaved)) = edits else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            if ui.button("Save ROM").clicked() {
+                self.save_rom_now(None);
+            }
+            if ui.button("Save as…").clicked() {
+                let mut dialog = rfd::FileDialog::new();
+                if let Ok(Some(dir)) = self
+                    .session
+                    .vehicle_rom_dir(&self.session.worker.status.load())
+                {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(p) = dialog
+                    .add_filter("ROM image", &["hex", "bin"])
+                    .set_title("Save ROM as")
+                    .save_file()
+                {
+                    self.save_rom_now(Some(p.display().to_string()));
+                }
+            }
+            if self.workflow.live_matched(&self.session)
+                && ui
+                    .button("Capture RAM to file…")
+                    .on_hover_text("Save a new revision without writing the ECU")
+                    .clicked()
+            {
+                self.prepare_edited_rom(true, false);
+            }
+            ui.colored_label(
+                if unsaved { theme::WARN } else { theme::MUTED },
+                format!(
+                    "{edited_n} edited location(s){}",
+                    match (unsaved, edited_n) {
+                        (true, _) => " — unsaved",
+                        (false, 0) => "",
+                        (false, _) => " — saved",
+                    }
+                ),
+            );
+        });
+    }
+
+    /// The open ROM's tables, grouped by category. Returns the one clicked.
+    fn table_list(&mut self, ui: &mut Ui) -> Option<usize> {
+        let mut clicked = None;
         ui.push_id("map_tables", |ui| {
             ui.add_sized(
                 [ui.available_width(), 20.0],
@@ -740,116 +684,196 @@ impl RtApp {
                 return;
             }
             let g = self.session.rom.lock().unwrap();
-            if let Some(rs) = g.as_ref() {
-                let rd = &rs.store.roms[rs.rom_def_idx];
-                let filt = self.table_filter.to_lowercase();
-                let show_undef = self.show_undefined;
-                // (category, table index, editable, modified), sorted
-                // by category then name for easy scanning
-                let mut rows: Vec<(&str, usize, bool, bool)> = rd
-                    .tables
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, t)| {
-                        let editable = t.complete() && t.fits(&rs.doc);
-                        if !editable && !show_undef {
-                            return None;
-                        }
-                        if !filt.is_empty()
-                            && !t.name.to_lowercase().contains(&filt)
-                            && !t.category.to_lowercase().contains(&filt)
-                        {
-                            return None;
-                        }
-                        let modified = RomDoc::table_span(t).iter().any(|(a, len)| {
-                            rs.doc
-                                .edited
-                                .iter()
-                                .any(|e| *e >= *a && *e < *a + *len as u32)
-                        });
-                        Some((t.category.as_str(), i, editable, modified))
-                    })
-                    .collect();
-                rows.sort_by(|a, b| {
-                    a.0.cmp(b.0)
-                        .then_with(|| rd.tables[a.1].name.trim().cmp(rd.tables[b.1].name.trim()))
-                });
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let mut at = 0;
-                        while at < rows.len() {
-                            let cat = rows[at].0;
-                            let end = at + rows[at..].iter().take_while(|r| r.0 == cat).count();
-                            let head = format!(
-                                "{}  ({})",
-                                if cat.trim().is_empty() {
-                                    "uncategorized"
-                                } else {
-                                    cat
-                                },
-                                end - at
-                            );
-                            let hdr = egui::CollapsingHeader::new(head)
-                                .id_salt(("catgrp", cat))
-                                // collapsed by default for scanning; a
-                                // filter that surfaces rows here forces
-                                // the group open so matches are visible
-                                .default_open(false)
-                                // None = remember per-category state
-                                .open((!filt.is_empty()).then_some(true));
-                            hdr.show(ui, |ui| {
-                                for &(_, i, editable, modified) in &rows[at..end] {
-                                    let t = &rd.tables[i];
-                                    let label = format!(
-                                        "{}{}{}",
-                                        t.name.trim(),
-                                        if modified { " ★" } else { "" },
-                                        if editable { "" } else { " ·" }
-                                    );
-                                    let color = if !editable {
-                                        theme::MUTED
-                                    } else if modified {
-                                        theme::WARN
-                                    } else {
-                                        theme::FG
-                                    };
-                                    let sel = self.table_sel == Some(i);
-                                    let re = ui.selectable_label(
-                                        sel,
-                                        egui::RichText::new(label).color(color).size(12.0),
-                                    );
-                                    let re = re.on_hover_text(format!(
-                                        "{}{}\naddr {:?} {}x{} {}",
-                                        t.category,
-                                        if t.desc.is_empty() { "" } else { &t.desc },
-                                        t.addr,
-                                        t.sizex,
-                                        t.sizey,
-                                        if editable {
-                                            "editable"
-                                        } else {
-                                            "no address yet"
-                                        }
-                                    ));
-                                    if re.clicked() && editable {
-                                        open_table = Some(i);
+            let Some(rs) = g.as_ref() else {
+                ui.colored_label(theme::MUTED, "no ROM open");
+                return;
+            };
+            let filter = self.table_filter.to_lowercase();
+            let rows = table_rows(rs, &filter, self.show_undefined);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for group in rows.chunk_by(|a, b| a.table.category == b.table.category) {
+                        let category = group[0].table.category.as_str();
+                        let name = if category.trim().is_empty() {
+                            "uncategorized"
+                        } else {
+                            category
+                        };
+                        egui::CollapsingHeader::new(format!("{name}  ({})", group.len()))
+                            .id_salt(("catgrp", category))
+                            // collapsed by default for scanning; a
+                            // filter that surfaces rows here forces
+                            // the group open so matches are visible
+                            .default_open(false)
+                            // None = remember per-category state
+                            .open((!filter.is_empty()).then_some(true))
+                            .show(ui, |ui| {
+                                for row in group {
+                                    let selected = self.table_sel == Some(row.index);
+                                    if row.show(ui, selected) {
+                                        clicked = Some(row.index);
                                     }
                                 }
                             });
-                            at = end;
-                        }
-                        if rows.is_empty() {
-                            ui.colored_label(theme::MUTED, "no tables match");
-                        }
-                    });
-            } else {
-                ui.colored_label(theme::MUTED, "no ROM open");
-            }
+                    }
+                    if rows.is_empty() {
+                        ui.colored_label(theme::MUTED, "no tables match");
+                    }
+                });
         });
+        clicked
+    }
+}
 
-        if let Some(i) = open_table {
-            self.open_map(ui.ctx(), i);
+/// Where the connected ECU's RAM window stands.
+fn ram_window_summary(
+    ui: &mut Ui,
+    rt: &RamTuneSnapshot,
+    connected: bool,
+    verified: bool,
+    requires_refresh: bool,
+) {
+    let count = |f: fn(&RamTableStatus) -> bool| rt.tables.iter().filter(|t| f(t)).count();
+    let pending = count(RamTableStatus::pending);
+    if requires_refresh {
+        ui.colored_label(
+            theme::WARN,
+            format!(
+                "Directory uncertain after a write · {pending} pending · refresh before editing"
+            ),
+        );
+    } else if verified {
+        let allocated = count(|t| t.allocated);
+        let active = count(|t| t.active);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "{allocated} allocated · {active} active · {pending} pending"
+            ));
+            ui.label(match (rt.remaining_bytes, rt.window_bytes()) {
+                (Some(free), Some(total)) => format!("{free} / {total} bytes remaining"),
+                _ => "Remaining capacity unknown (layout not verified)".into(),
+            });
+        });
+    } else {
+        ui.colored_label(
+            theme::MUTED,
+            if connected {
+                "RAM window not verified"
+            } else {
+                "No ECU connected"
+            },
+        );
+    }
+}
+
+/// What opening a ROM found: its definition, and the ECU RAM tables if an ECU
+/// is connected.
+fn rom_opened_note(v: &Value) -> String {
+    let mut note = format!(
+        "matched {} — {} tables ({} editable)",
+        v["xmlid"].as_str().unwrap_or("?"),
+        v["total_tables"].as_u64().unwrap_or(0),
+        v["editable"].as_u64().unwrap_or(0),
+    );
+    match v["ramtune_status"].as_str() {
+        Some("ready") => {
+            let in_ram = v["ramtune_in_ram"].as_u64().unwrap_or(0);
+            let running = v["ramtune_running"].as_u64().unwrap_or(0);
+            if in_ram > 0 {
+                note.push_str(&format!(" · ECU RAM: {in_ram} in RAM ({running} running)"));
+            } else {
+                note.push_str(" · ECU RAM tuning ready");
+            }
         }
+        Some("unsupported") => note.push_str(" · ECU RAM-tune profile not verified"),
+        Some("mismatch") => {
+            note.push_str(" · connected ECU ROM does not match (RAM tuning skipped)");
+        }
+        _ => {}
+    }
+    if let Some(error) = v["ramtune_error"].as_str() {
+        note.push_str(&format!(" · RAM sync: {error}"));
+    }
+    note
+}
+
+/// One line of the table list.
+struct TableRow<'a> {
+    index: usize,
+    table: &'a TableDef,
+    editable: bool,
+    modified: bool,
+}
+
+/// The tables to list, sorted by category then name for easy scanning.
+fn table_rows<'a>(rs: &'a RomState, filter: &str, show_undefined: bool) -> Vec<TableRow<'a>> {
+    let matches = |t: &TableDef| {
+        [&t.name, &t.category]
+            .iter()
+            .any(|s| s.to_lowercase().contains(filter))
+    };
+    let mut rows: Vec<TableRow> = rs.store.roms[rs.rom_def_idx]
+        .tables
+        .iter()
+        .enumerate()
+        .filter_map(|(index, table)| {
+            let editable = table.complete() && table.fits(&rs.doc);
+            if !(editable || show_undefined) || !matches(table) {
+                return None;
+            }
+            let modified = RomDoc::table_span(table).iter().any(|(a, len)| {
+                rs.doc
+                    .edited
+                    .iter()
+                    .any(|e| *e >= *a && *e < *a + *len as u32)
+            });
+            Some(TableRow {
+                index,
+                table,
+                editable,
+                modified,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        let key = |r: &TableRow<'a>| (r.table.category.as_str(), r.table.name.trim());
+        key(a).cmp(&key(b))
+    });
+    rows
+}
+
+impl TableRow<'_> {
+    /// True when an editable table was clicked.
+    fn show(&self, ui: &mut Ui, selected: bool) -> bool {
+        let t = self.table;
+        let label = format!(
+            "{}{}{}",
+            t.name.trim(),
+            if self.modified { " ★" } else { "" },
+            if self.editable { "" } else { " ·" }
+        );
+        let color = if !self.editable {
+            theme::MUTED
+        } else if self.modified {
+            theme::WARN
+        } else {
+            theme::FG
+        };
+        let re = ui.selectable_label(selected, egui::RichText::new(label).color(color).size(12.0));
+        let re = re.on_hover_text(format!(
+            "{}{}\naddr {:?} {}x{} {}",
+            t.category,
+            t.desc,
+            t.addr,
+            t.sizex,
+            t.sizey,
+            if self.editable {
+                "editable"
+            } else {
+                "no address yet"
+            }
+        ));
+        re.clicked() && self.editable
     }
 }

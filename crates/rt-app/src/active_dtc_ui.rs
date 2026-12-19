@@ -332,6 +332,41 @@ impl ActiveDtcPanel {
         report: &DtcReport,
         before: Option<&DtcReport>,
     ) {
+        self.report_title(ui, session, vehicle_id, report, before);
+        let scan = Scan::new(report, before);
+        ui.add_space(6.0);
+        scan.counts(ui);
+        match &report.stored {
+            StoredScan::NotScanned => {
+                ui.weak("Stored codes were not recorded in this older report.");
+            }
+            StoredScan::Unavailable { reason } => {
+                ui.colored_label(theme::BAD, format!("Stored codes unavailable: {reason}"));
+            }
+            StoredScan::Read { .. } => {}
+        }
+        ui.add_space(6.0);
+        if scan.all.is_empty() {
+            ui.label("No codes found in this scan.");
+        } else {
+            self.filter_row(ui, &scan);
+        }
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt(("dtc_report", &report.id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.code_list(ui, &scan));
+    }
+
+    /// When and where the scan was taken, and the Delete button.
+    fn report_title(
+        &mut self,
+        ui: &mut Ui,
+        session: &Session,
+        vehicle_id: &str,
+        report: &DtcReport,
+        before: Option<&DtcReport>,
+    ) {
         ui.horizontal(|ui| {
             let title = RichText::new(local(report, "%b %-d, %Y, %-I:%M %p"));
             ui.label(title.size(16.0).strong());
@@ -354,15 +389,115 @@ impl ActiveDtcPanel {
                 });
             });
         });
+    }
+
+    fn filter_row(&mut self, ui: &mut Ui, scan: &Scan) {
+        ui.horizontal(|ui| {
+            let find = egui::TextEdit::singleline(&mut self.find)
+                .hint_text("Find a code or description")
+                .desired_width(210.0);
+            theme::text_field(ui, find);
+            for (filter, label) in [
+                (Filter::All, "All"),
+                (Filter::Active, "Active"),
+                (Filter::Stored, "Stored"),
+                (Filter::New, "New"),
+            ] {
+                if filter == Filter::New && scan.before.is_none() {
+                    continue;
+                }
+                let text = format!("{label} {}", scan.count(filter));
+                ui.selectable_value(&mut self.filter, filter, text);
+            }
+        });
+    }
+
+    /// The codes that pass the filter, and those gone since the last scan.
+    fn code_list(&self, ui: &mut Ui, scan: &Scan) {
+        let find = self.find.to_lowercase();
+        for &code in &scan.all {
+            let text = format!("{code} {}", description(scan.report, code)).to_lowercase();
+            if !scan.has(self.filter, code)
+                || !find.split_whitespace().all(|word| text.contains(word))
+            {
+                continue;
+            }
+            let state = match (scan.active.contains(code), scan.stored.contains(code)) {
+                (true, true) => ("Active + stored", theme::BAD),
+                (true, false) => ("Active", theme::BAD),
+                _ => ("Stored", theme::WARN),
+            };
+            let since = match scan.before.map(|b| had(b, code)) {
+                Some(Some(true)) => ("Same", theme::MUTED),
+                Some(Some(false)) => ("New", NEW),
+                _ => ("", theme::MUTED),
+            };
+            code_row(ui, code, description(scan.report, code), state, since);
+            freeze_frames(ui, scan.report, code);
+            ui.separator();
+        }
+        if let StoredScan::Read {
+            frame_error: Some(error),
+            ..
+        } = &scan.report.stored
+        {
+            ui.weak(format!("Freeze frame unavailable: {error}"));
+        }
+        if let Some(before) = scan.before
+            && !scan.gone.is_empty()
+            && self.filter == Filter::All
+            && find.is_empty()
+        {
+            ui.add_space(6.0);
+            ui.strong("Gone since last scan");
+            for &code in &scan.gone {
+                let none = ("", theme::MUTED);
+                code_row(ui, code, description(before, code), none, none);
+            }
+        }
+    }
+}
+
+/// A report's codes, compared with the scan before it.
+struct Scan<'a> {
+    report: &'a DtcReport,
+    before: Option<&'a DtcReport>,
+    active: BTreeSet<&'a str>,
+    stored: BTreeSet<&'a str>,
+    /// Active codes first.
+    all: Vec<&'a str>,
+    gone: Vec<&'a str>,
+}
+
+impl<'a> Scan<'a> {
+    fn new(report: &'a DtcReport, before: Option<&'a DtcReport>) -> Self {
         let active: BTreeSet<_> = report.codes.iter().map(String::as_str).collect();
-        let stored: BTreeSet<_> = report.stored.codes().iter().map(String::as_str).collect();
         let mut all: Vec<_> = codes(report).into_iter().collect();
         all.sort_by_key(|code| (!active.contains(code), *code));
-        let is_new = |code: &str| before.and_then(|b| had(b, code)) == Some(false);
-        let new = all.iter().filter(|c| is_new(c)).count();
-        let gone = before.map(|b| gone(report, b)).unwrap_or_default();
+        Self {
+            report,
+            before,
+            active,
+            stored: report.stored.codes().iter().map(String::as_str).collect(),
+            all,
+            gone: before.map(|b| gone(report, b)).unwrap_or_default(),
+        }
+    }
 
-        ui.add_space(6.0);
+    fn has(&self, filter: Filter, code: &str) -> bool {
+        match filter {
+            Filter::All => true,
+            Filter::Active => self.active.contains(code),
+            Filter::Stored => self.stored.contains(code),
+            Filter::New => self.before.and_then(|b| had(b, code)) == Some(false),
+        }
+    }
+
+    fn count(&self, filter: Filter) -> usize {
+        self.all.iter().filter(|c| self.has(filter, c)).count()
+    }
+
+    fn counts(&self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 24.0;
             let mut stat = |n: usize, label: &str, color: Color32| {
@@ -372,96 +507,13 @@ impl ActiveDtcPanel {
                     ui.weak(label);
                 });
             };
-            stat(active.len(), "Active", theme::BAD);
-            stat(stored.len(), "Stored", theme::WARN);
-            if before.is_some() {
-                stat(new, "New since last scan", NEW);
-                stat(gone.len(), "Gone since last scan", theme::GOOD);
+            stat(self.count(Filter::Active), "Active", theme::BAD);
+            stat(self.count(Filter::Stored), "Stored", theme::WARN);
+            if self.before.is_some() {
+                stat(self.count(Filter::New), "New since last scan", NEW);
+                stat(self.gone.len(), "Gone since last scan", theme::GOOD);
             }
         });
-        match &report.stored {
-            StoredScan::NotScanned => {
-                ui.weak("Stored codes were not recorded in this older report.");
-            }
-            StoredScan::Unavailable { reason } => {
-                ui.colored_label(theme::BAD, format!("Stored codes unavailable: {reason}"));
-            }
-            StoredScan::Read { .. } => {}
-        }
-        ui.add_space(6.0);
-        if all.is_empty() {
-            ui.label("No codes found in this scan.");
-        } else {
-            ui.horizontal(|ui| {
-                let find = egui::TextEdit::singleline(&mut self.find)
-                    .hint_text("Find a code or description")
-                    .desired_width(210.0);
-                theme::text_field(ui, find);
-                for (filter, label, n) in [
-                    (Filter::All, "All", all.len()),
-                    (Filter::Active, "Active", active.len()),
-                    (Filter::Stored, "Stored", stored.len()),
-                    (Filter::New, "New", new),
-                ] {
-                    if filter == Filter::New && before.is_none() {
-                        continue;
-                    }
-                    let text = format!("{label} {n}");
-                    ui.selectable_value(&mut self.filter, filter, text);
-                }
-            });
-        }
-        ui.add_space(4.0);
-        let find = self.find.to_lowercase();
-        all.retain(|code| {
-            let listed = match self.filter {
-                Filter::All => true,
-                Filter::Active => active.contains(code),
-                Filter::Stored => stored.contains(code),
-                Filter::New => is_new(code),
-            };
-            let text = format!("{code} {}", description(report, code)).to_lowercase();
-            listed && find.split_whitespace().all(|word| text.contains(word))
-        });
-        egui::ScrollArea::vertical()
-            .id_salt(("dtc_report", &report.id))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for &code in &all {
-                    let state = match (active.contains(code), stored.contains(code)) {
-                        (true, true) => ("Active + stored", theme::BAD),
-                        (true, false) => ("Active", theme::BAD),
-                        _ => ("Stored", theme::WARN),
-                    };
-                    let since = match before.map(|b| had(b, code)) {
-                        Some(Some(true)) => ("Same", theme::MUTED),
-                        Some(Some(false)) => ("New", NEW),
-                        _ => ("", theme::MUTED),
-                    };
-                    code_row(ui, code, description(report, code), state, since);
-                    freeze_frames(ui, report, code);
-                    ui.separator();
-                }
-                if let StoredScan::Read {
-                    frame_error: Some(error),
-                    ..
-                } = &report.stored
-                {
-                    ui.weak(format!("Freeze frame unavailable: {error}"));
-                }
-                if let Some(before) = before
-                    && !gone.is_empty()
-                    && self.filter == Filter::All
-                    && find.is_empty()
-                {
-                    ui.add_space(6.0);
-                    ui.strong("Gone since last scan");
-                    for code in gone {
-                        let none = ("", theme::MUTED);
-                        code_row(ui, code, description(before, code), none, none);
-                    }
-                }
-            });
     }
 }
 
