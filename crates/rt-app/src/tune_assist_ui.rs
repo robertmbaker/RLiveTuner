@@ -240,7 +240,9 @@ impl RtApp {
         if trial.phase == Phase::Monitoring {
             ui.separator();
             ui.strong(format!("{} · follow-up", trial.table));
-            ui.label("Each cell needs at least 20 steady comparisons over 2 s and improved absolute trim.");
+            ui.label(
+                "Each cell needs at least 20 fresh steady comparisons and improved absolute trim.",
+            );
             for f in &trial.follow_up {
                 let axis = f.rpm.map_or_else(
                     || format!("{:.3} V", f.axis),
@@ -367,7 +369,7 @@ impl RtApp {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.assist.csv, false, "Live log");
             ui.selectable_value(&mut self.assist.csv, true, "Telemetry CSV");
-            ui.label("Last");
+            ui.label("Report · last");
             ui.add(
                 egui::DragValue::new(&mut self.assist.seconds)
                     .range(1..=120)
@@ -382,6 +384,9 @@ impl RtApp {
                 }
             }
         });
+        if !self.assist.csv && matches!(self.assist.stage, "maf" | "sd") {
+            ui.weak("Steady hits accumulate across this logging session. The report window sets the recent safety checks.");
+        }
         if self.assist.csv {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.assist.measured, "Measured wideband delay");
@@ -436,19 +441,11 @@ pub(super) fn review_details(ui: &mut Ui, p: &Review) {
         "{} s RAM only  ·  +{}% maximum per cell",
         p.trial_seconds, p.cap_pct
     ));
-    let count = p.cells.len();
     ui.label(format!(
-        "{count} eligible cells · minimum {MIN_CELL_HITS} steady hits spanning 2 s per cell"
+        "Eligible cells · {} · minimum {MIN_CELL_HITS} steady hits per cell this session",
+        p.cells.len()
     ));
-    let seconds = count * 2;
-    let hint = format!(
-        "Keep requires revisiting every cell for at least {seconds} s total, plus transitions."
-    );
-    if seconds >= p.trial_seconds as usize {
-        ui.colored_label(theme::WARN, format!("{hint} This exceeds the trial window. Analyze a shorter log segment before starting."));
-    } else {
-        ui.weak(hint);
-    }
+    ui.weak("Keep requires 20 fresh steady comparisons and improved trim in every edited cell before the trial expires.");
     for c in &p.cells {
         ui.separator();
         let axis = match c.rpm {

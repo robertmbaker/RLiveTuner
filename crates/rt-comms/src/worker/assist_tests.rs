@@ -177,17 +177,22 @@ impl Rig {
                 false,
             );
         }
-        let window = w.tune_window(10);
+        let window = w.tune_window(1);
         assert_eq!(window.blocker, None);
-        let p = assist::propose(
-            &window.rows,
-            Stage::by_key(if sd { "sd" } else { "maf" }).unwrap(),
-            &doc,
-            &rd,
-            &w.rt,
-            window.generation,
-        )
-        .unwrap();
+        let p = window
+            .evidence
+            .propose(
+                &window.rows,
+                Stage::by_key(if sd { "sd" } else { "maf" }).unwrap(),
+                &doc,
+                &rd,
+                &w.rt,
+                window.generation,
+            )
+            .unwrap();
+        // Three seconds of hits are retained even for a one-second report.
+        assert!(window.rows.len() <= 11);
+        assert_eq!(p.review().cells[0].samples, 30);
         Self { w, p, signals }
     }
 
@@ -258,7 +263,7 @@ fn only_verified_repeat_improvement_can_be_kept_in_ram() {
     assert!(r.end(true).is_err());
     r.inject(0xff764c, 1.02);
     for _ in 0..22 {
-        r.advance(100);
+        r.advance(30);
         r.w.collect();
     }
     assert!(r.w.io.trial.load().ready);
@@ -294,11 +299,11 @@ fn faults_outside_the_poll_selection_block_start_and_keep() {
 }
 
 #[test]
-fn leaving_a_cell_does_not_manufacture_validation_time() {
+fn leaving_a_cell_does_not_manufacture_validation_hits() {
     let mut r = Rig::new(false);
     r.begin();
     r.inject(0xff764c, 1.02);
-    for _ in 0..25 {
+    for _ in 0..12 {
         r.advance(10);
         r.w.collect();
     }

@@ -133,6 +133,16 @@ pub fn hazard(r: &Sample) -> Option<&'static str> {
 /// The envelope is intentionally narrower than ordinary driving. Missing
 /// telemetry fails closed, including unsupported logger unit conversions.
 pub fn envelope(r: &Sample, sd: bool) -> Result<(), &'static str> {
+    evidence_guard(r, sd)?;
+    if r[Rpm] < 1100. || r[Throttle] < 2. || r[Load] < 0.1 {
+        return Err("Outside warm, low-load, non-boosted cruise");
+    }
+    Ok(())
+}
+
+// Normal time outside cruise (such as idle) contributes no hits but need
+// not erase valid visits. Missing or unsafe observations still block review.
+pub(super) fn evidence_guard(r: &Sample, sd: bool) -> Result<(), &'static str> {
     if let Some(why) = hazard(r) {
         return Err(why);
     }
@@ -154,9 +164,9 @@ pub fn envelope(r: &Sample, sd: bool) -> Result<(), &'static str> {
     }
     if !(75.0..=102.).contains(&r[Coolant])
         || !(-20.0..=55.).contains(&r[Iat])
-        || !(1100.0..=3500.).contains(&r[Rpm])
-        || !(2.0..=35.).contains(&r[Throttle])
-        || !(0.1..=1.1).contains(&r[Load])
+        || !(500.0..=3500.).contains(&r[Rpm])
+        || !(0.0..=35.).contains(&r[Throttle])
+        || !(0.0..=1.1).contains(&r[Load])
         || !(3.0..=14.7).contains(&r[Absolute])
         || !(-12.0..=0.).contains(&r[Boost])
         || !(9.0..=16.).contains(&(r[Absolute] - r[Boost]))

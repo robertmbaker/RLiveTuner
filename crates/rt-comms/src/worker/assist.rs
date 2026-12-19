@@ -91,6 +91,7 @@ impl TrialStatus {
 
 pub struct Window {
     pub rows: Vec<Sample>,
+    pub evidence: assist::SessionEvidence,
     pub simulated: bool,
     pub generation: u64,
     pub epoch: u64,
@@ -166,7 +167,6 @@ impl Trial {
             .zip(&self.p.review().cells)
             .filter(|(f, c)| {
                 f.count >= assist::MIN_SAMPLES
-                    && f.elapsed >= 2_000_000
                     && f.sum_abs / (f.count as f64) < c.trim_pct
                     && f.improved * 4 >= f.count * 3
                     && f.recent.iter().sum::<f64>() / (f.recent.len() as f64) < c.trim_pct
@@ -181,6 +181,7 @@ pub(super) struct Assist {
     layout: Option<Layout>,
     generation: u64,
     rows: VecDeque<Sample>,
+    evidence: assist::SessionEvidence,
     trial: Option<Trial>,
     uncertain: Option<Proposal>,
 }
@@ -189,6 +190,7 @@ impl Assist {
     pub fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.rows.clear();
+        self.evidence = Default::default();
     }
     pub fn reset_layout(&mut self, cols: &[(String, String)], params: &ParamSet) {
         self.reset();
@@ -214,6 +216,7 @@ impl Assist {
         {
             self.rows.pop_front();
         }
+        self.evidence.observe(&r);
         self.rows.push_back(r);
     }
 }
@@ -348,6 +351,7 @@ impl Worker {
             self.trial_gate(sd).err()
         };
         Window {
+            evidence: self.assist.evidence.clone(),
             rows,
             simulated: self.st.simulated_diagnostics
                 || self.st.mock_flash_backup

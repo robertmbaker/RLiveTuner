@@ -52,7 +52,7 @@ pub(crate) fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "analyze_tune",
             action: false,
-            desc: "Analyze current logged observations or a unit-tagged CSV (read-only). Live maf/sd can return a bounded proposal for human review. Delay in ms must be measured. Boost error is target minus actual psi. Never use SIM as evidence.",
+            desc: "Analyze current logged observations or a unit-tagged CSV (read-only). Seconds selects the report and recent safety checks. Live maf/sd uses steady hits across this logging session and can return a bounded proposal for human review. Delay in ms must be measured. Boost error is target minus actual psi. Never use SIM as evidence.",
             schema: json!({"type":"object","additionalProperties":false,"properties":{
                 "stage":{"type":"string","enum":STAGES.iter().map(|s|s.key).collect::<Vec<_>>()},
                 "seconds":{"type":"integer","minimum":1,"maximum":120},
@@ -175,7 +175,7 @@ pub fn analyze(s: &Session, args: &Value) -> Result<Analysis, String> {
         } else if let Some(reason) = window.blocker {
             Err(reason)
         } else {
-            build_review(s, stage, &window.rows, window.epoch, window.generation)
+            build_review(s, stage, &window)
         };
         (
             window.rows,
@@ -203,25 +203,23 @@ pub fn analyze(s: &Session, args: &Value) -> Result<Analysis, String> {
 fn build_review(
     s: &Session,
     stage: &Stage,
-    rows: &[assist::Sample],
-    epoch: u64,
-    generation: u64,
+    window: &rt_comms::worker::assist::Window,
 ) -> Result<Review, String> {
     let rom = s.rom.lock().unwrap();
     let rs = rom
         .as_ref()
         .ok_or("Open the matching calibration in Editor")?;
     let ram = s.worker.ramtune.load_full();
-    if epoch != ram.connection_epoch {
+    if window.epoch != ram.connection_epoch {
         return Err("ECU changed. Refresh RAM and log again.".into());
     }
-    let plan = assist::propose(
-        rows,
+    let plan = window.evidence.propose(
+        &window.rows,
         stage,
         &rs.doc,
         &rs.store.roms[rs.rom_def_idx],
         &ram,
-        generation,
+        window.generation,
     )?;
     let review = plan.review().clone();
     *s.tune_review.lock().unwrap() = Some(Pending {

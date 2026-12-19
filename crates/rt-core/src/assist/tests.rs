@@ -89,7 +89,11 @@ impl Setup {
         }
     }
     fn plan(&self) -> Result<Proposal, String> {
-        propose(&self.rows, self.stage, &self.doc, &self.rd, &self.ram, 3)
+        let mut evidence = SessionEvidence::default();
+        for row in &self.rows {
+            evidence.observe(row);
+        }
+        evidence.propose(&self.rows, self.stage, &self.doc, &self.rd, &self.ram, 3)
     }
     fn set(&mut self, s: Signal, v: f64) {
         for r in &mut self.rows {
@@ -317,10 +321,8 @@ fn even_one_fault_or_missing_sample_blocks_review() {
 }
 
 #[test]
-fn requires_duration_density_sign_and_low_variation() {
+fn requires_steady_hits_sign_and_low_variation() {
     let mut f = Setup::new(false);
-    f.rows = observations(false, 21);
-    assert!(f.plan().is_err()); // 20 intervals but only 1.9 s between qualifying endpoints
     f.rows = observations(false, 22);
     assert!(f.plan().is_ok());
     for (signal, v) in [(Short, -4.), (Short, 0.), (Short, 8.), (MafV, 2.05)] {
@@ -337,7 +339,7 @@ fn requires_duration_density_sign_and_low_variation() {
     for r in &mut f.rows {
         r.t_us /= 10;
     }
-    assert!(f.plan().is_err());
+    assert!(f.plan().is_ok());
     f.stage = stage("boost");
     assert!(f.plan().unwrap_err().contains("Analysis only"));
 }
@@ -406,17 +408,47 @@ fn ten_steady_hits_qualify_but_nine_over_two_seconds_do_not() {
 }
 
 #[test]
-fn brief_visits_do_not_accumulate_the_time_spent_elsewhere() {
-    let mut f = Setup::new(false);
-    f.rows = observations(false, 70);
-    for (i, row) in f.rows.iter_mut().enumerate() {
-        row.t_us /= 2;
-        if (15..55).contains(&i) {
-            // Halfway between breakpoints, outside both eligible bins.
-            row.set(MafV, 2.05);
+fn visits_minutes_apart_count_together_even_outside_the_report() {
+    for sd in [false, true] {
+        let mut f = Setup::new(sd);
+        f.rows = observations(sd, 1500);
+        for r in &mut f.rows[6..1494] {
+            r.set(Rpm, 850.);
+        }
+        let mut session = SessionEvidence::default();
+        for r in &f.rows {
+            session.observe(r);
+        }
+        assert_eq!(f.plan().unwrap().review().cells[0].samples, 10);
+        let recent = &f.rows[1494..];
+        let plan = session
+            .propose(recent, f.stage, &f.doc, &f.rd, &f.ram, 3)
+            .unwrap();
+        assert_eq!(plan.review().cells[0].samples, 10);
+        for signal in [Feedback, Short, Blend] {
+            let old = f.rows[50][signal];
+            f.rows[50].set(
+                signal,
+                if signal == Feedback {
+                    -1.
+                } else if signal == Blend {
+                    0.5
+                } else {
+                    f64::NAN
+                },
+            );
+            let mut interrupted = SessionEvidence::default();
+            for r in &f.rows {
+                interrupted.observe(r);
+            }
+            assert!(
+                interrupted
+                    .propose(&f.rows[1494..], f.stage, &f.doc, &f.rd, &f.ram, 3)
+                    .is_err()
+            );
+            f.rows[50].set(signal, old);
         }
     }
-    assert!(f.plan().unwrap_err().contains("No eligible cells"));
 }
 
 #[test]

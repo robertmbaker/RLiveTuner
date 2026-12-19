@@ -4,7 +4,7 @@ use super::{MAX_GAP_US, Sample, Signal::*, Stage, envelope, hazard, report::medi
 use crate::maps::{Endian, RomDef, RomDoc, ST, TableDef};
 use crate::snapshot::RamTuneSnapshot;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub const CAL_ID: &[u8] = b"A2TB000N.A2TBAM16.250724";
 pub const CAL_ADDR: u32 = 0xe1e30;
@@ -347,6 +347,10 @@ impl Proposal {
 
     pub fn guard(&self, r: &Sample) -> Result<(), &'static str> {
         envelope(r, self.sd)?;
+        self.check_context(r)
+    }
+
+    fn check_context(&self, r: &Sample) -> Result<(), &'static str> {
         if (r[Blend] - self.blend).abs() > 0.01
             || (self.sd
                 && blend_at(self.blend_curve.as_ref(), self.blend)
@@ -380,13 +384,14 @@ impl Proposal {
     }
 
     pub fn cell(&self, r: &Sample) -> Option<(usize, usize)> {
+        self.lookup(axes(r, self.sd))
+    }
+
+    fn lookup(&self, [axis, rpm]: [f64; 2]) -> Option<(usize, usize)> {
         if self.sd {
-            Some((
-                near(&self.x, r[Absolute] - 760. * 0.01933677)?,
-                near(&self.y, r[Rpm])?,
-            ))
+            Some((near(&self.x, axis)?, near(&self.y, rpm)?))
         } else {
-            Some((0, near(&self.y, r[MafV])?))
+            Some((0, near(&self.y, axis)?))
         }
     }
 
@@ -442,89 +447,171 @@ impl Proposal {
     }
 }
 
-pub fn propose(
-    rows: &[Sample],
-    stage: &Stage,
-    doc: &RomDoc,
-    rd: &RomDef,
-    rt: &RamTuneSnapshot,
-    generation: u64,
-) -> Result<Proposal, String> {
-    let sd = match stage.key {
-        "maf" => false,
-        "sd" => true,
-        _ => return Err("Analysis only for this stage".into()),
-    };
-    let last = rows.last().ok_or("Collect a fresh live log first")?;
-    if let Some(why) = rows.iter().find_map(hazard) {
-        return Err(why.into());
+fn axes(r: &Sample, sd: bool) -> [f64; 2] {
+    [
+        if sd {
+            r[Absolute] - 760. * 0.01933677
+        } else {
+            r[MafV]
+        },
+        r[Rpm],
+    ]
+}
+
+#[derive(Clone)]
+struct Hit {
+    from: [f64; 2],
+    to: [f64; 2],
+    trim: f64,
+}
+
+// Keep only steady pairs. The ROM axes are resolved later, off the bus
+// thread. Shared blocks make live snapshots cheap even after a long run.
+#[derive(Clone, Default)]
+pub struct SessionEvidence {
+    blocks: Vec<Arc<Vec<Hit>>>,
+    previous: Option<Sample>,
+    ethanol_range: Option<(f64, f64)>,
+    overflow: bool,
+}
+
+impl SessionEvidence {
+    pub fn observe(&mut self, r: &Sample) {
+        let sd = r[AirMode] == 3.;
+        if super::report::evidence_guard(r, sd).is_err() {
+            *self = Self::default();
+            return;
+        }
+        if self.previous.as_ref().is_some_and(|a| {
+            !(1..=MAX_GAP_US).contains(&r.t_us.saturating_sub(a.t_us))
+                || a[AirMode] != r[AirMode]
+                || a[Blend] != r[Blend]
+                || a.has(Wb) != r.has(Wb)
+                || a.has(Ethanol) != r.has(Ethanol)
+                || self
+                    .ethanol_range
+                    .is_some_and(|(lo, hi)| r[Ethanol] < hi - 2. || r[Ethanol] > lo + 2.)
+        }) {
+            *self = Self::default();
+        }
+        if r.has(Ethanol) {
+            let v = r[Ethanol];
+            let (lo, hi) = self.ethanol_range.get_or_insert((v, v));
+            *lo = lo.min(v);
+            *hi = hi.max(v);
+        }
+        if let Some(a) = &self.previous
+            && envelope(a, sd).is_ok()
+            && envelope(r, sd).is_ok()
+            && steady(a, r, sd)
+            && !self.overflow
+        {
+            const BLOCK: usize = 1024;
+            if self.blocks.last().is_none_or(|b| b.len() == BLOCK) {
+                // Refuse to silently drop evidence or exhaust host memory.
+                if self.blocks.len() == 2048 {
+                    self.overflow = true;
+                    return;
+                }
+                self.blocks.push(Arc::new(Vec::with_capacity(BLOCK)));
+            }
+            Arc::make_mut(self.blocks.last_mut().unwrap()).push(Hit {
+                from: axes(a, sd),
+                to: axes(r, sd),
+                trim: trim(r),
+            });
+        }
+        self.previous = Some(r.clone());
     }
-    envelope(last, sd)?;
-    let mut p = Proposal::calibration(doc, rd, rt, sd, last)?;
-    p.generation = generation;
-    let mut bins: BTreeMap<(usize, usize), Vec<(i64, f64)>> = BTreeMap::new();
-    // Never let a single valid final row silence missing guard data.
-    for r in rows {
-        p.guard(r)?;
-        if p.wideband != r.has(Wb) || p.ethanol.is_some() != r.has(Ethanol) {
+
+    pub fn propose(
+        &self,
+        rows: &[Sample],
+        stage: &Stage,
+        doc: &RomDoc,
+        rd: &RomDef,
+        rt: &RamTuneSnapshot,
+        generation: u64,
+    ) -> Result<Proposal, String> {
+        let sd = match stage.key {
+            "maf" => false,
+            "sd" => true,
+            _ => return Err("Analysis only for this stage".into()),
+        };
+        let last = rows.last().ok_or("Collect a fresh live log first")?;
+        if let Some(why) = rows.iter().find_map(hazard) {
+            return Err(why.into());
+        }
+        envelope(last, sd)?;
+        let mut p = Proposal::calibration(doc, rd, rt, sd, last)?;
+        p.generation = generation;
+        if self.overflow {
             return Err(
-                "Incomplete wideband or ethanol coverage. Collect a fresh continuous window."
-                    .into(),
+                "Session evidence storage full. Restart logging before another trial.".into(),
             );
         }
+        if self.previous.as_ref().is_none_or(|r| r.t_us != last.t_us) {
+            return Err("Session evidence unavailable. Collect fresh steady hits.".into());
+        }
+        let mut bins: BTreeMap<(usize, usize), Vec<f64>> = BTreeMap::new();
+        // Never let a single valid final row silence missing guard data.
+        for r in rows {
+            super::report::evidence_guard(r, sd)?;
+            p.check_context(r)?;
+            if p.wideband != r.has(Wb) || p.ethanol.is_some() != r.has(Ethanol) {
+                return Err(
+                    "Incomplete wideband or ethanol coverage. Collect a fresh continuous window."
+                        .into(),
+                );
+            }
+        }
+        for pair in rows.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if !(1..=MAX_GAP_US).contains(&b.t_us.saturating_sub(a.t_us)) {
+                return Err("Log has timing gaps. Collect a continuous window.".into());
+            }
+        }
+        for hit in self.blocks.iter().flat_map(|block| block.iter()) {
+            if let Some(key) = p.lookup(hit.to)
+                && p.lookup(hit.from) == Some(key)
+            {
+                bins.entry(key).or_default().push(hit.trim);
+            }
+        }
+        for ((x, y), mut trims) in bins {
+            if trims.len() < MIN_CELL_HITS {
+                continue;
+            }
+            let error = median(&mut trims).unwrap();
+            if !(2.0..=8.).contains(&error)
+                || trims[trims.len() / 10] < 1.
+                || trims[9 * trims.len() / 10] - trims[trims.len() / 10] > 3.
+            {
+                continue;
+            }
+            if let Some(cell) = p.candidate(x, y, trims.len(), error) {
+                p.review.cells.push(cell);
+            }
+        }
+        if p.review.cells.is_empty() {
+            return Err(format!(
+                "No eligible cells. Each needs at least {MIN_CELL_HITS} steady hits near its breakpoint in this logging session, consistent +2 to +8% trim and room under the cumulative cap."
+            ));
+        }
+        p.validate_table()?;
+        let material = serde_json::to_vec(&(
+            &p.review,
+            generation,
+            p.slot,
+            p.blend,
+            p.ethanol,
+            p.wideband,
+            &p.original,
+            &p.verify_flash,
+            &p.revised,
+        ))
+        .map_err(|e| e.to_string())?;
+        p.review.id = crate::sha256_hex(&material);
+        Ok(p)
     }
-    for pair in rows.windows(2) {
-        let (a, b) = (&pair[0], &pair[1]);
-        if !(1..=MAX_GAP_US).contains(&b.t_us.saturating_sub(a.t_us)) {
-            return Err("Log has timing gaps. Collect a continuous window.".into());
-        }
-        if steady(a, b, sd)
-            && let Some(key) = p.cell(b)
-            && p.cell(a) == Some(key)
-        {
-            bins.entry(key)
-                .or_default()
-                .push((b.t_us - a.t_us, trim(b)));
-        }
-    }
-    for ((x, y), values) in bins {
-        // Only count qualifying intervals. Leaving the bin cannot supply
-        // the missing dwell time between two brief visits.
-        if values.len() < MIN_CELL_HITS
-            || values.iter().skip(1).map(|v| v.0).sum::<i64>() < 2_000_000
-        {
-            continue;
-        }
-        let mut trims: Vec<_> = values.iter().map(|v| v.1).collect();
-        let error = median(&mut trims).unwrap();
-        if !(2.0..=8.).contains(&error)
-            || trims[trims.len() / 10] < 1.
-            || trims[9 * trims.len() / 10] - trims[trims.len() / 10] > 3.
-        {
-            continue;
-        }
-        if let Some(cell) = p.candidate(x, y, values.len(), error) {
-            p.review.cells.push(cell);
-        }
-    }
-    if p.review.cells.is_empty() {
-        return Err(format!(
-            "No eligible cells. Each needs at least {MIN_CELL_HITS} steady hits spanning 2 s near its breakpoint, consistent +2 to +8% trim and room under the cumulative cap."
-        ));
-    }
-    p.validate_table()?;
-    let material = serde_json::to_vec(&(
-        &p.review,
-        generation,
-        p.slot,
-        p.blend,
-        p.ethanol,
-        p.wideband,
-        &p.original,
-        &p.verify_flash,
-        &p.revised,
-    ))
-    .map_err(|e| e.to_string())?;
-    p.review.id = crate::sha256_hex(&material);
-    Ok(p)
 }
