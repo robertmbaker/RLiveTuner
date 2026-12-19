@@ -150,7 +150,7 @@ fn ordinary_columns_record_sparse_push_and_poll_across_reselection() {
     );
     call("set_param_enabled", json!({"name":"IAT","enabled":true})).unwrap();
     let names = session.column_list();
-    session.set_recording(true);
+    session.set_recording(true).unwrap();
     let path = session.csv_path();
     call("set_dynamic_push_v2", mixed).unwrap();
     session.command(WorkerCommand::Start);
@@ -167,7 +167,7 @@ fn ordinary_columns_record_sparse_push_and_poll_across_reselection() {
     assert_eq!(session.column_list(), names);
     session.command(WorkerCommand::Stop);
     until(|| status()["active"] == false);
-    session.set_recording(false);
+    session.set_recording(false).unwrap();
     until(|| std::fs::read_to_string(&path).is_ok_and(|t| t.lines().count() > 35));
     let text = std::fs::read_to_string(&path).unwrap();
     let mut rows = text.lines();

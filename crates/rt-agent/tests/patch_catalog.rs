@@ -180,8 +180,14 @@ fn patch_catalog_and_window_are_connection_scoped_and_read_only() {
         rom_addr: 0x3000,
         rom_bytes: vec![1; 4],
     });
-    s.command(WorkerCommand::RamTuneAllocate { rom_addr: 0x3000 });
-    s.command(WorkerCommand::RamTuneActivate { rom_addr: 0x3000 });
+    s.command(WorkerCommand::RamTuneAllocate {
+        rom_addr: 0x3000,
+        on: true,
+    });
+    s.command(WorkerCommand::RamTuneActivate {
+        rom_addr: 0x3000,
+        on: true,
+    });
     wait(|| tune()["active_count"] == 1);
     let running = tune();
     assert_eq!(running["allocated_count"], 1);

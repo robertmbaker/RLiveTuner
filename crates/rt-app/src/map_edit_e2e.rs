@@ -232,7 +232,12 @@ fn step_menu_sets_the_nudge_and_trace_step() {
             press(&mut app, place);
         }
         press(&mut app, button);
-        assert_eq!(cell(&app), expected, "{place:?} {button}: {}", app.editor_note);
+        assert_eq!(
+            cell(&app),
+            expected,
+            "{place:?} {button}: {}",
+            app.editor_note
+        );
     }
     // a typed step below what the table stores says so
     app.sel.insert(0, (0, 0, 0, 0));
@@ -240,11 +245,21 @@ fn step_menu_sets_the_nudge_and_trace_step() {
     app.edit_step.insert((0, 0), "0.1".into());
     app.step_selection(&grid, 1.0);
     assert_eq!(cell(&app), "30");
-    assert!(app.editor_note.contains("changed nothing"), "{}", app.editor_note);
+    assert!(
+        app.editor_note.contains("changed nothing"),
+        "{}",
+        app.editor_note
+    );
 
     app.trace_cells.insert(0, (0, 0));
     let grid = app.grid_snapshot(0).unwrap();
-    for (step, expected) in [("4", "34"), ("", "34"), ("-4", "34"), ("inf", "34"), ("x", "34")] {
+    for (step, expected) in [
+        ("4", "34"),
+        ("", "34"),
+        ("-4", "34"),
+        ("inf", "34"),
+        ("x", "34"),
+    ] {
         app.edit_step.insert((0, 0), step.into());
         app.trace_bump(&grid, 1.0);
         assert_eq!(cell(&app), expected, "trace step {step:?}");
@@ -275,7 +290,11 @@ fn starting_step_fits_the_table() {
     ] {
         grid.cell_eng = vec![-max / 2.0, max];
         grid.resolution = resolution;
-        assert_eq!(super::map_grid_ui::default_step(&grid), want, "{max} {resolution:?}");
+        assert_eq!(
+            super::map_grid_ui::default_step(&grid),
+            want,
+            "{max} {resolution:?}"
+        );
     }
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -324,8 +343,10 @@ fn toolbar_applies_blends_and_reverts() {
 
 /// Publish axis readings for "Test Surface" as if sampled `age` ago.
 fn publish_axes(app: &RtApp, load: f64, rpm: f64, age: std::time::Duration) {
-    *app.session.columns.lock().unwrap() =
-        vec![("Load".into(), String::new()), ("RPM".into(), String::new())];
+    *app.session.columns.lock().unwrap() = vec![
+        ("Load".into(), String::new()),
+        ("RPM".into(), String::new()),
+    ];
     let worker = &app.session.worker;
     worker
         .latest
@@ -424,7 +445,9 @@ fn staged(app: &RtApp) -> Vec<u8> {
     let (reply, recv) = std::sync::mpsc::channel();
     app.session
         .command(rt_comms::worker::WorkerCommand::RamTuneBarrier { reply });
-    let rt = recv.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let rt = recv
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
     let t = rt.tables.iter().find(|t| t.rom_addr == 0x3000).unwrap();
     t.staged.clone().unwrap()
 }
@@ -462,11 +485,20 @@ fn loading_to_ram_switches_the_view_and_marks_the_copy_in_use() {
     press(&mut app, "Load to RAM");
     assert!(app.ram_loading.is_empty(), "{}", app.editor_note);
     assert!(from_ram(&app), "{}", app.editor_note);
-    assert!(app.sel.is_empty(), "a ROM selection must not carry over to the ECU");
+    assert!(
+        app.sel.is_empty(),
+        "a ROM selection must not carry over to the ECU"
+    );
     // loaded, but the ECU still runs the ROM copy
-    shows(&mut app, &["▶ ROM", "ECU RAM", "▶ ECU is using ROM", "Run from RAM"]);
+    shows(
+        &mut app,
+        &["▶ ROM", "ECU RAM", "▶ ECU is using ROM", "Run from RAM"],
+    );
     press(&mut app, "Run from RAM");
-    shows(&mut app, &["ROM", "▶ ECU RAM", "▶ ECU is using RAM", "Stop RAM run"]);
+    shows(
+        &mut app,
+        &["ROM", "▶ ECU RAM", "▶ ECU is using RAM", "Stop RAM run"],
+    );
 
     // edits and a whole-table revert stay in the copy on screen
     app.sel.insert(0, (0, 0, 0, 0));
@@ -523,7 +555,11 @@ fn failed_load_to_ram_stays_on_the_rom() {
     .unwrap();
     app.poll_ram_loading();
     assert!(app.ram_loading.is_empty() && app.grid_ram.is_empty());
-    assert!(app.editor_note.contains("window full"), "{}", app.editor_note);
+    assert!(
+        app.editor_note.contains("window full"),
+        "{}",
+        app.editor_note
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -741,5 +777,39 @@ fn unsaved_edits_show_until_saved_and_ask_before_they_are_dropped() {
     app.save_rom_now(None);
     assert_eq!(note(&mut app), "1 edited location(s) — saved");
     assert!(app.may_drop_rom_edits_if(|| panic!("already saved")));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_failed_recording_is_reported_without_pressing_stop() {
+    let (mut app, root) = fixture("rec-fail");
+    // a folder cannot be opened as the CSV file
+    app.session.record(true, || Ok(root.clone())).unwrap();
+    app.live_rec = Some((root.clone(), None));
+    let t0 = std::time::Instant::now();
+    while app.rec_note.is_empty() {
+        assert!(t0.elapsed().as_secs() < 5, "failure not shown");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.poll_files();
+    }
+    assert!(
+        app.rec_note.contains("CSV write failed"),
+        "{}",
+        app.rec_note
+    );
+    assert!(!app.session.recording() && app.live_rec.is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_rom_reader_that_dies_does_not_leave_the_editor_loading() {
+    let (mut app, root) = fixture("rom-dead");
+    app.rom_rx = crossbeam_channel::unbounded().1; // its sender is gone
+    app.rom_loading = true;
+    paint(&Context::default(), egui::vec2(900., 600.), vec![], |ui| {
+        app.editor_tab(ui);
+    });
+    assert!(!app.rom_loading);
+    assert!(app.editor_note.contains("stopped"), "{}", app.editor_note);
     std::fs::remove_dir_all(root).unwrap();
 }

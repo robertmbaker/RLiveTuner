@@ -46,11 +46,11 @@ fn mock_session_connects_and_flows() {
     let n = session.history.lock().unwrap().len();
     assert!(n >= 5, "history len {n}");
 
-    session.set_recording(true);
+    session.set_recording(true).unwrap();
     assert!(session.recording());
     // let a couple of frames pass through the CSV path
     thread::sleep(Duration::from_millis(150));
-    session.set_recording(false);
+    session.set_recording(false).unwrap();
     drop(session); // joins worker + csv threads
 }
 
@@ -60,9 +60,7 @@ fn mock_session_connects_and_flows() {
 #[test]
 #[ignore = "needs the private fixtures/ folder"]
 fn mock_session_param_list_follows_ecu_defs_private_files() {
-    let defs = rt_core::loggerdef::find_logger_defs(std::path::Path::new(
-        r"fixtures/SubaruDefs",
-    ));
+    let defs = rt_core::loggerdef::find_logger_defs(std::path::Path::new(r"fixtures/SubaruDefs"));
     let Some(path) = defs else {
         panic!("needs the private fixtures/ folder");
     };

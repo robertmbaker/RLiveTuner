@@ -80,7 +80,10 @@ pub(super) fn ramtune_load_table(s: &Session, args: &Value) -> Result<Value, Str
         rom_addr: ecu_addr,
         rom_bytes: bytes.clone(),
     });
-    s.command(WorkerCommand::RamTuneAllocate { rom_addr: ecu_addr });
+    s.command(WorkerCommand::RamTuneAllocate {
+        rom_addr: ecu_addr,
+        on: true,
+    });
     Ok(
         json!({"queued": true, "table": name, "rom_addr": format!("{ecu_addr:#08x}"),
               "len": bytes.len(),
@@ -88,18 +91,25 @@ pub(super) fn ramtune_load_table(s: &Session, args: &Value) -> Result<Value, Str
     )
 }
 
-pub(super) fn ramtune_toggle(s: &Session, args: &Value) -> Result<Value, String> {
+/// Run a loaded table from RAM, or go back to its ROM copy.
+pub(super) fn ramtune_run(s: &Session, args: &Value, on: bool) -> Result<Value, String> {
     let (tname, ecu_addr) = resolve_table_addr(s, args)?;
-    s.command(WorkerCommand::RamTuneActivate { rom_addr: ecu_addr });
+    s.command(WorkerCommand::RamTuneActivate {
+        rom_addr: ecu_addr,
+        on,
+    });
     Ok(
         json!({"queued": true, "table": tname, "rom_addr": format!("{ecu_addr:#08x}"),
-              "toggles": true, "note": "flips RAM-run state; verify via tune_state"}),
+              "run_from_ram": on, "note": "verify via tune_state"}),
     )
 }
 
 pub(super) fn ramtune_release(s: &Session, args: &Value) -> Result<Value, String> {
     let (name, ecu_addr) = resolve_table_addr(s, args)?;
-    s.command(WorkerCommand::RamTuneAllocate { rom_addr: ecu_addr });
+    s.command(WorkerCommand::RamTuneAllocate {
+        rom_addr: ecu_addr,
+        on: false,
+    });
     Ok(json!({"queued": true, "table": name, "rom_addr": format!("{ecu_addr:#08x}")}))
 }
 
@@ -237,8 +247,8 @@ pub(crate) fn allocated_table<'a>(
     name: &str,
 ) -> Result<&'a RamTableStatus, String> {
     let entry = rt.tables.iter().find(|t| t.rom_addr == ecu_addr);
-    let entry = entry
-        .ok_or_else(|| format!("{name} is not registered in the RAM live-tune window"))?;
+    let entry =
+        entry.ok_or_else(|| format!("{name} is not registered in the RAM live-tune window"))?;
     if !entry.allocated {
         return Err(format!("{name} has no RAM slot (ramtune_load_table first)"));
     }

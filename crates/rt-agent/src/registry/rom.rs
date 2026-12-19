@@ -13,9 +13,11 @@ use crate::hub::{RomState, Session};
 /// Opening or closing must not silently drop edits that are in no file.
 fn check_unsaved(open: &Option<RomState>, discard: bool) -> Result<(), String> {
     if !discard && open.as_ref().is_some_and(|rs| rs.doc.unsaved()) {
-        return Err("The open ROM has unsaved edits. Save them with save_rom first, or ask the \
+        return Err(
+            "The open ROM has unsaved edits. Save them with save_rom first, or ask the \
                     user and pass discard_unsaved: true to drop them."
-            .into());
+                .into(),
+        );
     }
     Ok(())
 }
@@ -243,18 +245,29 @@ pub(super) fn rom_table(rs: &crate::hub::RomState, args: &Value) -> Result<usize
     )
 }
 
-/// case-insensitive, whitespace-tolerant table lookup by name
+/// Table lookup by its full name, ignoring case and outer spaces. A partial
+/// name is refused with suggestions: an edit must never land on a guess.
 pub(crate) fn find_table(tables: &[rt_core::maps::TableDef], q: &str) -> Result<usize, String> {
     let ql = q.trim().to_lowercase();
     tables
         .iter()
         .position(|t| t.name.trim().to_lowercase() == ql)
-        .or_else(|| {
-            tables
+        .ok_or_else(|| {
+            let close: Vec<_> = tables
                 .iter()
-                .position(|t| t.name.trim().to_lowercase().contains(&ql))
+                .map(|t| t.name.trim())
+                .filter(|name| !ql.is_empty() && name.to_lowercase().contains(&ql))
+                .take(8)
+                .collect();
+            if close.is_empty() {
+                format!("no such table: {q}")
+            } else {
+                format!(
+                    "no such table: {q}; use a full name, such as: {}",
+                    close.join(" | ")
+                )
+            }
         })
-        .ok_or_else(|| format!("no such table: {q}"))
 }
 
 /// ECU flash address + byte length of a table's *cell block* (defs store

@@ -110,17 +110,7 @@ fn audit_execution(
 ) {
     match out {
         Ok(_) => s.audit(caller, tool, args, success),
-        Err(err)
-            if tool == "capture_active_dtcs"
-                || tool == crate::flash_backup::TOOL
-                || tool == crate::flash_backup::TOOL_PHYSICAL
-                || tool == crate::flash_write::TOOL
-                || tool == crate::flash_write::TOOL_RESTORE
-                || crate::diagnostics::operation(tool).is_some() =>
-        {
-            s.audit(caller, tool, args, &format!("error: {err}"));
-        }
-        Err(_) => {}
+        Err(err) => s.audit(caller, tool, args, &format!("error: {err}")),
     }
 }
 
@@ -205,7 +195,8 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             Ok(json!({"requested": true}))
         }
         "ramtune_load_table" => ramtune::ramtune_load_table(s, args),
-        "ramtune_enable" | "ramtune_disable" => ramtune::ramtune_toggle(s, args),
+        "ramtune_enable" => ramtune::ramtune_run(s, args, true),
+        "ramtune_disable" => ramtune::ramtune_run(s, args, false),
         "ramtune_release" => ramtune::ramtune_release(s, args),
         "ramtune_pull" => ramtune::ramtune_pull(s),
         "commit_live_tune_to_rom" => ramtune::commit_live_tune_to_rom(s, args),
@@ -215,7 +206,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         "add_log_marker" => logging::add_log_marker(s, args),
         "set_recording" => {
             let on = req_bool(args, "on")?;
-            s.set_recording(on);
+            s.set_recording(on)?;
             Ok(json!({"recording": on, "csv_path": s.csv_path().display().to_string()}))
         }
         "get_gauge_dashboard" => Ok(json!(s.gauge_dashboard()?)),

@@ -84,7 +84,7 @@ fn marker_ui_uses_configured_key_once_per_press_and_accepts_manual_markers_with_
     assert!(label(&out, "Pressed").is_some());
     assert!(s.worker.markers.events().is_empty());
     // Starting REC cancels Test. A repeated event for the already-held key does not mark.
-    s.set_recording(true);
+    s.set_recording(true).unwrap();
     frame(
         &ctx,
         &mut app,
@@ -126,7 +126,7 @@ fn marker_ui_uses_configured_key_once_per_press_and_accepts_manual_markers_with_
     click(&ctx, &mut app, add);
     assert_eq!(s.worker.markers.events()[2].label, "Manual pull");
 
-    s.set_recording(false);
+    s.set_recording(false).unwrap();
     let path = s.csv_path();
     let deadline = Instant::now() + Duration::from_secs(3);
     while s.csv_write_result(&path).is_none() {

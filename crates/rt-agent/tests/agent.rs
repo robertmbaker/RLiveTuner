@@ -633,3 +633,41 @@ fn physical_ecu_backup_is_gated_by_capability_before_any_traffic() {
     let ws = registry::call(&s, "worker_status", &json!({}), "agent").unwrap();
     assert!(ws["ecu_backup_profile"].is_null());
 }
+
+#[test]
+fn a_web_request_to_the_mcp_port_runs_nothing() {
+    use std::io::Read;
+    let s = mock_hub();
+    let port = s.mcp_port.load(Ordering::Relaxed);
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"stop_logging","arguments":{}}});
+    for request in [
+        format!("POST / HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\n\r\n{body}\n"),
+        format!("not json\n{body}\n"),
+    ] {
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        sock.write_all(request.as_bytes()).unwrap();
+        // the server hangs up; a reset is as good as an end of file
+        let mut reply = Vec::new();
+        if let Err(e) = sock.read_to_end(&mut reply) {
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}");
+        }
+        assert!(!String::from_utf8_lossy(&reply).contains("queued"));
+        assert!(s.pending.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn failed_agent_actions_are_audited() {
+    let s = mock_hub();
+    s.set_policy(Policy::Unattended);
+    let args = json!({"name": format!("no table {}", std::process::id())});
+    registry::call(&s, "ramtune_load_table", &args, "agent").unwrap_err();
+    let body = std::fs::read_to_string(&s.audit_path).unwrap();
+    assert!(
+        body.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .any(|r| r["args"] == args && r["outcome"].as_str().unwrap().starts_with("error:"))
+    );
+}

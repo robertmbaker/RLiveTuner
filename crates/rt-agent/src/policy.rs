@@ -54,6 +54,7 @@ pub fn audit(path: &Path, caller: &str, tool: &str, args: &Value, outcome: &str)
         "outcome": outcome,
     });
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{rec}");
+        // One write, so that records of concurrent callers cannot mix.
+        let _ = f.write_all(format!("{rec}\n").as_bytes());
     }
 }

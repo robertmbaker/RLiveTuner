@@ -294,9 +294,13 @@ fn parse_ihex(text: &str) -> Result<(u32, Vec<u8>, HexStyle)> {
                 lineno + 1
             )));
         };
-        let Ok(bytes) = (0..body.len() / 2)
-            .map(|i| u8::from_str_radix(&body[i * 2..i * 2 + 2], 16))
-            .collect::<std::result::Result<Vec<u8>, _>>()
+        // Two digits at a time; the line may hold any text.
+        let digit = |c: &u8| char::from(*c).to_digit(16);
+        let Some(bytes) = body
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| Some((digit(&pair[0])? << 4 | digit(&pair[1])?) as u8))
+            .collect::<Option<Vec<u8>>>()
         else {
             return Err(Error::Parse(format!(
                 "hex line {}: bad hex digits",
@@ -321,19 +325,25 @@ fn parse_ihex(text: &str) -> Result<(u32, Vec<u8>, HexStyle)> {
             )));
         }
         let data = &bytes[4..4 + count];
+        let paragraph = || match data {
+            [high, low] => Ok(u32::from(*high) << 8 | u32::from(*low)),
+            _ => Err(Error::Parse(format!(
+                "hex line {}: an address record needs 2 bytes",
+                lineno + 1
+            ))),
+        };
         match typ {
+            0x00 if data.is_empty() => {}
             0x00 => recs.push(Rec {
                 abs: base + addr,
                 data: data.to_vec(),
             }),
             0x01 => break,
             0x02 => {
-                base = ((data[0] as u32) << 8 | data[1] as u32) << 4;
+                base = paragraph()? << 4;
                 style = HexStyle::Segment;
             }
-            0x04 => {
-                base = ((data[0] as u32) << 8 | data[1] as u32) << 16;
-            }
+            0x04 => base = paragraph()? << 16,
             _ => {} // 0x03/0x05 segment/start address: ignored
         }
     }
@@ -343,9 +353,10 @@ fn parse_ihex(text: &str) -> Result<(u32, Vec<u8>, HexStyle)> {
     let min = recs.iter().map(|r| r.abs).min().unwrap();
     let max = recs
         .iter()
-        .map(|r| r.abs + r.data.len() as u32 - 1)
-        .max()
-        .unwrap();
+        .map(|r| r.abs.checked_add(r.data.len() as u32 - 1))
+        .collect::<Option<Vec<_>>>()
+        .and_then(|ends| ends.into_iter().max())
+        .ok_or_else(|| Error::Parse("hex data runs past the 32-bit address range".into()))?;
     if max - min > 8 * 1024 * 1024 {
         return Err(Error::Parse(format!(
             "hex image spans {} bytes — looks wrong",
@@ -1933,6 +1944,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn damaged_hex_files_are_errors_not_crashes() {
+        for text in [
+            ":00000002FE",   // segment address without its 2 bytes
+            ":0100000401FA", // linear address with 1 byte
+            ":0é00000",      // not ASCII
+            ":é",
+            ":0000000000\n:00000001FF", // no data
+            ":+1000000FF",
+            ":02000004FFFFFC\n:02FFFF000000FE\n:02FFFF000102FB\n", // past 4 GiB
+        ] {
+            assert!(parse_ihex(text).is_err(), "{text}");
+        }
+        // an empty data record among real ones carries nothing
+        let (origin, image, _) =
+            parse_ihex(":0000000000\n:0100100055 9A\n".replace(' ', "").as_str()).unwrap();
+        assert_eq!((origin, image), (0x10, vec![0x55]));
+    }
+
+    #[test]
     fn st_roundtrip() {
         for (st, v) in [
             (ST::U8, 200.0),
@@ -1960,7 +1990,10 @@ mod tests {
             let st = ST::parse(name).unwrap();
             assert_eq!(st.decode(&[0xFF; 4], Endian::Big), negative, "{name}");
         }
-        assert_eq!(ST::parse("int8").unwrap().encode(-10.0, Endian::Big), [0xF6]);
+        assert_eq!(
+            ST::parse("int8").unwrap().encode(-10.0, Endian::Big),
+            [0xF6]
+        );
     }
 
     #[test]
@@ -2154,12 +2187,8 @@ mod tests {
     #[test]
     #[ignore = "needs the private fixtures/ folder"]
     fn real_a2tb000n_private_files() {
-        let bin = Path::new(
-            r"fixtures/08-USDM-LGT-LTD-5MT.hex",
-        );
-        let xml = Path::new(
-            r"fixtures/A2TB000N.MeRpMoD.Switch.Testing.v00.60.d16.11.17.1514.xml",
-        );
+        let bin = Path::new(r"fixtures/08-USDM-LGT-LTD-5MT.hex");
+        let xml = Path::new(r"fixtures/A2TB000N.MeRpMoD.Switch.Testing.v00.60.d16.11.17.1514.xml");
         if !bin.exists() || !xml.exists() {
             panic!("needs the private fixtures/ folder");
         }

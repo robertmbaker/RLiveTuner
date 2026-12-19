@@ -459,7 +459,14 @@ impl RtApp {
         self.draw_rom_compare(ui.ctx());
         // background open_rom may have finished — drain before painting
         if self.rom_loading {
-            if let Ok(r) = self.rom_rx.try_recv() {
+            let result = match self.rom_rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(crossbeam_channel::TryRecvError::Empty) => None,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    Some(Err("the ROM reader stopped unexpectedly".into()))
+                }
+            };
+            if let Some(r) = result {
                 self.rom_loading = false;
                 match r {
                     Ok(v) => {

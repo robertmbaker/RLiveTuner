@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use egui::{Align, Color32, Layout, Sense, Shape, Stroke, Ui, vec2};
 use rt_comms::log_compare::{
-    Align as TimeAlign, Comparison, Delta, Lane, Metric, Recording, SessionReport, compare,
+    Align as TimeAlign, Comparison, Delta, Lane, Metric, Recording, SessionReport, compare, joined,
     session_report,
 };
 use serde_json::json;
@@ -448,8 +448,11 @@ impl LogComparison {
 
     fn delta_at(&self, lane: &Lane, t: f64) -> Option<f64> {
         let (times, d) = self.delta_of(lane)?;
-        let k = times.partition_point(|&x| x <= t * 1000.).checked_sub(1)?;
-        d.values[k].filter(|_| t * 1000. - times[k] <= GAP_S * 1000.)
+        let end = times.partition_point(|&x| x <= t * 1000.);
+        (0..end)
+            .rev()
+            .take_while(|&k| t * 1000. - times[k] <= GAP_S * 1000.)
+            .find_map(|k| d.values[k])
     }
 
     fn channel(&self, lane: &Lane, at: f64) -> Channel {
@@ -519,17 +522,14 @@ impl LogComparison {
             .filter_map(|(i, src)| {
                 let v = src.log.values(lane)?;
                 let t = &src.log.times_ms;
+                let joins = joined(t, v, self.gap_s * 1000.);
                 let runs = trace_window(
                     t,
                     self.offset(i),
                     view.from,
                     view.to,
                     |i| v[i].is_finite().then_some(v[i]),
-                    |i| {
-                        v[i - 1].is_finite()
-                            && v[i].is_finite()
-                            && t[i] - t[i - 1] <= self.gap_s * 1000.
-                    },
+                    |i| joins[i],
                 );
                 Some(Trace {
                     style: match self.role(i) {
@@ -727,13 +727,12 @@ fn trace_window(
     let mut runs = Vec::new();
     let mut run = Vec::new();
     for i in start..end {
-        let v = value(i);
-        if !run.is_empty() && (v.is_none() || !join(i)) {
+        // rows without this channel do not break the line
+        let Some(v) = value(i) else { continue };
+        if !run.is_empty() && !join(i) {
             runs.push(std::mem::take(&mut run));
         }
-        if let Some(v) = v {
-            run.push((time(i), v));
-        }
+        run.push((time(i), v));
     }
     if !run.is_empty() {
         runs.push(run);

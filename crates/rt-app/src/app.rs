@@ -201,7 +201,8 @@ pub struct RtApp {
     mgr_new: VehicleDraft,
     /// A stopped REC take awaiting the CSV writer's final flush.
     pending_rec_file: Option<(PathBuf, Option<RecordingOwner>)>,
-    recording_owner: Option<RecordingOwner>,
+    /// the take started from this window, until it ends for any reason
+    live_rec: Option<(PathBuf, Option<RecordingOwner>)>,
     marker: marker_ui::MarkerUi,
     wideband: wideband_ui::Panel,
     /// path shown next to REC / opened by the folder button: the
@@ -377,7 +378,7 @@ impl RtApp {
             mgr_new_open: false,
             mgr_new: VehicleDraft::default(),
             pending_rec_file: None,
-            recording_owner: None,
+            live_rec: None,
             marker: Default::default(),
             wideband: Default::default(),
             rec_shown: None,
@@ -459,7 +460,11 @@ impl RtApp {
         };
         let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), Sense::hover());
         ui.painter().circle_filled(rect.center(), 4.0, state_color);
-        let adapter_shown = if st.interface.is_empty() { "no adapter" } else { &st.interface };
+        let adapter_shown = if st.interface.is_empty() {
+            "no adapter"
+        } else {
+            &st.interface
+        };
         ui.label(format!("{} · {}", adapter_shown, st.protocol));
         ui.label(format!("[{}]", st.state));
         if !st.ecu_id.is_empty() {
@@ -471,12 +476,18 @@ impl RtApp {
                 (n, false) => format!(" ({n} edited)"),
                 (n, true) => format!(" ({n} edited, unsaved)"),
             };
-            ui.label(format!("ROM {}{edits}", rs.store.roms[rs.rom_def_idx].xmlid));
+            ui.label(format!(
+                "ROM {}{edits}",
+                rs.store.roms[rs.rom_def_idx].xmlid
+            ));
         }
         // open vehicle context (manager tab) — every tune/log filed
         // from here belongs to this vehicle (SPEC.md §8.1)
         if self.mgr_vehicle.is_some() && st.vin_conflict(&self.mgr_saved_vin) {
-            if ui.button(egui::RichText::new("VIN mismatch - check Vehicles").color(theme::BAD)).clicked() {
+            if ui
+                .button(egui::RichText::new("VIN mismatch - check Vehicles").color(theme::BAD))
+                .clicked()
+            {
                 self.tab = Tab::Manager;
             }
         } else if !self.mgr_vehicle_name.is_empty() {
@@ -488,10 +499,15 @@ impl RtApp {
             ui.label(format!("{:.1} Hz (adapter max)", st.actual_sample_hz))
                 .on_hover_text("unpaced adapter (OpenPort): no artificial poll cap — rate is bounded by the adapter and ECU responses");
         } else {
-            ui.label(format!("{:.1}/{} Hz", st.actual_sample_hz, st.target_sample_hz));
+            ui.label(format!(
+                "{:.1}/{} Hz",
+                st.actual_sample_hz, st.target_sample_hz
+            ));
         }
         if crate::dynamic_push_v2_ui::available(&st)
-            && st.running && st.dynamic_push_v2.active && st.push_hz > 0.0
+            && st.running
+            && st.dynamic_push_v2.active
+            && st.push_hz > 0.0
         {
             ui.colored_label(theme::GOOD, format!("Push v2 {:.0} Hz", st.push_hz))
                 .on_hover_text("Decoded v2 sample frames per second, not per-channel sample rate");
@@ -501,8 +517,17 @@ impl RtApp {
             ui.colored_label(theme::WARN, format!("drops {}", st.dropped_samples));
         }
         if let Some(error) = &st.last_poll_error {
-            ui.colored_label(theme::BAD, format!("A8 poll: {} errors · {} timeouts", st.write_errors, st.poll_timeouts))
-                .on_hover_text(format!("Last failure: {error}\nCurrent A8 plan: {} addresses", st.poll_addresses));
+            ui.colored_label(
+                theme::BAD,
+                format!(
+                    "A8 poll: {} errors · {} timeouts",
+                    st.write_errors, st.poll_timeouts
+                ),
+            )
+            .on_hover_text(format!(
+                "Last failure: {error}\nCurrent A8 plan: {} addresses",
+                st.poll_addresses
+            ));
         }
         if !self.adapter_note.is_empty() {
             ui.colored_label(
@@ -514,7 +539,10 @@ impl RtApp {
                 &self.adapter_note,
             );
         }
-        let mcp = self.session.mcp_port.load(std::sync::atomic::Ordering::Relaxed);
+        let mcp = self
+            .session
+            .mcp_port
+            .load(std::sync::atomic::Ordering::Relaxed);
         ui.colored_label(theme::MUTED, format!("MCP:{mcp}"));
     }
 
@@ -551,15 +579,9 @@ impl RtApp {
             {
                 if let Some(dir) = csv.parent() {
                     #[cfg(windows)]
-                    std::process::Command::new("explorer")
-                        .arg(dir)
-                        .spawn()
-                        .ok();
+                    std::process::Command::new("explorer").arg(dir).spawn().ok();
                     #[cfg(not(windows))]
-                    std::process::Command::new("xdg-open")
-                        .arg(dir)
-                        .spawn()
-                        .ok();
+                    std::process::Command::new("xdg-open").arg(dir).spawn().ok();
                 }
             }
             ui.separator();
@@ -569,7 +591,11 @@ impl RtApp {
         if ui
             .selectable_label(
                 st.security_unlocked,
-                if st.security_unlocked { "🔓 27" } else { "🔒 27" },
+                if st.security_unlocked {
+                    "🔓 27"
+                } else {
+                    "🔒 27"
+                },
             )
             .on_hover_text("request security access (service 0x27)")
             .clicked()
@@ -682,25 +708,25 @@ impl RtApp {
         {
             return;
         }
-        self.session.set_recording(!rec);
-        if rec {
-            // stopped: file it once the writer has flushed
-            let p = self.session.csv_path();
-            if !p.as_os_str().is_empty() {
-                self.pending_rec_file = Some((p, self.recording_owner.take()));
-            }
-        } else {
+        if let Err(e) = self.session.set_recording(!rec) {
+            self.rec_note = format!("not recording: {e}");
+            return;
+        }
+        // a stopped take is picked up by poll_files
+        if !rec {
             let connection_epoch = self.session.worker.status.load().connection_epoch;
-            self.recording_owner = self
-                .mgr_store
-                .as_ref()
-                .zip(self.mgr_vehicle.as_ref())
-                .map(|(store, vid)| RecordingOwner {
-                    root: store.root().to_owned(),
-                    vehicle: vid.clone(),
-                    connection_epoch,
-                });
-            self.rec_shown = Some(self.session.csv_path());
+            let owner =
+                self.mgr_store
+                    .as_ref()
+                    .zip(self.mgr_vehicle.as_ref())
+                    .map(|(store, vid)| RecordingOwner {
+                        root: store.root().to_owned(),
+                        vehicle: vid.clone(),
+                        connection_epoch,
+                    });
+            let path = self.session.csv_path();
+            self.live_rec = Some((path.clone(), owner));
+            self.rec_shown = Some(path);
             self.rec_note.clear();
         }
     }
@@ -740,21 +766,23 @@ impl RtApp {
             // These tabs are made of panels with margins of their own.
             frame = frame.inner_margin(0.0);
         }
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| match self.tab {
-            Tab::Manager => {
-                self.manager_tab(ui);
-                self.session.set_dtc_vehicle(self.mgr_vehicle.as_deref());
-            }
-            Tab::Logger => self.logger_tab(ui),
-            Tab::Telemetry => self.telemetry_tab(ui),
-            Tab::Editor => self.editor_tab(ui),
-            Tab::Diagnostics => {
-                let epoch = self.session.set_dtc_vehicle(self.mgr_vehicle.as_deref());
-                self.active_dtcs
-                    .show(ui, &self.session, epoch, &mut self.diagnostics);
-            }
-            Tab::LogCfg => self.logcfg_tab(ui),
-        });
+        egui::CentralPanel::default()
+            .frame(frame)
+            .show(ui, |ui| match self.tab {
+                Tab::Manager => {
+                    self.manager_tab(ui);
+                    self.session.set_dtc_vehicle(self.mgr_vehicle.as_deref());
+                }
+                Tab::Logger => self.logger_tab(ui),
+                Tab::Telemetry => self.telemetry_tab(ui),
+                Tab::Editor => self.editor_tab(ui),
+                Tab::Diagnostics => {
+                    let epoch = self.session.set_dtc_vehicle(self.mgr_vehicle.as_deref());
+                    self.active_dtcs
+                        .show(ui, &self.session, epoch, &mut self.diagnostics);
+                }
+                Tab::LogCfg => self.logcfg_tab(ui),
+            });
         crate::gauge_ui::poll_sound(&self.session);
 
         // Ctrl/Cmd+S saves the edited ROM from anywhere while a ROM is
@@ -823,14 +851,35 @@ impl RtApp {
 
     /// Collect finished recordings and background log parses.
     fn poll_files(&mut self) {
+        // The take ended: stopped here or by an agent, or its file failed.
+        if self.pending_rec_file.is_none()
+            && self
+                .live_rec
+                .as_ref()
+                .is_some_and(|(p, _)| !self.session.recording() || self.session.csv_path() != *p)
+        {
+            self.pending_rec_file = self.live_rec.take();
+        }
         // Wait for the exact take to flush, including markers after its last sample.
         if let Some((p, _)) = &self.pending_rec_file
             && let Some(result) = self.session.csv_write_result(p)
         {
             let (p, owner) = self.pending_rec_file.take().unwrap();
             match result {
-                Ok(_) => self.file_recording(&p, owner),
-                Err(err) => self.rec_note = format!("CSV write failed: {err}"),
+                Ok(done) => {
+                    self.file_recording(&p, owner);
+                    if done.dropped > 0 {
+                        let lost = format!("{} samples lost, disk too slow", done.dropped);
+                        self.rec_note = if self.rec_note.is_empty() {
+                            lost
+                        } else {
+                            format!("{} \u{b7} {lost}", self.rec_note)
+                        };
+                    }
+                }
+                Err(err) => {
+                    self.rec_note = format!("recording stopped, CSV write failed: {err}");
+                }
             }
         }
 
@@ -918,6 +967,8 @@ impl RtApp {
 impl eframe::App for RtApp {
     fn on_exit(&mut self) {
         self.save_defs_if_changed();
+        // Background work may still hold the session, so do not rely on its drop.
+        self.session.finish_recording();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

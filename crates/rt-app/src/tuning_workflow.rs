@@ -203,7 +203,10 @@ mod tests {
             rom_addr: 0x3000,
             rom_bytes: vec![9, 8, 7, 6],
         });
-        s.command(WorkerCommand::RamTuneAllocate { rom_addr: 0x3000 });
+        s.command(WorkerCommand::RamTuneAllocate {
+            rom_addr: 0x3000,
+            on: true,
+        });
         let (reply, recv) = std::sync::mpsc::channel();
         s.command(WorkerCommand::RamTuneBarrier { reply });
         recv.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -222,7 +225,10 @@ mod tests {
             rom_addr: 0x3100,
             rom_bytes: vec![1, 2, 3, 4],
         });
-        s.command(WorkerCommand::RamTuneAllocate { rom_addr: 0x3100 });
+        s.command(WorkerCommand::RamTuneAllocate {
+            rom_addr: 0x3100,
+            on: true,
+        });
         let (reply, recv) = std::sync::mpsc::channel();
         s.command(WorkerCommand::RamTuneBarrier { reply });
         recv.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -328,7 +334,10 @@ impl RtApp {
     }
 
     fn accept_read(&mut self, report: &Value) {
-        let Some(path) = report["archive_path"].as_str().or_else(|| report["path"].as_str()) else {
+        let Some(path) = report["archive_path"]
+            .as_str()
+            .or_else(|| report["path"].as_str())
+        else {
             return;
         };
         if let Some(vid) = self.workflow.list_under.take() {

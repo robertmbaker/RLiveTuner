@@ -144,7 +144,7 @@ fn definition_switch_is_read_only_and_requires_release_per_take_and_link() {
         "test must not start telemetry"
     );
     assert!(s.worker.markers.events().is_empty());
-    s.set_recording(true); // switch is already held
+    s.set_recording(true).unwrap(); // switch is already held
     assert!(!s.marker_status().testing);
     s.command(WorkerCommand::Start);
     until(|| s.worker.status.load().total_samples > 2 && s.marker_status().pressed == Some(true));
@@ -174,7 +174,7 @@ fn definition_switch_is_read_only_and_requires_release_per_take_and_link() {
         "held switch at reconnect is not a press"
     );
     press(2);
-    s.set_recording(false);
+    s.set_recording(false).unwrap();
     let path = s.csv_path();
     until(|| s.csv_write_result(&path).is_some());
     s.csv_write_result(&path).unwrap().unwrap();
@@ -258,16 +258,16 @@ fn mcp_marker_tools_are_discoverable_policy_gated_and_round_trip_labels() {
         call(names[3], json!({"label":label}))["result"]["isError"],
         true
     );
-    s.set_recording(true);
+    s.set_recording(true).unwrap();
     assert!(!s.marker_status().testing);
     assert_ne!(
         call(names[3], json!({"label":label}))["result"]["isError"],
         true
     );
-    s.set_recording(false);
+    s.set_recording(false).unwrap();
     let path = s.csv_path();
     until(|| s.csv_write_result(&path).is_some());
-    assert_eq!(s.csv_write_result(&path).unwrap().unwrap(), 0);
+    assert_eq!(s.csv_write_result(&path).unwrap().unwrap().rows, 0);
     let log = read_log_csv(&path).unwrap();
     assert_eq!(log.markers[0].label, label);
     assert_eq!(log.markers[0].time_ms, 0.0);

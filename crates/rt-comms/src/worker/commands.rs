@@ -182,11 +182,11 @@ impl Worker {
                 rom_addr,
                 rom_bytes,
             }),
-            WorkerCommand::RamTuneAllocate { rom_addr } => {
-                self.ramtune(RtOp::Allocate { rom_addr });
+            WorkerCommand::RamTuneAllocate { rom_addr, on } => {
+                self.ramtune(RtOp::Allocate { rom_addr, on });
             }
-            WorkerCommand::RamTuneActivate { rom_addr } => {
-                self.ramtune(RtOp::Activate { rom_addr });
+            WorkerCommand::RamTuneActivate { rom_addr, on } => {
+                self.ramtune(RtOp::Activate { rom_addr, on });
             }
             WorkerCommand::RamTuneEditCells { rom_addr, edit } => {
                 self.ramtune(RtOp::EditCells { rom_addr, edit });
@@ -340,9 +340,7 @@ impl Worker {
         if crate::wideband_analysis::managed(&name) {
             return;
         }
-        if (enabled || !self.on_push(&name))
-            && self.translator.set_param_enabled(&name, enabled)
-        {
+        if (enabled || !self.on_push(&name)) && self.translator.set_param_enabled(&name, enabled) {
             self.replan_pending = true;
         }
     }

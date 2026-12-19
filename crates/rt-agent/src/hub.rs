@@ -23,8 +23,6 @@ use rt_core::defs::builtin_param_set;
 use rt_core::maps::{DefStore, RomDoc};
 use rt_core::snapshot::SampleFrame;
 
-#[path = "wideband.rs"]
-mod wideband;
 #[path = "artifact_session.rs"]
 mod artifact_session;
 #[path = "dtc_session.rs"]
@@ -33,6 +31,8 @@ mod dtc_session;
 mod gauge_session;
 #[path = "marker_session.rs"]
 mod marker_session;
+#[path = "wideband.rs"]
+mod wideband;
 pub use dtc_session::{DtcHistory, DtcTarget};
 pub use gauge_session::GaugeDashboardView;
 use rt_core::translator::Translator;
@@ -48,7 +48,17 @@ pub struct RomState {
     pub rom_def_idx: usize,
 }
 
+/// A finished recording file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CsvDone {
+    pub rows: u64,
+    /// Samples left out because the disk could not keep up.
+    pub dropped: u64,
+}
+
 struct CsvTake {
+    id: u64,
+    dropped: Arc<AtomicU64>,
     tx: Sender<TakeInput>,
     from_micros: i64,
     layout: ColumnLayout,
@@ -58,7 +68,11 @@ struct CsvTake {
 
 impl CsvTake {
     fn write(&mut self, mut frame: SampleFrame, layout: &Arc<ColumnLayout>) {
-        if frame.t_micros < self.from_micros || self.tx.len() >= 8192 {
+        if frame.t_micros < self.from_micros {
+            return;
+        }
+        if self.tx.len() >= 8192 {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
         if !self
@@ -107,6 +121,8 @@ mod csv_schema_tests {
         ]);
         let (tx, rx) = bounded(1);
         let mut take = CsvTake {
+            id: 1,
+            dropped: Arc::default(),
             tx,
             from_micros: 0,
             layout,
@@ -158,7 +174,7 @@ pub struct Session {
     next_take_id: AtomicU64,
     take_schema_gate: Mutex<()>,
     csv_thread: Mutex<Option<thread::JoinHandle<()>>>,
-    csv_finished: Arc<Mutex<VecDeque<(PathBuf, Result<u64, String>)>>>,
+    csv_finished: Arc<Mutex<VecDeque<(PathBuf, Result<CsvDone, String>)>>>,
     /// last CSV file produced by set_recording (empty until the
     /// first REC press); a NEW timestamped file is made per press
     csv_path: Mutex<PathBuf>,
@@ -315,7 +331,7 @@ impl Session {
         self.csv_path.lock().unwrap().clone()
     }
 
-    pub fn csv_write_result(&self, path: &std::path::Path) -> Option<Result<u64, String>> {
+    pub fn csv_write_result(&self, path: &std::path::Path) -> Option<Result<CsvDone, String>> {
         self.csv_finished
             .lock()
             .unwrap()
@@ -327,18 +343,37 @@ impl Session {
     /// Toggle CSV recording; starting spawns the dedicated writer
     /// thread on a FRESH timestamped file (so back-to-back REC
     /// presses never clobber an earlier take), stopping drops its
-    /// sender so write_csv flushes + exits.
-    pub fn set_recording(&self, on: bool) {
+    /// sender so write_csv flushes + exits. Fails if the file cannot be
+    /// created. A write that fails later ends the recording; see
+    /// `csv_write_result`.
+    pub fn set_recording(&self, on: bool) -> Result<(), String> {
+        self.record(on, fresh_csv_path)
+    }
+
+    /// `set_recording` with a chosen file, so tests can make it fail.
+    #[doc(hidden)]
+    pub fn record(
+        &self,
+        on: bool,
+        new_path: impl FnOnce() -> std::io::Result<PathBuf>,
+    ) -> Result<(), String> {
         let _schema_guard = self.take_schema_gate.lock().unwrap();
         let mut marker_config = self.marker_config.lock().unwrap();
         let mut cur = self.csv_tx.lock().unwrap();
         if on && cur.is_none() {
             self.cancel_marker_test(&mut marker_config);
+            let path = match new_path() {
+                Ok(path) => path,
+                Err(e) => {
+                    self.csv_path.lock().unwrap().clear();
+                    log::error!("cannot reserve recording CSV path: {e}");
+                    return Err(format!("cannot create the recording file: {e}"));
+                }
+            };
             let (tx, rx) = unbounded::<TakeInput>();
-            let take = Arc::new(MarkerTake {
-                id: self.next_take_id.fetch_add(1, Ordering::Relaxed),
-                tx: tx.clone(),
-            });
+            let id = self.next_take_id.fetch_add(1, Ordering::Relaxed);
+            let take = Arc::new(MarkerTake { id, tx: tx.clone() });
+            let dropped = Arc::new(AtomicU64::new(0));
             let from_micros = self.worker.markers.now_micros();
             let layout = self.column_list();
             let names: Vec<String> = layout
@@ -346,32 +381,45 @@ impl Session {
                 .map(|(name, unit)| rt_comms::log_compare::tagged_header(name, unit))
                 .collect();
             *cur = Some(CsvTake {
+                id,
+                dropped: dropped.clone(),
                 tx,
                 from_micros,
                 layout,
                 source: None,
                 projection: None,
             });
-            let path = match fresh_csv_path() {
-                Ok(path) => path,
-                Err(e) => {
-                    *cur = None;
-                    self.csv_path.lock().unwrap().clear();
-                    log::error!("cannot reserve recording CSV path: {e}");
-                    return;
-                }
-            };
             *self.csv_path.lock().unwrap() = path.clone();
             drop(cur);
             self.worker.markers.set_take(Some(take));
             let finished = self.csv_finished.clone();
+            let current = self.csv_tx.clone();
+            let markers = self.worker.markers.clone();
             let th = thread::Builder::new()
                 .name("rt-csv".into())
                 .spawn(move || {
-                    let result = write_take_csv(rx, &names, &path).map_err(|e| e.to_string());
+                    let result = write_take_csv(rx, &names, &path)
+                        .map(|rows| CsvDone {
+                            rows,
+                            dropped: dropped.load(Ordering::Relaxed),
+                        })
+                        .map_err(|e| e.to_string());
                     match &result {
-                        Ok(c) => log::info!("csv: wrote {c} samples to {}", path.display()),
-                        Err(e) => log::error!("csv writer failed: {e}"),
+                        Ok(done) => log::info!(
+                            "csv: wrote {} samples to {}, {} dropped",
+                            done.rows,
+                            path.display(),
+                            done.dropped
+                        ),
+                        Err(e) => {
+                            log::error!("csv writer failed: {e}");
+                            // nothing is being saved any more: stop recording
+                            let mut current = current.lock().unwrap();
+                            if current.as_ref().is_some_and(|take| take.id == id) {
+                                markers.set_take(None);
+                                *current = None;
+                            }
+                        }
                     }
                     let mut done = finished.lock().unwrap();
                     done.push_back((path, result));
@@ -384,6 +432,16 @@ impl Session {
         } else if !on && cur.is_some() {
             self.worker.markers.set_take(None);
             *cur = None; // closes the channel; writer thread finishes
+        }
+        Ok(())
+    }
+
+    /// Stop recording and wait until its file is complete.
+    pub fn finish_recording(&self) {
+        let _ = self.set_recording(false);
+        let writer = self.csv_thread.lock().unwrap().take();
+        if let Some(th) = writer {
+            let _ = th.join();
         }
     }
 
@@ -464,7 +522,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.set_recording(false);
+        self.finish_recording();
         self.worker.send(WorkerCommand::Shutdown).ok();
         self.worker.shutdown();
         if let Some(th) = self.mcp_thread.lock().unwrap().take() {
@@ -472,9 +530,6 @@ impl Drop for Session {
             // unblock accept(): connect to self once
             let _ =
                 std::net::TcpStream::connect(("127.0.0.1", self.mcp_port.load(Ordering::Relaxed)));
-            let _ = th.join();
-        }
-        if let Some(th) = self.csv_thread.lock().unwrap().take() {
             let _ = th.join();
         }
     }

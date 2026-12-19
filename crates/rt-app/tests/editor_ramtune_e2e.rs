@@ -101,14 +101,23 @@ fn editor_rom_load_enumerates_ecu_ram_tables_and_shows_correct_ui_states() {
         rom_addr: 0x3000,
         rom_bytes: vec![11, 22, 33, 44],
     });
-    session.command(WorkerCommand::RamTuneAllocate { rom_addr: 0x3000 });
+    session.command(WorkerCommand::RamTuneAllocate {
+        rom_addr: 0x3000,
+        on: true,
+    });
     session.command(WorkerCommand::RamTuneRegister {
         name: "pre_b".into(),
         rom_addr: 0x3100,
         rom_bytes: vec![55, 66, 77, 88],
     });
-    session.command(WorkerCommand::RamTuneAllocate { rom_addr: 0x3100 });
-    session.command(WorkerCommand::RamTuneActivate { rom_addr: 0x3100 });
+    session.command(WorkerCommand::RamTuneAllocate {
+        rom_addr: 0x3100,
+        on: true,
+    });
+    session.command(WorkerCommand::RamTuneActivate {
+        rom_addr: 0x3100,
+        on: true,
+    });
     let (reply, recv) = std::sync::mpsc::channel();
     session.command(WorkerCommand::RamTuneBarrier { reply });
     let pre = recv

@@ -16,7 +16,7 @@ use arc_swap::ArcSwap;
 use crossbeam_channel::Receiver;
 
 use rt_core::dynamic_push_v2::DATA_ID as PUSH_DATA_ID;
-use rt_core::error::Error;
+use rt_core::error::{Error, Result};
 use rt_core::gauges::Dashboard;
 use rt_core::loggerdef::LoggerDef;
 use rt_core::snapshot::{ParamSnapshot, RamTuneSnapshot, SampleFrame, WorkerStatus};
@@ -206,6 +206,21 @@ impl Worker {
     }
 
     pub fn ramtune(&mut self, op: RtOp) {
+        // A user command opens the link if logging has not done so yet.
+        if !self.st.connected
+            && !matches!(op, RtOp::Probe)
+            && let Some(mut client) = self.client.take()
+        {
+            ramtune_invalidate(&mut self.lt, &mut self.lt_names, &mut self.rt, None);
+            let identified = self.identify(&mut client);
+            self.client = Some(client);
+            if let Err(e) = identified {
+                self.rt.last_error = Some(format!("connect: {e}"));
+                self.st.denso_backup = None;
+                return;
+            }
+            self.st.state = if self.running { "LOGGING" } else { "ATTACHED" };
+        }
         ramtune_handle(
             &mut self.client,
             &mut self.st,
@@ -214,6 +229,15 @@ impl Worker {
             &mut self.rt,
             op,
         );
+    }
+
+    /// Identify the ECU on an open adapter and bring the link up.
+    fn identify(&mut self, client: &mut SsmCan) -> Result<()> {
+        client.ecu_init()?;
+        self.consecutive_timeouts = 0;
+        self.link_up(client);
+        self.last_a8 = None;
+        Ok(())
     }
 
     /// `client` just answered identify: adopt that ECU's definitions,
@@ -313,15 +337,12 @@ impl Worker {
         self.st.state = "RETRY_CONNECT";
         self.sync_running();
         self.io.status.store(Arc::new(self.st.clone()));
-        if let Err(e) = client.ecu_init() {
+        if let Err(e) = self.identify(client) {
             log::warn!("ecu_init failed: {e}");
             thread::sleep(Duration::from_millis(500));
             return false;
         }
         self.st.state = "LOGGING";
-        self.consecutive_timeouts = 0;
-        self.link_up(client);
-        self.last_a8 = None;
         true
     }
 

@@ -20,7 +20,6 @@ use rt_core::snapshot::{RamTableStatus, RamTuneSnapshot, WorkerStatus};
 use rt_core::ssm::{NAK_INVALID_KEY, NAK_SECURITY_DENIED};
 
 use super::CellEdit;
-use super::link::{probe_merpmod, record_identity};
 use crate::livatune::{
     ACTIVE_BIT, DEFAULT_END_ADDR, DEFAULT_START_ADDR, LiveTuneState, MerpModLiveTune, RamTable,
 };
@@ -61,9 +60,11 @@ pub(super) enum RtOp {
     },
     Allocate {
         rom_addr: u32,
+        on: bool,
     },
     Activate {
         rom_addr: u32,
+        on: bool,
     },
     EditCells {
         rom_addr: u32,
@@ -144,33 +145,14 @@ pub(super) fn ramtune_handle(
         }
         return;
     };
-    // the bus must be connected before touching the window
+    // the bus must be connected before touching the window; `Worker::ramtune`
+    // brings the link up for user commands
     if !st.connected {
-        if matches!(op, RtOp::Probe) {
-            return;
-        }
-        ramtune_invalidate(lt, names, rt, None);
-        match client.ecu_init() {
-            Ok(_) => {
-                st.connected = true;
-                st.connection_epoch += 1;
-                record_identity(st, client);
-                st.vehicle_info = client.vehicle_info();
-                if st.ecu_id == "52125A5007" && !st.simulated_diagnostics {
-                    let cal = client.read_consecutive(0x2000, 8).ok();
-                    probe_merpmod(
-                        client,
-                        st,
-                        cal.as_deref().and_then(|b| std::str::from_utf8(b).ok()),
-                    );
-                }
-            }
-            Err(e) => {
-                rt.last_error = Some(format!("connect: {e}"));
-                st.denso_backup = None;
-                return;
-            }
-        }
+        return;
+    }
+    if !matches!(op, RtOp::Init | RtOp::Probe) {
+        // whatever fails below is reported again; an old failure is not
+        rt.last_error = None;
     }
     rt.probed = true;
     rt.connection_epoch = st.connection_epoch;
@@ -267,10 +249,13 @@ pub(super) fn ramtune_handle(
             l.register_table(RamTable::new(rom_addr, rom_bytes));
             names.insert(rom_addr, name);
         }
-        RtOp::Allocate { rom_addr } => {
+        RtOp::Allocate { rom_addr, on } => {
+            let allocated = |l: &MerpModLiveTune| l.rom_addresses().contains(&rom_addr);
             // livatune silently vetoes (un)allocation of active tables
             // (merpmod.py veto); surface the reason instead of a no-op
-            if l.table(rom_addr).is_none() {
+            if allocated(l) == on {
+                // already there; staging is a toggle and would undo it
+            } else if l.table(rom_addr).is_none() {
                 rt.last_error = Some(format!("table 0x{rom_addr:X} is not registered"));
             } else if l.table(rom_addr).map(|t| t.is_active()).unwrap_or(false) {
                 rt.last_error = Some(format!(
@@ -280,14 +265,22 @@ pub(super) fn ramtune_handle(
                 rt.last_error = Some(format!("stage allocation: {e}"));
             } else if let Err(e) = ramtune_push(client, l) {
                 rt.last_error = Some(format!("push: {e}"));
+            } else if allocated(l) != on {
+                rt.last_error = Some(format!(
+                    "table 0x{rom_addr:X} does not fit in the remaining RAM-tune window"
+                ));
             } else {
                 st.security_unlocked = true;
             }
         }
-        RtOp::Activate { rom_addr } => {
+        RtOp::Activate { rom_addr, on } => {
             // stage_activation silently refuses unallocated tables: the
             // allocate step can never be skipped, and we say why
-            if l.table(rom_addr).is_none() {
+            if l.table(rom_addr).is_some_and(|t| t.is_active() == on)
+                && (!on || l.rom_addresses().contains(&rom_addr))
+            {
+                // already there; staging is a toggle and would undo it
+            } else if l.table(rom_addr).is_none() {
                 rt.last_error = Some(format!("table 0x{rom_addr:X} is not registered"));
             } else if !l.rom_addresses().contains(&rom_addr) {
                 rt.last_error = Some(format!(
@@ -309,12 +302,15 @@ pub(super) fn ramtune_handle(
                 ramtune_publish(l, names, rt);
                 return;
             };
-            let edited = edit(&base).map(|patches| {
+            let edited = edit(&base).and_then(|patches| {
                 for (off, bytes) in patches {
-                    if off + bytes.len() <= base.len() {
-                        base[off..off + bytes.len()].copy_from_slice(&bytes);
-                    }
+                    base.get_mut(off..off + bytes.len())
+                        .ok_or_else(|| {
+                            Error::Other("a cell lies past the end of the RAM copy".into())
+                        })?
+                        .copy_from_slice(&bytes);
                 }
+                Ok(())
             });
             if let Err(e) = edited {
                 rt.last_error = Some(format!("edit cells: {e}"));

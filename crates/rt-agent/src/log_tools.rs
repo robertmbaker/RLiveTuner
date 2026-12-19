@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, path::Path};
 
-use rt_comms::log_compare::{Align, Recording, compare, compare_stats, session_report};
+use rt_comms::log_compare::{Align, Recording, compare, compare_stats, joined, session_report};
 use serde_json::{Value, json};
 
 fn number(input: &Value, key: &str, default: f64, min: f64, max: f64) -> Result<f64, String> {
@@ -125,16 +125,18 @@ pub(crate) fn compare_csv_logs(args: &Value) -> Result<Value, String> {
         let time = |i: usize| times[i] / 1000. + offset;
         let first = times.partition_point(|&ms| ms / 1000. + offset < start_s);
         let stop = times.partition_point(|&ms| ms / 1000. + offset <= end_s);
-        if stop <= first {
+        // A Push row holds only a few channels: sample the rows with this one.
+        let rows: Vec<_> = (first..stop).filter(|&i| value(i).is_some()).collect();
+        if rows.is_empty() {
             return out;
         }
-        let count = (stop - first).min(points_cap);
+        let count = rows.len().min(points_cap);
         let mut prev = None;
         for k in 0..count {
-            let i = first + k * (stop - first - 1) / count.saturating_sub(1).max(1);
-            let link = prev.is_some_and(|last| (last + 1..=i).all(joins));
-            out.push(json!([time(i), value(i), link]));
-            prev = Some(i);
+            let n = k * (rows.len() - 1) / count.saturating_sub(1).max(1);
+            let link = prev.is_some_and(|last| rows[last + 1..=n].iter().all(|&i| joins(i)));
+            out.push(json!([time(rows[n]), value(rows[n]), link]));
+            prev = Some(n);
         }
         out
     };
@@ -151,9 +153,10 @@ pub(crate) fn compare_csv_logs(args: &Value) -> Result<Value, String> {
     let overlays: Vec<_> = logs.iter().map(|(log, offset)| {
         let traces: Vec<_> = log.lanes().filter(|l| matches(l)).map(|lane| {
             let v = log.values(lane).unwrap();
+            let joins = joined(&log.times_ms, v, cfg.max_gap_ms);
             json!({"lane": lane, "points": sample(&log.times_ms, *offset,
                 &|i| v[i].is_finite().then_some(v[i]),
-                &|i| v[i-1].is_finite() && v[i].is_finite() && log.times_ms[i] - log.times_ms[i-1] <= cfg.max_gap_ms)})
+                &|i| joins[i])})
         }).collect();
         let markers: Vec<_> = log.markers.iter().filter_map(|m| {
             let time_s = m.time_ms / 1000.0 + offset;
@@ -166,6 +169,6 @@ pub(crate) fn compare_csv_logs(args: &Value) -> Result<Value, String> {
         "assume_same_untagged_units": assume, "overlap_ms": comparison.overlap_ms,
         "mean_afr_delta": comparison.mean_afr_delta, "afr_lane": comparison.afr_lane, "afr_samples": comparison.afr_samples,
         "deltas": deltas, "unavailable": comparison.unavailable, "overlays": overlays, "session": session,
-        "note": "Point tuples are [aligned seconds, value or null, connect to previous point]. Statistics use all valid A samples; point windows only limit returned traces. Whole-session peak/knock metrics use observed data; pulls are heuristic and paired by ordinal, not confirmed matches. Untagged overlays are not unit-verified."
+        "note": "Point tuples are [aligned seconds, value, connect to previous point]. Statistics use all valid A samples; point windows only limit returned traces. Whole-session peak/knock metrics use observed data; pulls are heuristic and paired by ordinal, not confirmed matches. Untagged overlays are not unit-verified."
     }))
 }

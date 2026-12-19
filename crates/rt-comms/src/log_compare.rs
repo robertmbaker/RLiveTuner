@@ -154,7 +154,8 @@ impl Recording {
         {
             return Err("column length does not match timestamps".into());
         }
-        // Recording precision can produce duplicate timestamps. Last row wins as a unit.
+        // Recording precision can produce duplicate timestamps. Push rows carry
+        // only a few channels each, so every channel keeps its own last value.
         let rows: Vec<_> = (0..t.len())
             .filter(|&i| t.get(i + 1) != Some(&t[i]))
             .collect();
@@ -176,7 +177,17 @@ impl Recording {
                 let values = if keep_all_rows {
                     values
                 } else {
-                    rows.iter().map(|&i| values[i]).collect()
+                    let mut first = 0;
+                    rows.iter()
+                        .map(|&last| {
+                            let same = &values[std::mem::replace(&mut first, last + 1)..=last];
+                            same.iter()
+                                .rev()
+                                .copied()
+                                .find(|v| v.is_finite())
+                                .unwrap_or(f64::NAN)
+                        })
+                        .collect()
                 };
                 channels.insert(lane, values);
             }
@@ -261,7 +272,7 @@ pub struct Delta {
     /// One value per A timestamp, with explicit absence (no extrapolation).
     #[serde(skip)]
     pub values: Vec<Option<f64>>,
-    /// Whether adjacent plotted points belong to the same valid run.
+    /// Whether a point connects to the last point before it that has a value.
     #[serde(skip)]
     pub join_previous: Vec<bool>,
 }
@@ -288,7 +299,28 @@ fn afr(l: &Lane) -> bool {
             || l.name.starts_with("a/f sensor #1 ("))
 }
 
-/// B is linearly interpolated only between adjacent finite observations within
+// Mathematically identical elapsed times can differ after CSV float
+// parsing/rebasing or applying the user-entered offset. This is far below
+// the recorder's 1ms sample timestamp resolution.
+const EPS_MS: f64 = 0.000_5;
+
+/// Whether each value connects to the channel's previous value. Rows without
+/// this channel (Push rows, markers) do not break a line; time gaps do.
+pub fn joined(times_ms: &[f64], values: &[f64], max_gap_ms: f64) -> Vec<bool> {
+    let mut previous = None;
+    times_ms
+        .iter()
+        .zip(values)
+        .map(|(&t, v)| {
+            v.is_finite()
+                && previous
+                    .replace(t)
+                    .is_some_and(|last| t - last <= max_gap_ms + EPS_MS)
+        })
+        .collect()
+}
+
+/// B is linearly interpolated only between its channel's neighboring values within
 /// the gap limit. Stateful/discrete lanes use exact timestamp matches only.
 pub fn compare(
     a: &Recording,
@@ -316,13 +348,9 @@ fn compare_impl(
     requested: Option<&BTreeSet<Lane>>,
     retain_points: bool,
 ) -> Comparison {
-    // Mathematically identical elapsed times can differ after CSV float
-    // parsing/rebasing or applying the user-entered offset. This is far below
-    // the recorder's 1ms sample timestamp resolution.
-    const EPS_MS: f64 = 0.000_5;
-    let bt: Vec<_> = b.times_ms.iter().map(|t| t + align.b_offset_ms).collect();
-    let lo = 0.0_f64.max(bt[0]);
-    let hi = a.times_ms[a.times_ms.len() - 1].min(bt[bt.len() - 1]);
+    let lo = 0.0_f64.max(b.times_ms[0] + align.b_offset_ms);
+    let hi =
+        a.times_ms[a.times_ms.len() - 1].min(b.times_ms[b.times_ms.len() - 1] + align.b_offset_ms);
     let lanes: BTreeSet<_> = a
         .lanes()
         .chain(b.lanes())
@@ -370,22 +398,37 @@ fn compare_impl(
                 Some("count" | "counts" | "misfire count" | "raw" | "bool" | "switch" | "gear")
             )
             || matches!(lane.name.as_str(), "knock" | "gear" | "gear commanded");
+        // Only B's own observations of this channel: other rows carry no news.
+        let (bt, bv): (Vec<f64>, Vec<f64>) = b
+            .times_ms
+            .iter()
+            .zip(bv)
+            .filter(|(_, v)| v.is_finite())
+            .map(|(t, v)| (t + align.b_offset_ms, *v))
+            .unzip();
         let mut runs = vec![0; bv.len()];
         for i in 1..bv.len() {
-            runs[i] = runs[i - 1]
-                + usize::from(
-                    !bv[i - 1].is_finite()
-                        || !bv[i].is_finite()
-                        || bt[i] - bt[i - 1] > align.max_gap_ms + EPS_MS,
-                );
+            runs[i] = runs[i - 1] + usize::from(bt[i] - bt[i - 1] > align.max_gap_ms + EPS_MS);
         }
         let mut j = 0;
         let keep = selected && retain_points;
         let mut values = Vec::with_capacity(if keep { av.len() } else { 0 });
         let mut join_previous = Vec::with_capacity(values.capacity());
         let mut stats = Stats::default();
+        let a_joins = if keep {
+            joined(&a.times_ms, av, align.max_gap_ms)
+        } else {
+            Vec::new()
+        };
         let mut previous = None;
         for (i, (&t, &v)) in a.times_ms.iter().zip(av).enumerate() {
+            if !v.is_finite() {
+                if keep {
+                    values.push(None);
+                    join_previous.push(false);
+                }
+                continue;
+            }
             while j < bt.len() && bt[j] < t - EPS_MS {
                 j += 1;
             }
@@ -405,13 +448,7 @@ fn compare_impl(
             }
             if keep {
                 let run = delta.map(|_| runs[j]);
-                join_previous.push(
-                    !discrete
-                        && i > 0
-                        && run.is_some()
-                        && run == previous
-                        && t - a.times_ms[i - 1] <= align.max_gap_ms + EPS_MS,
-                );
+                join_previous.push(!discrete && run.is_some() && run == previous && a_joins[i]);
                 values.push(delta);
                 previous = run;
             }

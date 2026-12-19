@@ -71,7 +71,6 @@ fn handle_conn(mut sock: TcpStream, s: &Weak<Session>, alive: &AtomicBool) {
     let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(250)));
     let mut reader = BufReader::new(sock.try_clone().expect("clone sock"));
     let mut line = String::new();
-    let mut live: Option<Arc<Session>> = None;
     loop {
         if !alive.load(Ordering::Relaxed) {
             break;
@@ -99,21 +98,17 @@ fn handle_conn(mut sock: TcpStream, s: &Weak<Session>, alive: &AtomicBool) {
         let req: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => {
+                // Not an MCP client. A web page can make a browser post to this
+                // port: its headers end up here, and its body must not run.
                 let _ = writeln!(sock, "{}", err(Value::Null, -32700, "parse error"));
-                continue;
+                break;
             }
         };
-        let sess = match live.as_ref() {
-            Some(a) => a.clone(),
-            None => match s.upgrade() {
-                Some(a) => {
-                    live = Some(a.clone());
-                    a
-                }
-                None => break, // Session dropped
-            },
-        };
-        let resp = dispatch(&req, &sess);
+        // Held for this request only: an idle client must not keep the
+        // session, and the recording it is writing, alive.
+        let Some(session) = s.upgrade() else { break };
+        let resp = dispatch(&req, &session);
+        drop(session);
         if let Some(r) = resp {
             if writeln!(sock, "{r}").is_err() {
                 break;

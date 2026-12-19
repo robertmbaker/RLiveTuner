@@ -72,6 +72,21 @@ fn knock_counter(l: &Lane) -> bool {
     matches!(l.name.trim_end_matches('*'), "knock sum" | "knocksum")
 }
 
+/// The channel's value at every row and the row it was observed in. Rows without
+/// the channel hold its last value for at most `gap_ms`.
+fn held(times_ms: &[f64], values: &[f64], gap_ms: f64) -> (Vec<f64>, Vec<usize>) {
+    let mut last = 0;
+    (0..values.len())
+        .map(|i| {
+            if values[i].is_finite() {
+                last = i;
+            }
+            let fresh = times_ms[i] - times_ms[last] <= gap_ms;
+            (if fresh { values[last] } else { f64::NAN }, last)
+        })
+        .unzip()
+}
+
 fn session_metrics(log: &Recording, peer: &Recording, gap_ms: f64) -> SessionMetrics {
     let choose = |pred: fn(&Lane) -> bool| {
         let viable = || {
@@ -117,6 +132,9 @@ fn session_metrics(log: &Recording, peer: &Recording, gap_ms: f64) -> SessionMet
         let mut observations = 0;
         let mut prev = None::<(usize, f64)>;
         for i in start..=end {
+            if !v[i].is_finite() {
+                continue; // a row without this channel
+            }
             let current = finite(v[i]).filter(|x| !counter || (*x >= 0. && x.fract() == 0.));
             if let Some(s) = current {
                 let last = prev
@@ -155,8 +173,8 @@ fn session_metrics(log: &Recording, peer: &Recording, gap_ms: f64) -> SessionMet
         pulls: Vec::new(),
     };
     if let (Some(throttle), Some(rpm)) = (throttle, rpm) {
-        let throttle = log.values(throttle).unwrap();
-        let rpm = log.values(rpm).unwrap();
+        let (throttle, throttle_at) = held(t, log.values(throttle).unwrap(), gap_ms);
+        let (rpm, rpm_at) = held(t, log.values(rpm).unwrap(), gap_ms);
         let mut start = None::<usize>;
         for i in 0..=t.len() {
             let active = i < t.len() && (80.0..=100.0).contains(&throttle[i]) && rpm[i].is_finite();
@@ -165,7 +183,8 @@ fn session_metrics(log: &Recording, peer: &Recording, gap_ms: f64) -> SessionMet
             if (!active || interrupted)
                 && let Some(s) = start.take()
             {
-                let e = i - 1;
+                // a held value extends a pull only until its last observation
+                let e = throttle_at[i - 1].min(rpm_at[i - 1]).max(s);
                 if t[e] - t[s] >= 500. && rpm[e] - rpm[s] >= 300. {
                     out.pulls.push(Pull {
                         start_ms: t[s],

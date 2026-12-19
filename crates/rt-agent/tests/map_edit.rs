@@ -106,24 +106,63 @@ fn cases() -> Vec<(Value, [u16; 6])> {
     let low = json!({"x0":2,"y0":1,"x1":2,"y1":1});
     vec![
         // raw steps move the stored value by one, whatever the scaling
-        (json!({"op":"increment_raw","rect":row0}), [101, 201, 301, 400, 60000, 1]),
-        (json!({"op":"decrement_raw","rect":row0}), [99, 199, 299, 400, 60000, 1]),
-        (json!({"op":"increment_finest","rect":row0}), [101, 201, 301, 400, 60000, 1]),
-        (json!({"op":"decrement_finest","rect":row0}), [99, 199, 299, 400, 60000, 1]),
+        (
+            json!({"op":"increment_raw","rect":row0}),
+            [101, 201, 301, 400, 60000, 1],
+        ),
+        (
+            json!({"op":"decrement_raw","rect":row0}),
+            [99, 199, 299, 400, 60000, 1],
+        ),
+        (
+            json!({"op":"increment_finest","rect":row0}),
+            [101, 201, 301, 400, 60000, 1],
+        ),
+        (
+            json!({"op":"decrement_finest","rect":row0}),
+            [99, 199, 299, 400, 60000, 1],
+        ),
         // engineering steps go through the conversion
-        (json!({"op":"increment","rect":row0}), [102, 202, 302, 400, 60000, 1]),
-        (json!({"op":"decrement","rect":row0}), [98, 198, 298, 400, 60000, 1]),
+        (
+            json!({"op":"increment","rect":row0}),
+            [102, 202, 302, 400, 60000, 1],
+        ),
+        (
+            json!({"op":"decrement","rect":row0}),
+            [98, 198, 298, 400, 60000, 1],
+        ),
         // a step below the storage resolution rounds back to the same value
-        (json!({"op":"add","value":0.1,"rect":row0}), [100, 200, 300, 400, 60000, 1]),
+        (
+            json!({"op":"add","value":0.1,"rect":row0}),
+            [100, 200, 300, 400, 60000, 1],
+        ),
         // out-of-range results stop at the storage limit
-        (json!({"op":"multiply","value":1.2,"cells":[[1,1]]}), [100, 200, 300, 400, 65535, 1]),
-        (json!({"op":"add","value":-5,"rect":low}), [100, 200, 300, 400, 60000, 0]),
-        (json!({"op":"set","value":7,"cells":[[0,0],[2,0],[0,0]]}), [14, 200, 14, 400, 60000, 1]),
+        (
+            json!({"op":"multiply","value":1.2,"cells":[[1,1]]}),
+            [100, 200, 300, 400, 65535, 1],
+        ),
+        (
+            json!({"op":"add","value":-5,"rect":low}),
+            [100, 200, 300, 400, 60000, 0],
+        ),
+        (
+            json!({"op":"set","value":7,"cells":[[0,0],[2,0],[0,0]]}),
+            [14, 200, 14, 400, 60000, 1],
+        ),
         // x past the last column must not spill into the next row
-        (json!({"op":"set","value":7,"cells":[[0,0],[3,0]]}), [14, 200, 300, 400, 60000, 1]),
+        (
+            json!({"op":"set","value":7,"cells":[[0,0],[3,0]]}),
+            [14, 200, 300, 400, 60000, 1],
+        ),
         // an inverted rect selects the same area
-        (json!({"op":"set","value":7,"rect":{"x0":1,"y0":0,"x1":0,"y1":0}}), [14, 14, 300, 400, 60000, 1]),
-        (json!({"op":"interp_horizontal","cells":[[1,1]]}), [100, 200, 300, 400, 201, 1]),
+        (
+            json!({"op":"set","value":7,"rect":{"x0":1,"y0":0,"x1":0,"y1":0}}),
+            [14, 14, 300, 400, 60000, 1],
+        ),
+        (
+            json!({"op":"interp_horizontal","cells":[[1,1]]}),
+            [100, 200, 300, 400, 201, 1],
+        ),
     ]
 }
 
@@ -137,11 +176,23 @@ fn rom_edits_store_expected_values_and_revert() {
         let first = &out["sample"][0];
         let i = (first["y"].as_u64().unwrap() * 3 + first["x"].as_u64().unwrap()) as usize;
         assert_eq!(first["new"], want[i] as f64 / 2.0, "{args}");
-        f.edit("rom", json!({"op":"revert","rect":{"x0":0,"y0":0,"x1":2,"y1":1}}))
-            .unwrap();
+        f.edit(
+            "rom",
+            json!({"op":"revert","rect":{"x0":0,"y0":0,"x1":2,"y1":1}}),
+        )
+        .unwrap();
         assert_eq!(f.rom_raw(), CELLS);
     }
-    assert!(f.s.rom.lock().unwrap().as_ref().unwrap().doc.edited.is_empty());
+    assert!(
+        f.s.rom
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .doc
+            .edited
+            .is_empty()
+    );
 }
 
 #[test]
@@ -152,8 +203,11 @@ fn ram_edits_match_rom_edits_and_leave_the_rom_alone() {
         let out = f.edit("ram", args.clone()).unwrap();
         assert_eq!(f.ram_raw(), want, "{args}");
         assert_eq!(out["changed"], changed(want), "{args}");
-        f.edit("ram", json!({"op":"revert","rect":{"x0":0,"y0":0,"x1":2,"y1":1}}))
-            .unwrap();
+        f.edit(
+            "ram",
+            json!({"op":"revert","rect":{"x0":0,"y0":0,"x1":2,"y1":1}}),
+        )
+        .unwrap();
         assert_eq!(f.ram_raw(), CELLS);
     }
     assert_eq!(f.rom_raw(), CELLS);
@@ -172,15 +226,20 @@ fn finest_follows_the_displayed_value_not_the_stored_one() {
     // displayed values fall as stored values rise: "up" must store less, and
     // the last cell cannot go up because 1/0 has no value
     scale("10000/x", "10000/x");
-    f.edit("rom", json!({"op":"increment_finest","rect":all})).unwrap();
+    f.edit("rom", json!({"op":"increment_finest","rect":all}))
+        .unwrap();
     assert_eq!(f.rom_raw(), [99, 199, 299, 399, 59999, 1]);
     f.edit("rom", json!({"op":"revert","rect":all})).unwrap();
-    f.edit("rom", json!({"op":"decrement_finest","rect":all})).unwrap();
+    f.edit("rom", json!({"op":"decrement_finest","rect":all}))
+        .unwrap();
     assert_eq!(f.rom_raw(), [101, 201, 301, 401, 60001, 2]);
     // at the storage limit nothing wraps around
     scale("x", "x");
-    f.edit("rom", json!({"op":"set","value":0,"rect":all})).unwrap();
-    let out = f.edit("rom", json!({"op":"decrement_finest","rect":all})).unwrap();
+    f.edit("rom", json!({"op":"set","value":0,"rect":all}))
+        .unwrap();
+    let out = f
+        .edit("rom", json!({"op":"decrement_finest","rect":all}))
+        .unwrap();
     assert_eq!((f.rom_raw(), &out["changed"]), (vec![0; 6], &json!(0)));
 }
 
@@ -210,11 +269,8 @@ fn rom_edits_leave_a_loaded_ram_copy_alone() {
         .unwrap();
     assert_eq!(f.rom_raw(), [101, 200, 300, 400, 60000, 1]);
     assert_eq!(f.ram_raw(), ram);
-    f.call(
-        "edit_map_cell",
-        json!({"name":"T","x":1,"y":0,"value":50}),
-    )
-    .unwrap();
+    f.call("edit_map_cell", json!({"name":"T","x":1,"y":0,"value":50}))
+        .unwrap();
     assert_eq!(f.rom_raw(), [101, 100, 300, 400, 60000, 1]);
     assert_eq!(f.ram_raw(), ram);
     f.call("revert_map_table", json!({"name":"T"})).unwrap();
@@ -259,13 +315,17 @@ fn copying_ram_refuses_to_lose_rom_only_edits() {
         assert_eq!(f.rom_raw(), before, "{tool}");
     }
     // an undone edit and one RAM also holds are not at risk
-    f.edit("rom", json!({"op":"revert","cells":[[2,0]]})).unwrap();
+    f.edit("rom", json!({"op":"revert","cells":[[2,0]]}))
+        .unwrap();
     set("ram", 1, 80);
     copy("copy_ram_table_to_rom").unwrap();
     // neither is one sent to RAM with a whole-table revert, then tuned
     set("rom", 1, 85);
-    f.edit("ram", json!({"op":"revert","rect":{"x0":0,"y0":0,"x1":2,"y1":1}}))
-        .unwrap();
+    f.edit(
+        "ram",
+        json!({"op":"revert","rect":{"x0":0,"y0":0,"x1":2,"y1":1}}),
+    )
+    .unwrap();
     f.ram_raw();
     set("ram", 1, 86);
     copy("commit_live_tune_to_rom").unwrap();
@@ -309,8 +369,16 @@ fn unsaved_edits_are_tracked_and_never_dropped_silently() {
     assert!(f.call("save_rom", json!({})).is_err(), "nothing to save");
     f.edit("rom", set.clone()).unwrap();
     assert!(unsaved());
-    assert!(f.call("open_rom", open.clone()).unwrap_err().contains("unsaved"));
-    assert!(f.call("close_rom", json!({})).unwrap_err().contains("unsaved"));
+    assert!(
+        f.call("open_rom", open.clone())
+            .unwrap_err()
+            .contains("unsaved")
+    );
+    assert!(
+        f.call("close_rom", json!({}))
+            .unwrap_err()
+            .contains("unsaved")
+    );
     assert_eq!(f.rom_raw()[0], 140, "edits kept");
 
     f.call("save_rom", json!({})).unwrap();
@@ -329,4 +397,72 @@ fn unsaved_edits_are_tracked_and_never_dropped_silently() {
     f.call("open_rom", discard).unwrap();
     assert!(!unsaved() && f.rom_raw() == CELLS);
     f.call("close_rom", json!({})).unwrap();
+}
+
+#[test]
+fn live_tune_commands_ask_for_a_state_instead_of_flipping_it() {
+    let f = Fixture::new("states");
+    f.load_ram();
+    let name = || json!({"name":"T"});
+    let state = || {
+        let (reply, recv) = std::sync::mpsc::channel();
+        f.s.command(WorkerCommand::RamTuneBarrier { reply });
+        let rt = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let t = rt.tables.iter().find(|t| t.rom_addr == 0x3000).unwrap();
+        (t.allocated, t.active, rt.last_error.clone())
+    };
+    f.edit("ram", json!({"op":"set","cells":[[0,0]],"value":70}))
+        .unwrap();
+
+    // loading twice keeps the slot and the edit made in it
+    f.call("ramtune_load_table", name()).unwrap();
+    assert_eq!(state(), (true, false, None));
+    assert_eq!(f.ram_raw()[0], 140, "RAM edit kept");
+    f.call("ramtune_disable", name()).unwrap();
+    assert_eq!(state(), (true, false, None));
+    for _ in 0..2 {
+        f.call("ramtune_enable", name()).unwrap();
+        assert_eq!(state(), (true, true, None));
+    }
+    // loading a table the ECU is using leaves it running
+    f.call("ramtune_load_table", name()).unwrap();
+    assert_eq!(state(), (true, true, None));
+    assert_eq!(f.ram_raw()[0], 140);
+
+    f.call("ramtune_release", name()).unwrap();
+    let (allocated, active, error) = state();
+    assert!(allocated && active && error.unwrap().contains("stop it before"));
+    for _ in 0..2 {
+        f.call("ramtune_disable", name()).unwrap();
+        assert_eq!(state(), (true, false, None), "an old error must not stay");
+    }
+    for _ in 0..2 {
+        f.call("ramtune_release", name()).unwrap();
+        assert_eq!(state(), (false, false, None));
+    }
+    f.call("ramtune_enable", name()).unwrap();
+    assert!(state().2.unwrap().contains("no RAM slot"));
+}
+
+#[test]
+fn a_partial_table_name_is_refused_with_suggestions() {
+    let f = Fixture::new("names");
+    {
+        let mut g = f.s.rom.lock().unwrap();
+        let rs = g.as_mut().unwrap();
+        rs.store.roms[rs.rom_def_idx].tables[0].name = " Boost Target A ".into();
+    }
+    let edit = |name: &str| {
+        let args = json!({"name":name,"op":"set","target":"rom","cells":[[0,0]],"value":70});
+        f.call("edit_map_cells", args)
+    };
+    for name in ["boost", "Target A", "", "Fuel"] {
+        let error = edit(name).unwrap_err();
+        assert!(error.contains("no such table"), "{error}");
+        let offered = error.contains("Boost Target A");
+        assert_eq!(offered, name == "boost" || name == "Target A", "{error}");
+    }
+    assert_eq!(f.rom_raw(), CELLS);
+    edit("boost target a").unwrap();
+    assert_eq!(f.rom_raw()[0], 140);
 }

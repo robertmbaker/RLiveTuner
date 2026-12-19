@@ -127,9 +127,7 @@ pub enum WorkerCommand {
         allow_low_voltage: bool,
         progress: std::sync::Arc<crate::ssm_can::denso_write::WriteProgress>,
         deadline: Instant,
-        reply: std::sync::mpsc::Sender<
-            Result<crate::ssm_can::denso_write::FlashWriteReport>,
-        >,
+        reply: std::sync::mpsc::Sender<Result<crate::ssm_can::denso_write::FlashWriteReport>>,
     },
     /// App-mode flash inspection only; no RAM-tune or security state change.
     ReadFlashSpans {
@@ -173,13 +171,17 @@ pub enum WorkerCommand {
         rom_addr: u32,
         rom_bytes: Vec<u8>,
     },
-    /// toggle RAM-slot allocation for a registered table (alloc / release)
+    /// give a registered table a RAM slot, or release it; asking for the
+    /// state it is already in does nothing
     RamTuneAllocate {
         rom_addr: u32,
+        on: bool,
     },
-    /// toggle "run this table from RAM" (only legal once allocated)
+    /// run a table from RAM (only legal once allocated), or stop; asking
+    /// for the state it is already in does nothing
     RamTuneActivate {
         rom_addr: u32,
+        on: bool,
     },
     /// read-modify-write of individual cells: `edit` runs on the bus
     /// thread against the current staged copy, so queued edits build on
@@ -412,17 +414,17 @@ mod tests {
     use super::link::clear_link;
     use super::ramtune::{RtOp, ramtune_handle, ramtune_publish, ramtune_window, write_ram};
     use super::*;
+    use crate::ecusim::EcuSim;
     use crate::livatune::{
         ACTIVE_BIT, DEFAULT_END_ADDR, DEFAULT_START_ADDR, MerpModLiveTune, RamTable,
     };
     use crate::markers::LogMarker;
+    use crate::mockphy::MockCanPhy;
     use crate::ssm_can::{Endpoint, SsmCan};
+    use rt_core::defs::builtin_param_set;
     use rt_core::security::KEYMAT_A2TB000N_CAN;
     use std::collections::BTreeMap;
     use std::time::Duration;
-    use crate::ecusim::EcuSim;
-    use crate::mockphy::MockCanPhy;
-    use rt_core::defs::builtin_param_set;
 
     #[test]
     fn clearing_the_link_forgets_every_ecu_specific_field() {
@@ -1146,8 +1148,7 @@ mod tests {
     #[test]
     #[ignore = "needs the private fixtures/ folder"]
     fn worker_param_list_resolves_from_logger_defs_private_files() {
-        let root =
-            std::path::Path::new(r"fixtures/SubaruDefs");
+        let root = std::path::Path::new(r"fixtures/SubaruDefs");
         let Some(f) = rt_core::loggerdef::find_logger_defs(root) else {
             panic!("needs the private fixtures/ folder");
         };
@@ -1230,8 +1231,7 @@ mod tests {
     #[test]
     #[ignore = "needs the private fixtures/ folder"]
     fn worker_keeps_builtin_for_unknown_ecu_id_private_files() {
-        let root =
-            std::path::Path::new(r"fixtures/SubaruDefs");
+        let root = std::path::Path::new(r"fixtures/SubaruDefs");
         let Some(f) = rt_core::loggerdef::find_logger_defs(root) else {
             panic!("needs the private fixtures/ folder");
         };
@@ -1279,8 +1279,13 @@ mod tests {
                 0xFFBD00
             };
             ecu.set_ramtune_fixture(cal, 0x8F6BC, hook, 0xFFB974, end);
-            let mut client = Some(SsmCan::new(Box::new(MockCanPhy::new(ecu)), Endpoint::Ecu));
-            let mut st = WorkerStatus::default();
+            let mut ecu = SsmCan::new(Box::new(MockCanPhy::new(ecu)), Endpoint::Ecu);
+            ecu.ecu_init().unwrap();
+            let mut client = Some(ecu);
+            let mut st = WorkerStatus {
+                connected: true,
+                ..Default::default()
+            };
             let mut lt = None;
             let mut names = BTreeMap::new();
             let mut snapshot = RamTuneSnapshot::default();
@@ -1315,7 +1320,10 @@ mod tests {
                     &mut lt,
                     &mut names,
                     &mut snapshot,
-                    RtOp::Allocate { rom_addr: addr },
+                    RtOp::Allocate {
+                        rom_addr: addr,
+                        on: true,
+                    },
                 );
                 assert!(snapshot.last_error.is_none(), "{:?}", snapshot.last_error);
                 ramtune_handle(
@@ -1340,7 +1348,10 @@ mod tests {
                     &mut lt,
                     &mut names,
                     &mut snapshot,
-                    RtOp::Activate { rom_addr: addr },
+                    RtOp::Activate {
+                        rom_addr: addr,
+                        on: true,
+                    },
                 );
                 assert!(!snapshot.supported);
                 assert!(snapshot.tables.is_empty() && lt.is_none());
@@ -1353,6 +1364,94 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An ECU that does not answer until `awake` is set.
+    struct SleepingEcu {
+        ecu: MockCanPhy,
+        awake: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Phy for SleepingEcu {
+        fn initialize(&mut self) -> Result<()> {
+            self.ecu.initialize()
+        }
+        fn terminate(&mut self) {
+            self.ecu.terminate();
+        }
+        fn framing(&self) -> crate::phy::Framing {
+            self.ecu.framing()
+        }
+        fn read(&mut self, num_msgs: usize, timeout_ms: u32) -> Vec<crate::phy::CanFrame> {
+            self.ecu.read(num_msgs, timeout_ms)
+        }
+        fn write(&mut self, can_id: u32, payload: &[u8], timeout_ms: u32) -> Result<()> {
+            if !self.awake.load(Ordering::Relaxed) {
+                return Err(Error::Timeout);
+            }
+            self.ecu.write(can_id, payload, timeout_ms)
+        }
+        fn clear_buffers(&mut self) {
+            self.ecu.clear_buffers();
+        }
+        fn enable_broadcast(&mut self, ids: &[u32]) -> Result<bool> {
+            self.ecu.enable_broadcast(ids)
+        }
+        fn send_push_v2(&mut self, frame: [u8; 8]) -> Result<()> {
+            self.ecu.send_push_v2(frame)
+        }
+        fn take_raw(&mut self) -> Vec<crate::phy::CanFrame> {
+            self.ecu.take_raw()
+        }
+    }
+
+    #[test]
+    fn a_live_tune_command_brings_up_the_whole_link() {
+        let awake = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let phy = SleepingEcu {
+            ecu: MockCanPhy::new(EcuSim::new()),
+            awake: awake.clone(),
+        };
+        let mut handle = spawn_worker(
+            None,
+            Translator::new(builtin_param_set()),
+            "",
+            5,
+            None,
+            None,
+            Default::default(),
+        );
+        let pull = || {
+            let (reply, recv) = std::sync::mpsc::channel();
+            handle
+                .send(WorkerCommand::RamTunePullSnapshot { reply })
+                .unwrap();
+            recv.recv_timeout(Duration::from_secs(20)).unwrap()
+        };
+        handle
+            .send(WorkerCommand::Connect {
+                phy: Box::new(phy),
+                label: "mock".into(),
+            })
+            .unwrap();
+        let error = pull().err().unwrap().to_string();
+        assert!(error.contains("connect"), "{error}");
+        assert!(!handle.status.load().connected);
+
+        awake.store(true, Ordering::Relaxed);
+        assert!(pull().is_ok());
+        let t0 = Instant::now();
+        while !handle.status.load().dynamic_push_v2.capable {
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "Push is missing after a live-tune reconnect"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let st = handle.status.load_full();
+        assert!(st.connected && st.state == "ATTACHED", "{}", st.state);
+        assert_eq!(st.connection_epoch, 1);
+        handle.shutdown();
     }
 
     #[test]
@@ -1407,7 +1506,7 @@ mod tests {
 
         // allocating (which loads the ROM bytes into the RAM copy)
         handle
-            .send(WorkerCommand::RamTuneAllocate { rom_addr })
+            .send(WorkerCommand::RamTuneAllocate { rom_addr, on: true })
             .unwrap();
         let t0 = Instant::now();
         let snap = loop {
@@ -1429,7 +1528,7 @@ mod tests {
 
         // activation is only legal after allocation — run it
         handle
-            .send(WorkerCommand::RamTuneActivate { rom_addr })
+            .send(WorkerCommand::RamTuneActivate { rom_addr, on: true })
             .unwrap();
         let t0 = Instant::now();
         let snap = loop {
@@ -1473,7 +1572,10 @@ mod tests {
         assert_eq!(s.last_error, None);
         // cannot release the slot of a table that is running from RAM
         handle
-            .send(WorkerCommand::RamTuneAllocate { rom_addr })
+            .send(WorkerCommand::RamTuneAllocate {
+                rom_addr,
+                on: false,
+            })
             .unwrap();
         thread::sleep(Duration::from_millis(100));
         let s = handle.ramtune.load_full();
@@ -1488,6 +1590,7 @@ mod tests {
         handle
             .send(WorkerCommand::RamTuneActivate {
                 rom_addr: 0x0000_4242,
+                on: true,
             })
             .unwrap();
         thread::sleep(Duration::from_millis(100));
@@ -1629,10 +1732,10 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         handle
-            .send(WorkerCommand::RamTuneAllocate { rom_addr })
+            .send(WorkerCommand::RamTuneAllocate { rom_addr, on: true })
             .unwrap();
         handle
-            .send(WorkerCommand::RamTuneActivate { rom_addr })
+            .send(WorkerCommand::RamTuneActivate { rom_addr, on: true })
             .unwrap();
         let t0 = Instant::now();
         loop {
