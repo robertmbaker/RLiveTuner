@@ -162,9 +162,9 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "open_rom",
-            desc: "open a ROM image + MeRp/RomRaider defs XML (local files only, never touches the ECU)",
+            desc: "open a ROM image + MeRp/RomRaider defs XML (local files only, never touches the ECU); refuses while the open ROM has unsaved edits unless discard_unsaved is true",
             action: false,
-            schema: json!({"type":"object","properties":{"rom_path":{"type":"string"},"defs_path":{"type":"string"}},"required":["rom_path","defs_path"]}),
+            schema: json!({"type":"object","properties":{"rom_path":{"type":"string"},"defs_path":{"type":"string"},"discard_unsaved":{"type":"boolean"}},"required":["rom_path","defs_path"]}),
         },
         T {
             name: "edit_map_cell",
@@ -203,9 +203,9 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "close_rom",
-            desc: "close the opened ROM image (discards unsaved edits)",
+            desc: "close the opened ROM image; refuses while it has unsaved edits unless discard_unsaved is true",
             action: true,
-            schema: json!({"type":"object","properties":{}}),
+            schema: json!({"type":"object","properties":{"discard_unsaved":{"type":"boolean"}}}),
         },
         T {
             name: "connect",
@@ -484,36 +484,18 @@ pub fn tools() -> Vec<ToolDef> {
             name: "generate_logcfg",
             desc: "generate an OpenPort 2.0 standalone microSD logcfg.txt in memory (returns text, param_count, warnings)",
             action: false,
-            schema: json!({"type":"object","properties":{
-                "ecu_id":{"type":"string"},
-                "protocol":{"type":"string","enum":["ssmcan","ssmk"]},
-                "trigger":{"type":"string","enum":["defogger","engine_running","always_on"]},
-                "zero_sample_count":{"type":"boolean"},
-                "zero_time_count":{"type":"boolean"},
-                "debug_noout":{"type":"boolean"},
-                "logger_xml":{"type":"string"},
-                "params":{"type":"array","items":{"type":"object","properties":{
-                    "id":{"type":"string"},"units":{"type":"string"},"sampgroup":{"type":"integer"}
-                },"required":["id"]}}
-            },"required":["params"]}),
+            schema: logcfg_schema(),
         },
         T {
             name: "save_logcfg",
             desc: "generate an OpenPort 2.0 standalone logcfg.txt and write it to disk (e.g. root of the OpenPort 2.0 microSD card)",
             action: true,
-            schema: json!({"type":"object","properties":{
-                "path":{"type":"string"},
-                "ecu_id":{"type":"string"},
-                "protocol":{"type":"string","enum":["ssmcan","ssmk"]},
-                "trigger":{"type":"string","enum":["defogger","engine_running","always_on"]},
-                "zero_sample_count":{"type":"boolean"},
-                "zero_time_count":{"type":"boolean"},
-                "debug_noout":{"type":"boolean"},
-                "logger_xml":{"type":"string"},
-                "params":{"type":"array","items":{"type":"object","properties":{
-                    "id":{"type":"string"},"units":{"type":"string"},"sampgroup":{"type":"integer"}
-                },"required":["id"]}}
-            },"required":["path","params"]}),
+            schema: {
+                let mut schema = logcfg_schema();
+                schema["properties"]["path"] = json!({"type":"string"});
+                schema["required"] = json!(["path", "params"]);
+                schema
+            },
         },
     ];
     tools.extend(crate::diagnostics::tools());
@@ -527,4 +509,20 @@ pub fn tools() -> Vec<ToolDef> {
             },"required":["vehicle_id","vehicle_epoch","connection_epoch","expected_ecu_id"]}) },
     ]);
     tools
+}
+
+/// What both LogCfg tools take.
+fn logcfg_schema() -> Value {
+    json!({"type":"object","properties":{
+        "ecu_id":{"type":"string"},
+        "protocol":{"type":"string","enum":["ssmcan","ssmk"]},
+        "trigger":{"type":"string","enum":["defogger","engine_running","always_on"]},
+        "zero_sample_count":{"type":"boolean"},
+        "zero_time_count":{"type":"boolean"},
+        "debug_noout":{"type":"boolean"},
+        "logger_xml":{"type":"string"},
+        "params":{"type":"array","items":{"type":"object","properties":{
+            "id":{"type":"string"},"units":{"type":"string"},"sampgroup":{"type":"integer"}
+        },"required":["id"]}}
+    },"required":["params"]})
 }

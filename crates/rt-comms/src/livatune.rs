@@ -22,8 +22,6 @@
 //!
 //! # Public API
 //!
-//! - [`MerpModLiveTune::check_livetune_support`] — detect the RAM-tune
-//!   window from `LoggerDef` parameters (merpmod.py:22-42)
 //! - [`MerpModLiveTune::new`] — construct with `start_addr`/`end_addr`
 //!   window parameters (defaults [`DEFAULT_START_ADDR`]..[`DEFAULT_END_ADDR`],
 //!   E1969 layout)
@@ -41,13 +39,12 @@
 //! - `verify_write(bytes_map)` (merpmod.py:207-214)
 //! - `write_chunks(modified)` — pure chunker mirroring
 //!   `generate_livetune_write` contiguous-run grouping (<=246 B/write)
-//! - properties: `start_address`, `end_address`, `total_size`,
+//! - properties: `start_address`, `end_address`,
 //!   `rom_addresses`, `ram_addresses`, `num_tables`,
-//!   `allocated_tables`, `active_tables`, `allocated_size`,
+//!   `allocated_tables`, `allocated_size`,
 //!   `pending_allocations`, `pending_activations`, `pending_size`,
-//!   `state`, `staged_bytes`, `ram_mirror_bytes`
-//! - table editing: `table`, `table_bytes`, `set_cell`,
-//!   `set_table_bytes`, `table_is_modified`
+//!   `state`
+//! - table editing: `table`, `table_bytes`, `set_table_bytes`
 //! - header helpers: `decode_livetune_header`, `decode_rom_headers`,
 //!   `decode_ram_headers`
 
@@ -113,15 +110,6 @@ const RAM_WINDOW_READ_PAYLOAD: usize = 56;
 /// Verify retry budget before giving up a chunk — `CommsWorker`
 /// `_write_attempts > 3` (worker.py:549).
 pub const MAX_WRITE_ATTEMPTS: u32 = 3;
-
-/// A `LoggerDef` parameter, the subset `check_livetune_support` uses
-/// (`Name`, `Valid`, `Addresses[0]` — merpmod.py:27-40).
-#[derive(Debug, Clone, PartialEq)]
-pub struct LoggerParamDef {
-    pub name: String,
-    pub valid: bool,
-    pub addresses: Vec<u32>,
-}
 
 /// A RAM-tunable table — port of `RamTable` (structures.py:629-761).
 ///
@@ -293,23 +281,6 @@ pub struct MerpModLiveTune {
 }
 
 impl MerpModLiveTune {
-    /// Detect live-tune support from LoggerDef parameters
-    /// (merpmod.py:22-42): finds `MerpMod RAM Tune Max Tables` and
-    /// `MerpMod RAM Tune End`, and when both are valid returns the
-    /// window bounds OR-ed with `0xFF000000`.
-    pub fn check_livetune_support(params: &[LoggerParamDef]) -> Option<(u32, u32)> {
-        let find = |name: &str| params.iter().find(|p| p.name == name);
-        let begin = find("MerpMod RAM Tune Max Tables")?;
-        let end = find("MerpMod RAM Tune End")?;
-        if begin.valid && end.valid {
-            let b = *begin.addresses.first()?;
-            let e = *end.addresses.first()?;
-            Some((ACTIVE_BIT | b, ACTIVE_BIT | e))
-        } else {
-            None
-        }
-    }
-
     /// merpmod.py:44-51: window parameters default to the E1969 layout
     /// ([`DEFAULT_START_ADDR`]..[`DEFAULT_END_ADDR`]). Fresh instances
     /// are uninitialized (`initialize()` with no bytes, merpmod.py:51).
@@ -349,6 +320,7 @@ impl MerpModLiveTune {
     }
 
     /// `LiveTuneData.TotalSize` (base.py:62-64).
+    #[cfg(test)]
     pub fn total_size(&self) -> usize {
         self.ram_size
     }
@@ -749,6 +721,7 @@ impl MerpModLiveTune {
 
     /// `ActiveTables` (merpmod.py:281-290) — allocated tables whose ECU
     /// RAM header carries the `0xFF000000` bit.
+    #[cfg(test)]
     pub fn active_tables(&self) -> Vec<&RamTable> {
         self.rom_addresses()
             .into_iter()
@@ -856,11 +829,13 @@ impl MerpModLiveTune {
     }
 
     /// The staged model buffer (`_bytes`), for drivers/tests.
+    #[cfg(test)]
     pub fn staged_bytes(&self) -> Option<&[u8]> {
         self.bytes.as_deref()
     }
 
     /// The ECU mirror image (`_ram_bytes`), for drivers/tests.
+    #[cfg(test)]
     pub fn ram_mirror_bytes(&self) -> Option<&[u8]> {
         self.ram_bytes.as_deref()
     }
@@ -877,6 +852,7 @@ impl MerpModLiveTune {
     /// `ram_table.Bytes[index] = value` (cf. can_ramtune_apptest.py:132).
     /// Edits the table copy and, when allocated, mirrors the write into
     /// the staged buffer — the aliasing Python gets for free.
+    #[cfg(test)]
     pub fn set_cell(&mut self, rom_address: u32, index: usize, value: u8) -> Result<()> {
         let data_off = {
             let t = self
@@ -908,7 +884,7 @@ impl MerpModLiveTune {
         Ok(())
     }
 
-    /// Bulk variant of `set_cell` (e.g. "populate from ROM",
+    /// Replace a whole table (e.g. "populate from ROM",
     /// structures.py:720-727). Length must equal `NumBytes`
     /// (structures.py:698-704 raises on mismatch).
     pub fn set_table_bytes(&mut self, rom_address: u32, data: &[u8]) -> Result<()> {
@@ -941,6 +917,7 @@ impl MerpModLiveTune {
     }
 
     /// `ram_table.IsModified` (structures.py:756-757).
+    #[cfg(test)]
     pub fn table_is_modified(&self, rom_address: u32) -> bool {
         self.tables
             .get(&rom_address)
@@ -1557,35 +1534,6 @@ mod tests {
         assert_eq!(lt.num_tables(), None);
         assert!(lt.rom_addresses().is_empty());
         assert_eq!(lt.pending_size(), 0);
-    }
-
-    #[test]
-    fn check_livetune_support_ports_merpmod_22_42() {
-        let params = vec![
-            LoggerParamDef {
-                name: "MerpMod RAM Tune Max Tables".into(),
-                valid: true,
-                addresses: vec![0x00FF_B124],
-            },
-            LoggerParamDef {
-                name: "MerpMod RAM Tune End".into(),
-                valid: true,
-                addresses: vec![0x00FF_BF90],
-            },
-        ];
-        // merpmod.py:37-38 ORs the LoggerDef address with 0xFF000000; the
-        // bus address is recovered by ADDR_MASK in get_modified_bytes/
-        // verify_write (merpmod.py:201, 209) and ssm.py:566-567.
-        assert_eq!(
-            MerpModLiveTune::check_livetune_support(&params),
-            Some((0xFFFF_B124, 0xFFFF_BF90))
-        );
-        // invalid param -> False equivalent (merpmod.py:36-42)
-        let mut bad = params.clone();
-        bad[1].valid = false;
-        assert_eq!(MerpModLiveTune::check_livetune_support(&bad), None);
-        // missing param -> False (merpmod.py:33-34)
-        assert_eq!(MerpModLiveTune::check_livetune_support(&params[..1]), None);
     }
 
     #[test]

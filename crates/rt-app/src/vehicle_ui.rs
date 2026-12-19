@@ -50,8 +50,9 @@ impl VehicleList {
                 .list_vehicles()
                 .into_iter()
                 .map(|v| {
-                    let (tunes, logs) = (store.list_tunes(&v.id).len(), store.list_logs(&v.id));
-                    (v, tunes, logs.len())
+                    let tunes = store.list_tunes(&v.id).map_or(0, |t| t.len());
+                    let logs = store.list_logs(&v.id).map_or(0, |l| l.len());
+                    (v, tunes, logs)
                 })
                 .collect();
         }
@@ -510,11 +511,18 @@ impl RtApp {
             }
         }
         ui.add_space(4.0);
+        let mut damaged = Vec::new();
         let (tunes, logs) = self.mgr_store.as_ref().map_or_else(Default::default, |s| {
-            let mut tunes = s.list_tunes(&v.id);
+            let mut tunes = s.list_tunes(&v.id).unwrap_or_else(|e| {
+                damaged.push(format!("Tunes cannot be read: {e}"));
+                Vec::new()
+            });
             tunes.reverse(); // newest first, even within one second
             tunes.sort_by_key(|t| std::cmp::Reverse(t.created));
-            let mut logs = s.list_logs(&v.id);
+            let mut logs = s.list_logs(&v.id).unwrap_or_else(|e| {
+                damaged.push(format!("Logs cannot be read: {e}"));
+                Vec::new()
+            });
             logs.sort_by_key(|l| std::cmp::Reverse(l.created));
             (tunes, logs)
         });
@@ -532,6 +540,9 @@ impl RtApp {
         });
         ui.separator();
         self.vehicle_note(ui);
+        for problem in damaged {
+            ui.colored_label(theme::BAD, problem);
+        }
         match self.mgr_view {
             VehicleView::Tunes => self.tunes_view(ui, &v, &tunes, matched != EcuMatch::None),
             VehicleView::Logs => self.logs_view(ui, &v, &logs),
@@ -694,9 +705,9 @@ impl RtApp {
                     self.rom_compare.open_archived(vid, prior, t);
                     self.tab = Tab::Editor;
                 }
-                if !is_open && ui.button("Open").clicked() {
+                if !is_open && ui.button("Open").clicked() && self.may_drop_rom_edits() {
                     self.rom_path_text = path.display().to_string();
-                    self.open_rom_now();
+                    self.open_editor_rom(!self.workflow.awaiting_key_cycle());
                     self.tab = Tab::Editor;
                 }
             });

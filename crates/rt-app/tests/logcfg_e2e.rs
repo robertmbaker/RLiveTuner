@@ -1,44 +1,14 @@
 //! Headless e2e tests for the OpenPort 2.0 SD LogCfg generator tab in RtApp.
 
-use egui::{Context, PointerButton, RawInput, Rect, Shape};
+mod common;
+
+use common::click_at;
+use egui::{Context, RawInput, Rect, Shape};
 use rt_app::app::RtApp;
 use rt_app::session::Session;
 use rt_core::loggerdef::LoggerDef;
 
-const MINI_DEFS: &str = r#"<logger>
-  <protocols>
-    <protocol id="SSM">
-      <parameters>
-        <parameter id="P8" name="Engine Speed">
-          <address length="2">0x00000E</address>
-          <conversions>
-            <conversion units="rpm" expr="x/4" format="0"/>
-          </conversions>
-        </parameter>
-        <parameter id="P2" name="Coolant Temperature">
-          <address>0x000008</address>
-          <conversions>
-            <conversion units="F" expr="32+9*(x-40)/5" format="0"/>
-            <conversion units="C" expr="x-40" format="0"/>
-          </conversions>
-        </parameter>
-      </parameters>
-      <switches>
-        <switch id="S20" name="Clutch Switch" byte="0x000121" bit="7"/>
-      </switches>
-      <ecuparams>
-        <ecuparam id="E2" name="Engine Load (Direct)*">
-          <ecu id="52125A5007">
-            <address length="4">0xFF6578</address>
-          </ecu>
-          <conversions>
-            <conversion units="g/rev" expr="x" storagetype="float" format="0.00"/>
-          </conversions>
-        </ecuparam>
-      </ecuparams>
-    </protocol>
-  </protocols>
-</logger>"#;
+const MINI_DEFS: &str = include_str!("../../rt-core/tests/data/mini_logger.xml");
 
 fn find_text(out: &egui::FullOutput, needle: &str) -> Option<Rect> {
     for cs in &out.shapes {
@@ -52,37 +22,6 @@ fn find_text(out: &egui::FullOutput, needle: &str) -> Option<Rect> {
     None
 }
 
-fn click_at(ctx: &Context, base: &RawInput, app: &mut RtApp, pt: egui::Pos2) -> egui::FullOutput {
-    let mut out = egui::FullOutput::default();
-    for evs in [
-        vec![egui::Event::PointerMoved(pt)],
-        vec![
-            egui::Event::PointerMoved(pt),
-            egui::Event::PointerButton {
-                pos: pt,
-                button: PointerButton::Primary,
-                pressed: true,
-                modifiers: Default::default(),
-            },
-        ],
-        vec![
-            egui::Event::PointerMoved(pt),
-            egui::Event::PointerButton {
-                pos: pt,
-                button: PointerButton::Primary,
-                pressed: false,
-                modifiers: Default::default(),
-            },
-        ],
-        vec![],
-    ] {
-        let mut inp = base.clone();
-        inp.events = evs;
-        out = ctx.run_ui(inp, |ui| app.draw_frame(ui));
-        out.textures_delta.clear();
-    }
-    out
-}
 
 #[test]
 fn sd_logcfg_tab_renders_and_generates_logcfg_on_param_click() {

@@ -466,12 +466,12 @@ impl RtApp {
             ui.label(format!("ECU {}", st.ecu_id));
         }
         if let Some(rs) = self.session.rom.lock().unwrap().as_ref() {
-            let n = rs.doc.edited.len();
-            ui.label(format!(
-                "ROM {}{}",
-                rs.store.roms[rs.rom_def_idx].xmlid,
-                if n > 0 { format!(" ({n} edited)") } else { String::new() }
-            ));
+            let edits = match (rs.doc.edited.len(), rs.doc.unsaved()) {
+                (0, false) => String::new(),
+                (n, false) => format!(" ({n} edited)"),
+                (n, true) => format!(" ({n} edited, unsaved)"),
+            };
+            ui.label(format!("ROM {}{edits}", rs.store.roms[rs.rom_def_idx].xmlid));
         }
         // open vehicle context (manager tab) — every tune/log filed
         // from here belongs to this vehicle (SPEC.md §8.1)

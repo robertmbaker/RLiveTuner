@@ -22,9 +22,6 @@ pub const SERVICE_WRITE_ADDRESSES: u8 = 0xB8;
 /// Gated to the RAM hole only; ack is `F7 <count-1>` (no addr echo);
 /// NAK 0x13 malformed, 0x22 window-violation/verify-fail. No security gate.
 pub const SERVICE_WRITE_RAMTUNE: u8 = 0xB7;
-pub const SERVICE_CLEAR_MEMORY: u8 = 0x8D;
-pub const SERVICE_START_DIAG_SESSION: u8 = 0x80;
-pub const SERVICE_STOP_DIAG_SESSION: u8 = 0x81;
 pub const SERVICE_SECURITY_ACCESS: u8 = 0x27;
 
 pub const CAN_REQ_PHYSICAL_ECU: u32 = 0x7E0;
@@ -38,7 +35,6 @@ pub const CAN_RESP_TCU: u32 = 0x7E9;
 pub const RESP_IDENTIFY: u8 = SERVICE_IDENTIFY | 0x40;
 pub const RESP_READ_ADDRESSES: u8 = SERVICE_READ_ADDRESSES | 0x40;
 pub const RESP_READ_BLOCK: u8 = SERVICE_READ_BLOCK | 0x40;
-pub const RESP_READ_MEMORY: u8 = SERVICE_READ_MEMORY | 0x40;
 pub const RESP_WRITE_BLOCK: u8 = SERVICE_WRITE_BLOCK | 0x40;
 pub const RESP_WRITE_ADDRESSES: u8 = SERVICE_WRITE_ADDRESSES | 0x40;
 pub const RESP_WRITE_RAMTUNE: u8 = SERVICE_WRITE_RAMTUNE | 0x40;
@@ -58,10 +54,6 @@ pub const NAK_WINDOW: u8 = 0x22;
 /// Write-NAK codes that mean "security access needed again".
 pub const NAK_SECURITY_DENIED: u8 = 0x33;
 pub const NAK_INVALID_KEY: u8 = 0x35;
-
-pub fn is_write_ack(service: u8) -> bool {
-    service == RESP_WRITE_ADDRESSES || service == RESP_WRITE_BLOCK
-}
 
 /// 24-bit RAM/ROM address as the 3 wire bytes SSM uses.
 pub fn addr3(addr: u32) -> [u8; 3] {
@@ -126,36 +118,4 @@ pub fn secure_nak_message(service: u8, code: u8) -> Vec<u8> {
 /// K-Line packet checksum: sum of every byte after the length byte.
 pub fn kline_checksum(payload: &[u8]) -> u8 {
     payload.iter().fold(0u8, |s, b| s.wrapping_add(*b))
-}
-
-pub fn kline_header(dest: u8, payload: &[u8]) -> Vec<u8> {
-    // '80 <dest> F0 <len> <payload> <sum>'
-    let mut v = Vec::with_capacity(5 + payload.len());
-    v.extend_from_slice(&[0x80, dest, 0xF0, payload.len() as u8]);
-    v.extend_from_slice(payload);
-    v.push(kline_checksum(payload));
-    v
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kline_packet_shape() {
-        // 0x21 01 02 03 04 05 06 + sum
-        let payload = vec![0x21, 1, 2, 3, 4, 5, 6];
-        let pkt = kline_header(0xF0, &payload);
-        assert_eq!(&pkt[..4], &[0x80, 0xF0, 0xF0, 0x07]);
-        let sum = payload.iter().fold(0u8, |s, b| s.wrapping_add(*b));
-        assert_eq!(*pkt.last().unwrap(), sum);
-    }
-
-    #[test]
-    fn write_acks_not_confused_with_pci() {
-        // service >= 0x40 keeps the high nibble set: PCI-ambiguity guard
-        assert!(is_write_ack(RESP_WRITE_ADDRESSES));
-        assert!(is_write_ack(RESP_WRITE_BLOCK));
-        assert!(!is_write_ack(RESP_READ_ADDRESSES));
-    }
 }

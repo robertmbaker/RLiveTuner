@@ -39,6 +39,8 @@ pub struct DtcHistory {
     pub capture_target: Option<DtcTarget>,
     pub capture_unavailable: Option<&'static str>,
     pub reports: Vec<DtcReport>,
+    /// Report files that cannot be read. They are left as they are.
+    pub damaged_files: Vec<String>,
 }
 
 impl Session {
@@ -125,7 +127,9 @@ impl Session {
         let vehicle = store
             .saved_vehicle(&vehicle_id)
             .map_err(|e| e.to_string())?;
-        let mut reports = store.dtc_reports(&vehicle_id).map_err(|e| e.to_string())?;
+        let (mut reports, damaged_files) = store
+            .read_dtc_reports(&vehicle_id)
+            .map_err(|e| e.to_string())?;
         // Resolve pre-description reports without rewriting archived files.
         for report in &mut reports {
             if report.descriptions.is_empty() && !report.codes.is_empty() {
@@ -162,6 +166,7 @@ impl Session {
             capture_target,
             capture_unavailable,
             reports,
+            damaged_files,
         })
     }
 

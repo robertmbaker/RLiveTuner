@@ -329,18 +329,18 @@ impl Worker {
         result
     }
 
+    /// Push channels stay enabled whatever the poll selection says.
+    fn on_push(&self, name: &str) -> bool {
+        let selected = &self.push2.status.selected;
+        selected.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
+    }
+
     /// Enable or disable one polled parameter.
     fn set_param_enabled(&mut self, name: String, enabled: bool) {
         if crate::wideband_analysis::managed(&name) {
             return;
         }
-        if (enabled
-            || !self
-                .push2
-                .status
-                .selected
-                .iter()
-                .any(|(n, _)| n.eq_ignore_ascii_case(&name)))
+        if (enabled || !self.on_push(&name))
             && self.translator.set_param_enabled(&name, enabled)
         {
             self.replan_pending = true;
@@ -349,43 +349,29 @@ impl Worker {
 
     /// Change a filtered subset, leaving hidden selections alone.
     fn set_poll_rows(&mut self, names: HashSet<String>, enabled: bool) {
-        for pr in &mut self.translator.set.params {
-            if !pr.def.virtual_src && names.contains(&pr.def.name) {
-                let on = enabled
-                    || self
-                        .push2
-                        .status
-                        .selected
-                        .iter()
-                        .any(|(n, _)| n == &pr.def.name);
-                self.replan_pending |= pr.enabled != on;
-                pr.enabled = on;
-            }
-        }
+        self.select_where(|name| names.contains(name).then_some(enabled));
     }
 
     /// Make `names` the exact logging selection.
     fn select_params(&mut self, names: Vec<String>) {
-        let want: HashSet<&str> = names.iter().map(|n| n.as_str()).collect();
-        let mut changed = false;
-        for pr in self.translator.set.params.iter_mut() {
+        let want: HashSet<String> = names.into_iter().collect();
+        self.select_where(|name| Some(want.contains(name)));
+    }
+
+    /// Apply a poll selection; `want` is `None` for rows to leave alone.
+    /// Synthetic columns are not pollable.
+    fn select_where(&mut self, want: impl Fn(&str) -> Option<bool>) {
+        for i in 0..self.translator.set.params.len() {
+            let pr = &self.translator.set.params[i];
             if pr.def.virtual_src {
-                continue; // synthetic columns are not pollable
+                continue;
             }
-            let on = want.contains(pr.def.name.as_str())
-                || self
-                    .push2
-                    .status
-                    .selected
-                    .iter()
-                    .any(|(n, _)| n == &pr.def.name);
-            if pr.enabled != on {
-                pr.enabled = on;
-                changed = true;
-            }
-        }
-        if changed {
-            self.replan_pending = true;
+            let Some(want) = want(&pr.def.name) else {
+                continue;
+            };
+            let on = want || self.on_push(&pr.def.name);
+            self.replan_pending |= pr.enabled != on;
+            self.translator.set.params[i].enabled = on;
         }
     }
 

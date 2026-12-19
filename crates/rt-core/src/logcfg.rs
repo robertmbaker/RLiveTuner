@@ -282,6 +282,19 @@ fn pick_conversion<'a>(
     p.conversions.first()
 }
 
+/// Units and formula of the chosen conversion, else the parameter's own.
+fn units_and_expr<'a>(
+    p: &'a LoggerParam,
+    conv: Option<&'a LoggerConversion>,
+) -> (&'a str, Option<&'a str>) {
+    let units = conv.map_or(p.unit.as_str(), |c| c.units.as_str());
+    let expr = conv
+        .map(|c| c.expr.as_str())
+        .filter(|e| !e.is_empty())
+        .or(p.expr.as_deref());
+    (units, expr)
+}
+
 fn extract_ref_units(expr: &str, ref_id: &str) -> Option<String> {
     let needle = format!("[{ref_id}:");
     let start = expr.find(&needle)? + needle.len();
@@ -418,11 +431,7 @@ pub fn generate_logcfg(def: &LoggerDef, opts: &LogCfgOptions) -> LogCfgOutput {
             continue; // handled in Pass 2
         }
         let conv = pick_conversion(p, sel.units.as_deref());
-        let units = conv.map(|c| c.units.as_str()).unwrap_or(p.unit.as_str());
-        let expr = conv
-            .map(|c| c.expr.as_str())
-            .filter(|e| !e.is_empty())
-            .or(p.expr.as_deref());
+        let (units, expr) = units_and_expr(p, conv);
         let storagetype = conv.map(|c| c.storagetype.as_str()).unwrap_or("");
 
         let (addr, len, is_ecu) = if p.ecu_addresses.is_empty() {
@@ -475,12 +484,8 @@ pub fn generate_logcfg(def: &LoggerDef, opts: &LogCfgOptions) -> LogCfgOutput {
             continue;
         }
         let conv = pick_conversion(p, sel.units.as_deref());
-        let units = conv.map(|c| c.units.as_str()).unwrap_or(p.unit.as_str());
-        let expr = conv
-            .map(|c| c.expr.as_str())
-            .filter(|e| !e.is_empty())
-            .or(p.expr.as_deref())
-            .unwrap_or("");
+        let (units, expr) = units_and_expr(p, conv);
+        let expr = expr.unwrap_or("");
         if expr.is_empty() {
             warnings.push(format!(
                 "{} ({}) has no conversion expression",
@@ -605,26 +610,9 @@ pub fn generate_logcfg(def: &LoggerDef, opts: &LogCfgOptions) -> LogCfgOutput {
         }
         LogCfgTrigger::EngineRunning => {
             // Reuse P8 (Engine Speed) if already selected in rpm; otherwise add hidden P8
-            if let Some((u, name)) = visible_names.get("P8") {
-                if u.eq_ignore_ascii_case("rpm") {
-                    trigger_rpm_name = name.clone();
-                } else {
-                    let hname = unique_name("Engine_Speed(rpm)".into());
-                    trigger_rpm_name = hname.clone();
-                    hidden
-                        .entry("trigger:rpm".into())
-                        .or_insert_with(|| EmittedParam {
-                            comment: "P8 - Engine Speed (rpm) [trigger]".into(),
-                            paramname: hname,
-                            paramid: Some(0x0E),
-                            databits: Some(16),
-                            offsetbits: None,
-                            isfloat: false,
-                            scalingrpn: Some("x,0.25,*".into()),
-                            sampgroup: 0,
-                            is_visible: false,
-                        });
-                }
+            let selected = visible_names.get("P8");
+            if let Some((_, name)) = selected.filter(|(u, _)| u.eq_ignore_ascii_case("rpm")) {
+                trigger_rpm_name = name.clone();
             } else {
                 let hname = unique_name("Engine_Speed(rpm)".into());
                 trigger_rpm_name = hname.clone();
@@ -734,55 +722,7 @@ pub fn generate_logcfg(def: &LoggerDef, opts: &LogCfgOptions) -> LogCfgOutput {
 mod tests {
     use super::*;
 
-    const MINI_DEFS: &str = r#"<logger>
-  <protocols>
-    <protocol id="SSM">
-      <parameters>
-        <parameter id="P8" name="Engine Speed">
-          <address length="2">0x00000E</address>
-          <conversions>
-            <conversion units="rpm" expr="x/4" format="0"/>
-          </conversions>
-        </parameter>
-        <parameter id="P2" name="Coolant Temperature">
-          <address>0x000008</address>
-          <conversions>
-            <conversion units="F" expr="32+9*(x-40)/5" format="0"/>
-            <conversion units="C" expr="x-40" format="0"/>
-          </conversions>
-        </parameter>
-        <parameter id="P13" name="Throttle Opening Angle">
-          <address>0x000015</address>
-          <conversions>
-            <conversion units="%" expr="x*100/255" format="0.00"/>
-          </conversions>
-        </parameter>
-        <parameter id="P58" name="Injector Duty Cycle">
-          <depends>
-            <ref parameter="P8"/>
-            <ref parameter="P13"/>
-          </depends>
-          <conversions>
-            <conversion units="%" expr="[P8:rpm]*[P13:%]/1200" format="0.00"/>
-          </conversions>
-        </parameter>
-      </parameters>
-      <switches>
-        <switch id="S20" name="Clutch Switch" byte="0x000121" bit="7"/>
-      </switches>
-      <ecuparams>
-        <ecuparam id="E2" name="Engine Load (Direct)*">
-          <ecu id="52125A5007">
-            <address length="4">0xFF6578</address>
-          </ecu>
-          <conversions>
-            <conversion units="g/rev" expr="x" storagetype="float" format="0.00"/>
-          </conversions>
-        </ecuparam>
-      </ecuparams>
-    </protocol>
-  </protocols>
-</logger>"#;
+    const MINI_DEFS: &str = include_str!("../tests/data/mini_logger.xml");
 
     #[test]
     fn infix_to_rpn_handles_precedence_parens_and_unary_minus() {

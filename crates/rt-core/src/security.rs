@@ -64,6 +64,7 @@ pub fn calculate_key_from_seed(seed: [u8; 4], keymat: &[u16; 16]) -> [u8; 4] {
 }
 
 /// Inverse transform (ki = 0..15). Round-trip self-validation only.
+#[cfg(test)]
 pub fn calculate_seed_from_key(key: [u8; 4], keymat: &[u16; 16]) -> [u8; 4] {
     let mut s = u32::from_be_bytes(key);
     s = ((s >> 16) + (s << 16)) & U32;

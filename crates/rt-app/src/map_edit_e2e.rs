@@ -718,3 +718,28 @@ fn definitions_preference_round_trips_without_overwriting_other_settings() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{invalid");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn unsaved_edits_show_until_saved_and_ask_before_they_are_dropped() {
+    let (mut app, root) = fixture("unsaved");
+    let ctx = Context::default();
+    let size = egui::vec2(1000.0, 700.0);
+    let mut note = |app: &mut RtApp| {
+        let out = paint(&ctx, size, vec![], |ui| app.draw_frame(ui));
+        let mut found = labels(&out).into_iter().map(|(text, _)| text);
+        found.find(|t| t.contains("edited location(s)")).unwrap()
+    };
+    assert_eq!(note(&mut app), "0 edited location(s)");
+    assert!(app.may_drop_rom_edits_if(|| panic!("nothing to lose")));
+
+    let args = json!({"name":"Test Boost","op":"set","value":40.0,"cells":[[0,0]]});
+    registry::call(&app.session, "edit_map_cells", &args, "ui").unwrap();
+    assert_eq!(note(&mut app), "1 edited location(s) — unsaved");
+    assert!(!app.may_drop_rom_edits_if(|| false));
+    assert!(app.may_drop_rom_edits_if(|| true));
+
+    app.save_rom_now(None);
+    assert_eq!(note(&mut app), "1 edited location(s) — saved");
+    assert!(app.may_drop_rom_edits_if(|| panic!("already saved")));
+    std::fs::remove_dir_all(root).unwrap();
+}

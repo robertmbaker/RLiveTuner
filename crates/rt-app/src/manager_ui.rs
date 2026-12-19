@@ -224,7 +224,19 @@ impl RtApp {
             "ui",
         );
         self.mgr_note = match saved {
-            Ok(_) => self.file_tune(vid, &path, "Edited ROM", "save", &rom_id),
+            Ok(_) => {
+                let note = self.file_tune(vid, &path, "Edited ROM", "save", &rom_id);
+                // The staging file goes away, so only a filed copy is a save.
+                let (sha, _) = Store::hash_file(&path);
+                let filed = self
+                    .mgr_store
+                    .as_ref()
+                    .is_some_and(|s| s.find_tune_by_sha(vid, &sha).is_some());
+                if !filed && let Some(rs) = self.session.rom.lock().unwrap().as_mut() {
+                    rs.doc.mark_unsaved();
+                }
+                note
+            }
             Err(e) => format!("Save failed: {e}"),
         };
         std::fs::remove_file(&path).ok();

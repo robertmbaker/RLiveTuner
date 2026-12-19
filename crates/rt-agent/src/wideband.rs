@@ -1,6 +1,7 @@
 use super::Session;
 use rt_comms::wideband::Config;
 use rt_comms::wideband_analysis::{FIELDS, Input, Primary, Run, Setup};
+use rt_core::fsutil::write_json_atomic;
 use rt_core::tunestore::Store;
 use serde_json::{Value, json};
 use std::{
@@ -147,13 +148,7 @@ impl Session {
                     .as_ref()
                     .ok_or("Open a saved vehicle first")?;
                 let path = file(&root, id)?.with_file_name("wideband-analysis.json");
-                let tmp = path.with_extension("json.tmp");
-                fs::write(
-                    &tmp,
-                    serde_json::to_vec_pretty(&setup).map_err(|e| e.to_string())?,
-                )
-                .and_then(|_| fs::rename(&tmp, &path))
-                .map_err(|e| e.to_string())?;
+                write_json_atomic(&path, &setup).map_err(|e| e.to_string())?;
                 scope.analysis = load_analysis(&root, id)?;
             } else {
                 let st = self.worker.status.load_full();
@@ -211,13 +206,7 @@ impl Session {
                         .as_ref()
                         .ok_or("Open a saved vehicle first")?;
                     let path = file(&root, id)?;
-                    let tmp = path.with_extension("json.tmp");
-                    fs::write(
-                        &tmp,
-                        serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
-                    )
-                    .and_then(|_| fs::rename(&tmp, &path))
-                    .map_err(|e| e.to_string())?;
+                    write_json_atomic(&path, &config).map_err(|e| e.to_string())?;
                     scope.wideband = load(&root, id)?;
                     scope.wideband_error = None;
                 }

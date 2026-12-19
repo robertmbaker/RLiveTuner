@@ -92,9 +92,7 @@ pub(super) fn save_setting(
         Some(value) => settings.insert(key.into(), value),
         None => settings.remove(key),
     };
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&temp, serde_json::to_vec_pretty(&cfg)?)?;
-    std::fs::rename(temp, path)
+    rt_core::fsutil::write_json_atomic(path, &cfg)
 }
 
 impl RtApp {
@@ -152,7 +150,26 @@ impl RtApp {
 
     /// kick off the background open_rom call for the current path fields
     pub fn open_rom_now(&mut self) {
-        self.open_editor_rom(!self.workflow.awaiting_key_cycle());
+        if self.may_drop_rom_edits() {
+            self.open_editor_rom(!self.workflow.awaiting_key_cycle());
+        }
+    }
+
+    /// True when the open ROM can be replaced or closed: every edit is in a
+    /// file, or the user agrees to lose them.
+    pub(super) fn may_drop_rom_edits(&self) -> bool {
+        self.may_drop_rom_edits_if(super::tuning_workflow::ask_drop_rom_edits)
+    }
+
+    pub(super) fn may_drop_rom_edits_if(&self, ask: impl FnOnce() -> bool) -> bool {
+        let unsaved = self
+            .session
+            .rom
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|rs| rs.doc.unsaved());
+        !unsaved || ask()
     }
 
     pub(super) fn open_editor_rom(&mut self, sync: bool) {
@@ -171,7 +188,7 @@ impl RtApp {
             let mut out = registry::call(
                 &s,
                 "open_rom",
-                &json!({"rom_path": rp, "defs_path": dp}),
+                &json!({"rom_path": rp, "defs_path": dp, "discard_unsaved": true}),
                 "ui",
             );
             if let Ok(Value::Object(ref mut map)) = out {
@@ -627,8 +644,9 @@ impl RtApp {
                 });
             }
             if self.session.rom.lock().unwrap().is_some() {
-                if ui.button("Close").clicked() {
-                    let _ = registry::call(&self.session, "close_rom", &json!({}), "ui");
+                if ui.button("Close").clicked() && self.may_drop_rom_edits() {
+                    let args = json!({"discard_unsaved": true});
+                    let _ = registry::call(&self.session, "close_rom", &args, "ui");
                     self.table_sel = None;
                     self.close_map_windows();
                     self.scale_sel.clear();
@@ -648,14 +666,13 @@ impl RtApp {
         self.patch_catalog_and_window(ui);
         if self.session.rom.lock().unwrap().is_some() {
             // save row
-            let edited_n = self
+            let (edited_n, unsaved) = self
                 .session
                 .rom
                 .lock()
                 .unwrap()
                 .as_ref()
-                .map(|rs| rs.doc.edited.len())
-                .unwrap_or(0);
+                .map_or((0, false), |rs| (rs.doc.edited.len(), rs.doc.unsaved()));
             ui.horizontal(|ui| {
                 if ui.button("Save ROM").clicked() {
                     self.save_rom_now(None);
@@ -685,14 +702,14 @@ impl RtApp {
                     self.prepare_edited_rom(true, false);
                 }
                 ui.colored_label(
-                    if edited_n > 0 {
-                        theme::WARN
-                    } else {
-                        theme::MUTED
-                    },
+                    if unsaved { theme::WARN } else { theme::MUTED },
                     format!(
                         "{edited_n} edited location(s){}",
-                        if edited_n > 0 { " — unsaved" } else { "" }
+                        match (unsaved, edited_n) {
+                            (true, _) => " — unsaved",
+                            (false, 0) => "",
+                            (false, _) => " — saved",
+                        }
                     ),
                 );
             });

@@ -108,6 +108,16 @@ impl Session {
         }
     }
 
+    /// The connected ECU is the vehicle's (any, when its ID is not known yet)
+    /// and its definitions offer this driver switch.
+    fn switch_available(&self, switch_id: &str, ecu_id: &str) -> bool {
+        let st = self.worker.status.load();
+        let switches = self.worker.markers.switches.load();
+        st.connected
+            && (ecu_id.is_empty() || ecu_id == st.ecu_id)
+            && switches.iter().any(|s| s.id == switch_id)
+    }
+
     pub fn save_marker_trigger(
         &self,
         vehicle_id: Option<&str>,
@@ -127,17 +137,7 @@ impl Session {
             MarkerTrigger::Keyboard { key } if MARKER_KEYS.contains(&key.as_str()) => {}
             MarkerTrigger::Keyboard { .. } => return Err("choose a supported marker key".into()),
             MarkerTrigger::EcuSwitch { switch_id } => {
-                let st = self.worker.status.load();
-                if !st.connected
-                    || (!v.ecu_id.is_empty() && v.ecu_id != st.ecu_id)
-                    || !self
-                        .worker
-                        .markers
-                        .switches
-                        .load()
-                        .iter()
-                        .any(|s| s.id == *switch_id)
-                {
+                if !self.switch_available(switch_id, &v.ecu_id) {
                     return Err(
                         "choose an allowlisted driver switch from the connected ECU's active logger definitions".into(),
                     );
@@ -169,17 +169,7 @@ impl Session {
             match &config.trigger {
                 MarkerTrigger::Off => return Err("configure a marker trigger first".into()),
                 MarkerTrigger::EcuSwitch { switch_id } => {
-                    let st = self.worker.status.load();
-                    if !st.connected
-                        || (!config.expected_ecu.is_empty() && config.expected_ecu != st.ecu_id)
-                        || !self
-                            .worker
-                            .markers
-                            .switches
-                            .load()
-                            .iter()
-                            .any(|s| s.id == *switch_id)
-                    {
+                    if !self.switch_available(switch_id, &config.expected_ecu) {
                         return Err(
                             "connect the vehicle with the selected driver switch available, or choose a supported trigger".into(),
                         );

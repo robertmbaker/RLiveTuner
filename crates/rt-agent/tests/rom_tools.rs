@@ -15,10 +15,10 @@ fn have_files() -> bool {
 }
 
 #[test]
-fn rom_tool_loop() {
+#[ignore = "needs the private fixtures/ folder"]
+fn rom_tool_loop_private_files() {
     if !have_files() {
-        eprintln!("skipping: A2TB000N ROM/defs not present");
-        return;
+        panic!("needs the private fixtures/ folder");
     }
     let s = rt_agent::hub::Session::start(10, None); // default policy: Confirm
 
@@ -118,10 +118,10 @@ fn rom_tool_loop() {
 /// bake the ECU's RAM bytes back into the ROM image so save_rom writes a
 /// flashable file that carries the tune.
 #[test]
-fn commit_live_tune_bakes_ecu_ram_into_rom() {
+#[ignore = "needs the private fixtures/ folder"]
+fn commit_live_tune_bakes_ecu_ram_into_rom_private_files() {
     if !have_files() {
-        eprintln!("skipping: A2TB000N ROM/defs not present");
-        return;
+        panic!("needs the private fixtures/ folder");
     }
     let s = rt_agent::hub::Session::start(10, None);
     // the live-tune path needs an ECU link: nothing auto-connects
@@ -236,7 +236,7 @@ fn commit_live_tune_bakes_ecu_ram_into_rom() {
     // save to a NEW file (source untouched) and prove it carries the tune
     let tmp = std::env::temp_dir().join("rt_commit_live_tune_test.hex");
     let _ = std::fs::remove_file(&tmp);
-    let sv = registry::call(
+    registry::call(
         &s,
         "save_rom",
         &json!({"path": tmp.display().to_string()}),
@@ -276,10 +276,10 @@ fn commit_live_tune_bakes_ecu_ram_into_rom() {
 /// add -> multiply -> horizontal interpolate -> revert, verified through
 /// get_rom_table read-back after each step.
 #[test]
-fn edit_map_cells_batch_ops() {
+#[ignore = "needs the private fixtures/ folder"]
+fn edit_map_cells_batch_ops_private_files() {
     if !have_files() {
-        eprintln!("skipping: A2TB000N ROM/defs not present");
-        return;
+        panic!("needs the private fixtures/ folder");
     }
     let s = rt_agent::hub::Session::start(10, None);
     registry::call(

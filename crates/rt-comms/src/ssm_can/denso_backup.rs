@@ -217,6 +217,72 @@ fn verified_resident(uploaded: Option<BackupProfile>, selected: BackupProfile, i
     uploaded == Some(selected) && expected_kernel_id(id)
 }
 
+/// Asks the resident kernel for its id; it answers `BE EF len 41 <id>`.
+const KERNEL_ID_REQUEST: [u8; 8] = [
+    KERN_MAGIC[0],
+    KERN_MAGIC[1],
+    0x00,
+    0x01,
+    SID_KERNEL_ID,
+    0x00,
+    0x00,
+    0x00,
+];
+
+/// `BE EF <len16> <sid> 00 <addr3> <page16>`; the length counts from the SID.
+fn read_area_request(addr: u32, page: u32) -> [u8; 11] {
+    let mut req = [0u8; 11];
+    req[..2].copy_from_slice(&KERN_MAGIC);
+    req[2..4].copy_from_slice(&7u16.to_be_bytes());
+    req[4] = SID_READ_AREA;
+    req[6..9].copy_from_slice(&addr.to_be_bytes()[1..]);
+    req[9..11].copy_from_slice(&(page as u16).to_be_bytes());
+    req
+}
+
+/// The page in a whole `BE EF <len16> <sid> <page>` reply.
+fn page_body(sdu: &[u8], addr: u32, page: u32) -> Result<Vec<u8>> {
+    let bad = |what: String| Err(Error::BadResponse(format!("READ_AREA 0x{addr:06X}: {what}")));
+    if sdu.len() < 5 || sdu[..2] != KERN_MAGIC {
+        return bad("malformed kernel reply".into());
+    }
+    if sdu[4] != RESP_READ_AREA {
+        return bad(format!("kernel error reply 0x{:02X}", sdu[4]));
+    }
+    let body = &sdu[5..];
+    if body.len() != page as usize {
+        return bad(format!(
+            "reply is {} bytes, {page} expected; head [{}]",
+            body.len(),
+            hex_head(sdu, 24)
+        ));
+    }
+    Ok(body.to_vec())
+}
+
+/// True for the awaited reply, false to keep waiting (an unrelated message,
+/// or NRC 0x78: the ECU is busy). Any other NRC is an error.
+fn is_reply(sdu: &[u8], expect: u8) -> Result<bool> {
+    match *sdu {
+        [ISO_PENDING, _, CODE_PENDING, ..] => Ok(false),
+        [ISO_PENDING, ..] => {
+            let sid = sdu.get(1).copied().unwrap_or(0);
+            let nrc = sdu.get(2).copied().unwrap_or(0);
+            Err(Error::BadResponse(format!(
+                "NRC 0x{nrc:02X} after SID 0x{sid:02X}"
+            )))
+        }
+        [first, ..] => Ok(first == expect),
+        [] => Ok(false),
+    }
+}
+
+/// First `n` bytes as hex, for logs and errors.
+pub(super) fn hex_head(bytes: &[u8], n: usize) -> String {
+    let head: Vec<String> = bytes.iter().take(n).map(|b| format!("{b:02X}")).collect();
+    head.join(" ")
+}
+
 impl SsmCan {
     /// The physical backup profile matching this client, if the PHY can
     /// actually run the DensoCAN handshake and the identified ECU is on
@@ -372,21 +438,11 @@ impl SsmCan {
             }
             return None;
         }
-        let req = [
-            KERN_MAGIC[0],
-            KERN_MAGIC[1],
-            0x00,
-            0x01,
-            SID_KERNEL_ID,
-            0x00,
-            0x00,
-            0x00,
-        ];
         for attempt in 0..4 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(500));
             }
-            if let Some(id) = self.denso_kernel_probe_once(&req) {
+            if let Some(id) = self.denso_kernel_probe_once(&KERNEL_ID_REQUEST) {
                 return Some(id);
             }
         }
@@ -406,26 +462,16 @@ impl SsmCan {
             let mut ssm_pokes = 0u32;
             while Instant::now() < end {
                 for fr in self.phy.take_raw() {
-                    let head: Vec<String> =
-                        fr.data.iter().take(8).map(|b| format!("{b:02X}")).collect();
+                    let head = hex_head(&fr.data, 8);
                     log::info!(
                         "post-start raw RX: id 0x{:08X} [{}]",
                         fr.id,
-                        head.join(" ")
+                        head
                     );
                 }
                 if beef_pokes < 3 {
                     beef_pokes += 1;
-                    let _ = self.kern_raw_send_sdu(&[
-                        KERN_MAGIC[0],
-                        KERN_MAGIC[1],
-                        0x00,
-                        0x01,
-                        SID_KERNEL_ID,
-                        0,
-                        0,
-                        0,
-                    ]);
+                    let _ = self.kern_raw_send_sdu(&KERNEL_ID_REQUEST);
                 } else if ssm_pokes < 2 {
                     ssm_pokes += 1;
                     let _ = self.phy.send_bl_frame(
@@ -447,19 +493,19 @@ impl SsmCan {
             // stray frames first (kernel may broadcast or answer an
             // earlier poke late)
             while let Some(m) = self.recv_message(50) {
-                let head: Vec<String> = m.data.iter().take(6).map(|b| format!("{b:02X}")).collect();
+                let head = hex_head(&m.data, 6);
                 log::info!(
                     "post-start RX: svc 0x{:02X} len {} data [{}]",
                     m.service,
                     m.data.len() + 1,
-                    head.join(" ")
+                    head
                 );
             }
             if beef_pokes < 3 {
                 beef_pokes += 1;
                 let _ = self.phy.write(
                     rt_core::ssm::CAN_REQ_PHYSICAL_ECU,
-                    &[KERN_MAGIC[0], KERN_MAGIC[1], 0x00, 0x01, SID_KERNEL_ID, 0, 0, 0],
+                    &KERNEL_ID_REQUEST,
                     200,
                 );
             } else if ssm_pokes < 2 {
@@ -581,94 +627,88 @@ impl SsmCan {
     /// `BE EF 00 01 01 00 00 00`, answer must be `BE EF len 41 <id>`.
     fn denso_kernel_probe_raw(&mut self) -> Option<String> {
         self.phy.take_raw(); // purge stale
-        self.kern_raw_send_sdu(&[
-            KERN_MAGIC[0],
-            KERN_MAGIC[1],
-            0x00,
-            0x01,
-            SID_KERNEL_ID,
-            0x00,
-            0x00,
-            0x00,
-        ])
+        self.kern_raw_send_sdu(&KERNEL_ID_REQUEST)
         .ok()?;
         let sdu = self.kern_raw_recv_sdu(2000)?;
         if sdu.len() >= 5 && sdu[0] == KERN_MAGIC[0] && sdu[1] == KERN_MAGIC[1] && sdu[4] == RESP_KERNEL_ID {
             Some(String::from_utf8_lossy(&sdu[5..]).into_owned())
         } else {
-            let head: Vec<String> = sdu.iter().take(8).map(|b| format!("{b:02X}")).collect();
-            log::warn!("raw probe odd reply [{}]", head.join(" "));
+            let head = hex_head(&sdu, 8);
+            log::warn!("raw probe odd reply [{}]", head);
             None
         }
     }
 
-    /// Full-flash read over the raw transport; identical strictness to
-    /// the message path (exact page length or abort).
-    pub(super) fn denso_read_area_raw(
+    /// One READ_AREA page over the raw transport.
+    fn read_page_raw(&mut self, addr: u32, page: u32, deadline: Instant) -> Result<Vec<u8>> {
+        self.kern_raw_send_sdu(&read_area_request(addr, page))?;
+        loop {
+            match self.kern_raw_recv_sdu(3000) {
+                Some(s) if s.len() >= 5 && s[..2] == KERN_MAGIC => {
+                    return page_body(&s, addr, page);
+                }
+                Some(s) => {
+                    let head = hex_head(&s, 8);
+                    log::warn!("READ_AREA 0x{addr:06X}: skipping stray kernel SDU [{head}]");
+                    if Instant::now() >= deadline {
+                        return Err(Error::Timeout);
+                    }
+                }
+                None => return Err(Error::Timeout),
+            }
+        }
+    }
+
+    /// One READ_AREA page over the cable's own ISO-TP.
+    fn read_page_message(&mut self, addr: u32, page: u32, deadline: Instant) -> Result<Vec<u8>> {
+        self.deframer.reset();
+        self.phy.write(
+            rt_core::ssm::CAN_REQ_PHYSICAL_ECU,
+            &read_area_request(addr, page),
+            1000,
+        )?;
+        // reference: one page per request, up to 3 s reply plus up
+        // to 5 s of ISO-TP NRC 0x78 re-waits
+        let rx_end = (Instant::now() + Duration::from_secs(8)).min(deadline);
+        loop {
+            let Some(msg) = self.recv_message(100) else {
+                if Instant::now() >= rx_end {
+                    return Err(Error::Timeout);
+                }
+                continue;
+            };
+            // Anything else, a busy ECU's NRC 0x78 included, is not the page.
+            if msg.service == KERN_MAGIC[0] {
+                return page_body(&msg.bytes(), addr, page);
+            }
+        }
+    }
+
+    /// READ_AREA in exact-size pages: every reply must carry its whole page
+    /// or the attempt fails, since a short one would shift the rest.
+    pub(super) fn denso_read_area(
         &mut self,
         start: u32,
         len: u32,
         page: u32,
         progress: &BackupProgress,
         deadline: Instant,
+        raw: bool,
     ) -> Result<Vec<u8>> {
-        let skip_start = start % page;
-        let mut addr = start - skip_start;
-        let mut willget = skip_start + len;
+        let end = start + len;
         let mut image = Vec::with_capacity(len as usize);
-        let mut first_page = true;
-        while willget > 0 {
+        for addr in (start - start % page..end).step_by(page as usize) {
             if Instant::now() >= deadline {
                 return Err(Error::Timeout);
             }
-            let want = page.min(willget);
-            let mut req = [0u8; 11];
-            req[..2].copy_from_slice(&KERN_MAGIC);
-            req[2..4].copy_from_slice(&7u16.to_be_bytes());
-            req[4] = SID_READ_AREA;
-            req[6..9].copy_from_slice(&addr.to_be_bytes()[1..]);
-            req[9..11].copy_from_slice(&(page as u16).to_be_bytes());
-            self.kern_raw_send_sdu(&req)?;
-            let sdu = loop {
-                match self.kern_raw_recv_sdu(3000) {
-                    Some(s) if s.len() >= 5 && s[0] == KERN_MAGIC[0] && s[1] == KERN_MAGIC[1] => {
-                        break s;
-                    }
-                    Some(s) => {
-                        let head: Vec<String> = s.iter().take(8).map(|b| format!("{b:02X}")).collect();
-                        log::warn!("READ_AREA 0x{addr:06X}: skipping stray kernel SDU [{}]", head.join(" "));
-                        if Instant::now() >= deadline {
-                            return Err(Error::Timeout);
-                        }
-                    }
-                    None => return Err(Error::Timeout),
-                }
+            let body = if raw {
+                self.read_page_raw(addr, page, deadline)?
+            } else {
+                self.read_page_message(addr, page, deadline)?
             };
-            if sdu[4] != RESP_READ_AREA {
-                return Err(Error::BadResponse(format!(
-                    "READ_AREA 0x{addr:06X}: kernel error reply 0x{:02X}",
-                    sdu[4]
-                )));
-            }
-            let body = &sdu[5..];
-            if body.len() != page as usize {
-                let head: Vec<String> = sdu.iter().take(12).map(|b| format!("{b:02X}")).collect();
-                return Err(Error::BadResponse(format!(
-                    "READ_AREA 0x{addr:06X}: raw reply is {} bytes, {} expected; head [{}]",
-                    body.len(),
-                    page,
-                    head.join(" ")
-                )));
-            }
-            let mut body = body.to_vec();
-            if first_page && skip_start > 0 {
-                body.drain(..skip_start as usize);
-                first_page = false;
-            }
-            let take = body.len().min(want as usize);
-            image.extend_from_slice(&body[..take]);
-            willget -= take as u32;
-            addr += page;
+            let from = start.saturating_sub(addr) as usize;
+            let to = page.min(end - addr) as usize;
+            image.extend_from_slice(&body[from..to]);
             progress.pages_done.fetch_add(1, Ordering::Relaxed);
         }
         if image.len() != len as usize {
@@ -708,118 +748,6 @@ impl SsmCan {
         None
     }
 
-    /// READ_AREA in exact-size pages; every reply must carry the whole
-    /// page or the attempt fails.
-    fn denso_read_area(
-        &mut self,
-        start: u32,
-        len: u32,
-        page: u32,
-        progress: &BackupProgress,
-        deadline: Instant,
-        raw: bool,
-    ) -> Result<Vec<u8>> {
-        if raw {
-            return self.denso_read_area_raw(start, len, page, progress, deadline);
-        }
-        let skip_start = start % page;
-        let mut addr = start - skip_start;
-        let mut willget = skip_start + len;
-        let mut image = Vec::with_capacity(len as usize);
-        let mut first_page = true;
-
-        while willget > 0 {
-            if Instant::now() >= deadline {
-                return Err(Error::Timeout);
-            }
-            let want = page.min(willget);
-            let mut req = [0u8; 11];
-            req[..2].copy_from_slice(&KERN_MAGIC);
-            req[2..4].copy_from_slice(&7u16.to_be_bytes()); // reference len16 constant: sid+pad+addr3+len2
-            req[4] = SID_READ_AREA;
-            req[5] = 0x00; // address pad byte (reference flow keeps a leading 0)
-            req[6] = ((addr >> 16) & 0xFF) as u8;
-            req[7] = ((addr >> 8) & 0xFF) as u8;
-            req[8] = (addr & 0xFF) as u8;
-            req[9..11].copy_from_slice(&page.to_be_bytes()[2..]);
-
-            self.deframer.reset();
-            self.phy
-                .write(rt_core::ssm::CAN_REQ_PHYSICAL_ECU, &req, 1000)?;
-
-            // reference: one page per request, up to 3 s reply plus up
-            // to 5 s of ISO-TP NRC 0x78 re-waits
-            let rx_end = (Instant::now() + Duration::from_millis(3000) + Duration::from_secs(5))
-                .min(deadline);
-            let mut page_data: Option<Vec<u8>> = None;
-            while page_data.is_none() {
-                let Some(msg) = self.recv_message(100) else {
-                    if Instant::now() >= rx_end {
-                        return Err(Error::Timeout);
-                    }
-                    continue;
-                };
-                if msg.service == ISO_PENDING && msg.data.len() >= 2 && msg.data[1] == CODE_PENDING
-                {
-                    continue; // ECU busy; window keeps running
-                }
-                if msg.service == KERN_MAGIC[0] {
-                    if msg.data.len() < 4 || msg.data[0] != KERN_MAGIC[1] {
-                        return Err(Error::BadResponse(format!(
-                            "READ_AREA 0x{addr:06X}: malformed kernel reply"
-                        )));
-                    }
-                    if msg.data[3] != RESP_READ_AREA {
-                        return Err(Error::BadResponse(format!(
-                            "READ_AREA 0x{addr:06X}: kernel error reply 0x{:02X}",
-                            msg.data[3]
-                        )));
-                    }
-                    let body = &msg.data[4..];
-                    if body.len() != page as usize {
-                        // a short or long page would shift the rest of
-                        // the image: refuse the whole attempt (and show
-                        // the raw SDU so the framing bug is visible)
-                        if image.is_empty() {
-                            let sdu: Vec<u8> =
-                                std::iter::once(KERN_MAGIC[0]).chain(msg.data.iter().copied()).collect();
-                            let head: Vec<String> =
-                                sdu.iter().take(24).map(|b| format!("{b:02X}")).collect();
-                            log::error!(
-                                "READ_AREA first reply SDU {} bytes, head [{}]",
-                                sdu.len(),
-                                head.join(" ")
-                            );
-                        }
-                        return Err(Error::BadResponse(format!(
-                            "READ_AREA 0x{addr:06X}: reply is {} bytes, {} expected",
-                            body.len(),
-                            page
-                        )));
-                    }
-                    page_data = Some(body.to_vec());
-                }
-            }
-            let mut body = page_data.unwrap();
-            if first_page && skip_start > 0 {
-                body.drain(..skip_start as usize);
-                first_page = false;
-            }
-            let take = body.len().min(want as usize);
-            image.extend_from_slice(&body[..take]);
-            willget -= take as u32;
-            addr += page;
-            progress.pages_done.fetch_add(1, Ordering::Relaxed);
-        }
-        if image.len() != len as usize {
-            return Err(Error::BadResponse(format!(
-                "image incomplete: {} of {len} bytes",
-                image.len()
-            )));
-        }
-        Ok(image)
-    }
-
     // -- UDS entry + kernel upload (ISO15765 0x7E0/0x7E8; reference: the
     // ECUFlash flow, ported from FastECU flash_ecu_subaru_denso_sh7058_can).
     // This ECU never answers the 29-bit FF 86 / 7A 90 bootloader link at all
@@ -850,23 +778,10 @@ impl SsmCan {
                         window.as_secs_f64()
                     )));
                 }
-                if let Some(sdu) = self.kern_raw_recv_sdu(300) {
-                    if sdu.is_empty() {
-                        continue;
-                    }
-                    if sdu[0] == ISO_PENDING {
-                        if sdu.len() >= 3 && sdu[2] == CODE_PENDING {
-                            continue; // ECU busy — the window keeps running
-                        }
-                        let sid = sdu.get(1).copied().unwrap_or(0);
-                        let nrc = sdu.get(2).copied().unwrap_or(0);
-                        return Err(Error::BadResponse(format!(
-                            "NRC 0x{nrc:02X} after SID 0x{sid:02X}"
-                        )));
-                    }
-                    if sdu[0] == expect {
-                        return Ok(sdu);
-                    }
+                if let Some(sdu) = self.kern_raw_recv_sdu(300)
+                    && is_reply(&sdu, expect)?
+                {
+                    return Ok(sdu);
                 }
             }
         }
@@ -885,21 +800,9 @@ impl SsmCan {
                 }
                 continue;
             };
-            if msg.service == ISO_PENDING {
-                if msg.data.len() >= 2 && msg.data[1] == CODE_PENDING {
-                    continue; // ECU busy — the window keeps running
-                }
-                let sid = msg.data.first().copied().unwrap_or(0);
-                let nrc = msg.data.get(1).copied().unwrap_or(0);
-                return Err(Error::BadResponse(format!(
-                    "NRC 0x{nrc:02X} after SID 0x{sid:02X}"
-                )));
-            }
-            if msg.service == expect {
-                let mut out = Vec::with_capacity(1 + msg.data.len());
-                out.push(msg.service);
-                out.extend_from_slice(&msg.data);
-                return Ok(out);
+            let sdu = msg.bytes();
+            if is_reply(&sdu, expect)? {
+                return Ok(sdu);
             }
         }
     }
@@ -1156,6 +1059,127 @@ mod crypt_tests {
         assert_eq!(progress.pages_done.load(Ordering::Relaxed), 1024);
         for (i, page) in image.chunks_exact(1024).enumerate() {
             assert!(page.iter().all(|&byte| byte == i as u8));
+        }
+    }
+
+    /// A kernel on the raw CAN channel: answers READ_AREA in manual ISO-TP
+    /// and records each request it gets.
+    #[derive(Default)]
+    struct RawKernel {
+        rx: Vec<u8>,
+        want: usize,
+        held: Vec<[u8; 8]>,
+        out: Vec<crate::phy::CanFrame>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        sid: u8,
+        page: usize,
+    }
+    impl RawKernel {
+        fn queue(&mut self, frame: [u8; 8]) {
+            self.out.push(crate::phy::CanFrame {
+                id: rt_core::ssm::CAN_RESP_ECU,
+                data: frame.to_vec(),
+            });
+        }
+    }
+    impl crate::phy::Phy for RawKernel {
+        fn initialize(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn terminate(&mut self) {}
+        fn framing(&self) -> crate::phy::Framing {
+            crate::phy::Framing::Reassembled
+        }
+        fn read(&mut self, _: usize, _: u32) -> Vec<crate::phy::CanFrame> {
+            panic!("raw reads stay on the raw channel")
+        }
+        fn write(&mut self, _: u32, _: &[u8], _: u32) -> Result<()> {
+            panic!("raw reads stay on the raw channel")
+        }
+        fn clear_buffers(&mut self) {}
+        fn take_raw(&mut self) -> Vec<crate::phy::CanFrame> {
+            self.out.drain(..self.out.len().min(1)).collect() // one by one, as on a bus
+        }
+        fn send_bl_frame(&mut self, id: u32, f: &[u8; 8]) -> Result<()> {
+            assert_eq!(id, rt_core::ssm::CAN_REQ_PHYSICAL_ECU);
+            match f[0] >> 4 {
+                1 => {
+                    self.want = f[1] as usize;
+                    self.rx = f[2..].to_vec();
+                    self.queue([0x30, 0, 0, 0, 0, 0, 0, 0]);
+                    return Ok(());
+                }
+                2 => self.rx.extend_from_slice(&f[1..]),
+                3 => {
+                    for frame in std::mem::take(&mut self.held) {
+                        self.queue(frame);
+                    }
+                    return Ok(());
+                }
+                _ => panic!("unexpected frame {f:02X?}"),
+            }
+            if self.rx.len() < self.want {
+                return Ok(());
+            }
+            let mut req = std::mem::take(&mut self.rx);
+            req.truncate(self.want);
+            let mut sdu = vec![0xBE, 0xEF, 4, 1, self.sid];
+            // each byte tells its address: page number, then offset
+            sdu.extend((0..self.page).map(|i| if i % 2 == 0 { req[7] } else { i as u8 }));
+            self.requests.lock().unwrap().push(req);
+            self.queue([0x02, 0x11, 0x22, 0, 0, 0, 0, 0]); // stray reply to skip
+            let mut first = [0x10 | (sdu.len() >> 8) as u8, sdu.len() as u8, 0, 0, 0, 0, 0, 0];
+            first[2..].copy_from_slice(&sdu[..6]);
+            self.queue(first);
+            self.held = sdu[6..]
+                .chunks(7)
+                .enumerate()
+                .map(|(i, part)| {
+                    let mut f = [0xCC; 8];
+                    f[0] = 0x20 | ((i + 1) & 0x0F) as u8;
+                    f[1..=part.len()].copy_from_slice(part);
+                    f
+                })
+                .collect();
+            Ok(())
+        }
+    }
+
+    fn raw_read(sid: u8, page: usize) -> (Result<Vec<u8>>, Vec<Vec<u8>>, u64) {
+        let kernel = RawKernel {
+            sid,
+            page,
+            ..Default::default()
+        };
+        let requests = kernel.requests.clone();
+        let mut ecu = SsmCan::new(Box::new(kernel), crate::ssm_can::Endpoint::Ecu);
+        let progress = BackupProgress::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let image = ecu.denso_read_area(0x00_1000, 2560, 1024, &progress, deadline, true);
+        let requests = requests.lock().unwrap().clone();
+        (image, requests, progress.pages_done.load(Ordering::Relaxed).into())
+    }
+
+    #[test]
+    fn raw_read_asks_for_each_page_once_and_joins_them() {
+        let (image, requests, pages) = raw_read(0x43, 1024);
+        let expected: Vec<u8> = (0..2560usize)
+            .map(|i| if i % 2 == 0 { 0x10 + (i / 1024 * 4) as u8 } else { i as u8 })
+            .collect();
+        assert!(image.unwrap() == expected);
+        assert_eq!(pages, 3);
+        let request = |hi: u8| vec![0xBE, 0xEF, 0, 7, 3, 0, 0, hi, 0, 4, 0];
+        assert_eq!(requests, [request(0x10), request(0x14), request(0x18)]);
+    }
+
+    #[test]
+    fn raw_read_stops_at_the_first_bad_page() {
+        for (sid, page, text) in [(0x7F, 1024, "kernel error reply 0x7F"), (0x43, 1000, "1000 bytes")]
+        {
+            let (image, requests, pages) = raw_read(sid, page);
+            let error = image.unwrap_err().to_string();
+            assert!(error.contains(text), "{error}");
+            assert_eq!((requests.len(), pages), (1, 0));
         }
     }
 

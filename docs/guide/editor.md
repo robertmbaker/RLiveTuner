@@ -35,7 +35,7 @@ For tables with at least two rows and two columns, choose **3D Surface** to insp
 | **Revert ▼ → Selected cells** | Restore selected ROM cells from the original image, or RAM-view cells from ROM values |
 | **Revert ▼ → Whole table** | Do the same for every cell. In ROM view this also restores the axes |
 
-**Save ROM** and Ctrl+S normally write the current source path. For an ECU backup ending in `.ecu-flash.bin`, the app asks for a new path. Keep an untouched baseline for other files too. **Close** removes the open model. Save any work you need first.
+**Save ROM** and Ctrl+S normally write the current source path. For an ECU backup ending in `.ecu-flash.bin`, the app asks for a new path. Keep an untouched baseline for other files too. The line beside these buttons says whether your edits are **unsaved** or **saved**. Closing the app, **Close**, and opening another ROM all ask first when there are unsaved edits.
 
 ## Trace a table
 

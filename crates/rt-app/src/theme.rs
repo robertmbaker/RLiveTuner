@@ -4,7 +4,6 @@ use egui::{Button, Color32, RichText, Stroke, Ui, Visuals};
 
 pub const BG: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x1E);
 pub const SIDE: Color32 = Color32::from_rgb(0x25, 0x25, 0x26);
-pub const TABS: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
 pub const ACCENT: Color32 = Color32::from_rgb(0x00, 0x7A, 0xCC);
 pub const FG: Color32 = Color32::from_rgb(0xCC, 0xCC, 0xCC);
 pub const MUTED: Color32 = Color32::from_rgb(0x8A, 0x8A, 0x8A);

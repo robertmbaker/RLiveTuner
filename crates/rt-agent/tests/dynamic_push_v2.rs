@@ -196,9 +196,10 @@ fn ordinary_columns_record_sparse_push_and_poll_across_reselection() {
 }
 
 #[test]
-fn verified_full_profile_applies_via_registry_and_receives_all_twenty_fragments() {
+#[ignore = "set PUSH_V2_A2TB000N_LOGGER_XML to the A2TB000N logger XML"]
+fn verified_full_profile_applies_via_registry_and_receives_all_twenty_fragments_private_files() {
     let Some(path) = std::env::var_os("PUSH_V2_A2TB000N_LOGGER_XML") else {
-        return;
+        panic!("set PUSH_V2_A2TB000N_LOGGER_XML to the A2TB000N logger XML");
     };
     let defs = rt_core::loggerdef::LoggerDef::load(std::path::Path::new(&path)).unwrap();
     let session = Session::start(100, Some(defs));

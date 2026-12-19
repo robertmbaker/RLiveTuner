@@ -68,6 +68,7 @@ fn revision(
             let store = Store::open_existing(&root).map_err(|e| e.to_string())?;
             let rev = store
                 .list_tunes(vehicle)
+                .map_err(|e| e.to_string())?
                 .into_iter()
                 .find(|r| r.id == revision)
                 .ok_or_else(|| format!("no archived revision {revision} for {vehicle}"))?;

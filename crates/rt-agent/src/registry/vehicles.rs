@@ -13,8 +13,9 @@ pub(super) fn list_vehicles(s: &Session) -> Result<Value, String> {
         .list_vehicles()
         .into_iter()
         .map(|v| {
-            let tunes = store.list_tunes(&v.id).len();
-            let logs = store.list_logs(&v.id).len();
+            // null when the list is damaged
+            let tunes = store.list_tunes(&v.id).ok().map(|t| t.len());
+            let logs = store.list_logs(&v.id).ok().map(|l| l.len());
             json!({
                 "id": v.id, "make": v.make, "model": v.model, "year": v.year,
                 "owner": v.owner, "ecu_id": v.ecu_id, "rom_id": v.rom_id,
@@ -34,6 +35,7 @@ pub(super) fn get_vehicle(s: &Session, args: &Value) -> Result<Value, String> {
         .ok_or_else(|| format!("no vehicle with id {vid}"))?;
     let tunes: Vec<Value> = store
         .list_tunes(vid)
+        .map_err(|e| e.to_string())?
         .into_iter()
         .map(|r| {
             let p = store.tune_path(vid, &r);
@@ -46,6 +48,7 @@ pub(super) fn get_vehicle(s: &Session, args: &Value) -> Result<Value, String> {
         .collect();
     let logs: Vec<Value> = store
         .list_logs(vid)
+        .map_err(|e| e.to_string())?
         .into_iter()
         .map(|l| {
             let p = store.log_path(vid, &l);

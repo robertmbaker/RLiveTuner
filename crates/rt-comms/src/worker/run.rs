@@ -308,8 +308,12 @@ impl Worker {
     }
 
     fn reconnect(&mut self, client: &mut SsmCan) -> bool {
+        // Identify can block for seconds, and a failure skips the rest of the
+        // loop: report the attempt now, so that Stop is offered.
+        self.st.state = "RETRY_CONNECT";
+        self.sync_running();
+        self.io.status.store(Arc::new(self.st.clone()));
         if let Err(e) = client.ecu_init() {
-            self.st.state = "RETRY_CONNECT";
             log::warn!("ecu_init failed: {e}");
             thread::sleep(Duration::from_millis(500));
             return false;
@@ -632,9 +636,8 @@ impl Worker {
         self.running && (self.push2.streaming() || self.push2.negotiating() || no_poll)
     }
 
-    fn publish_and_pace(&mut self, push_paced: bool) {
-        let cycle_end = Instant::now();
-        self.last_cycle = Some(cycle_end);
+    /// Carry a Start or Stop into the status.
+    fn sync_running(&mut self) {
         if self.running != self.st.running {
             self.st.running = self.running;
             self.hz_ema = 0.0; // seed the rate estimate fresh on transition
@@ -649,6 +652,12 @@ impl Worker {
                 self.st.actual_sample_hz = 0.0;
             }
         }
+    }
+
+    fn publish_and_pace(&mut self, push_paced: bool) {
+        let cycle_end = Instant::now();
+        self.last_cycle = Some(cycle_end);
+        self.sync_running();
         // an unpaced PHY (the real OpenPort) is adapter-bound: every
         // cycle already costs a full blocking ISO-TP transaction, so
         // any sleep here would cap the link below what the hardware

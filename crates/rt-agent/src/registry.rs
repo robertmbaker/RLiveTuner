@@ -19,6 +19,7 @@ mod rom;
 mod vehicles;
 
 pub use catalog::{ToolDef, tools};
+pub(crate) use ramtune::allocated_table;
 pub use ramtune::rom_edits_at_risk;
 pub(crate) use rom::{ecu_cell_addr, find_table};
 
@@ -235,10 +236,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         crate::flash_write::TOOL => crate::flash_write::execute(s, args),
         crate::flash_write::TOOL_RESTORE => crate::flash_write::execute_restore(s, args),
         "read_ram_block" => ramtune::read_ram_snapshot(s, args),
-        "close_rom" => {
-            *s.rom.lock().unwrap() = None;
-            Ok(json!({"closed": true}))
-        }
+        "close_rom" => rom::close_rom(s, args),
         "list_rom_tables" => rom::list_rom_tables(s, args),
         "get_rom_table" => rom::get_rom_table(s, args),
         "edit_map_cell" => rom::edit_map_cell(s, args),

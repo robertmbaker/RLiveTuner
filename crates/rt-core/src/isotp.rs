@@ -33,27 +33,6 @@ impl IsoTpPacket {
     }
 }
 
-/// Strip the PCI from a *single* CAN frame payload (SF-with-PCI shape).
-/// Returns None if it is not a complete single frame.
-pub fn deframe_single(payload: &[u8]) -> Option<IsoTpPacket> {
-    let pci = *payload.first()?;
-    if pci >> 4 != 0 {
-        return None; // FF/CF/FC — handled by the stream deframer
-    }
-    let len = (pci & 0xF) as usize; // SF length lives in the low nibble
-    if len == 0 {
-        return None;
-    }
-    if payload.len() < 1 + len {
-        return None;
-    }
-    let svc = payload[1];
-    Some(IsoTpPacket {
-        service: svc,
-        data: payload[2..1 + len].to_vec(),
-    })
-}
-
 /// Stream deframer consuming raw CAN frames that still carry their PCI
 /// (mock-PHY shape: payload = [id:4BE][PCI][service][data]).
 #[derive(Default)]
@@ -138,17 +117,6 @@ impl Deframer {
         Some(IsoTpPacket { service, data })
     }
 
-    /// Normalize a PHY-provided message (already-reassembled, PCI-stripped
-    /// payload with leading service byte — the real Openport/DLL path):
-    /// returns the packet untouched; None only when empty.
-    pub fn normalize_reassembled(payload: &[u8]) -> Option<IsoTpPacket> {
-        let (&svc, data) = payload.split_first()?;
-        Some(IsoTpPacket {
-            service: svc,
-            data: data.to_vec(),
-        })
-    }
-
     /// Reassemble one raw CAN frame given as (id, payload) — the shape
     /// `Phy::read` delivers for raw-frame PHYs.
     pub fn push_can_frame(&mut self, id: u32, payload: &[u8]) -> Option<IsoTpPacket> {
@@ -197,21 +165,6 @@ impl Deframer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn single_frame_with_pci() {
-        // '67 01 13 37 C0 DE' style: 6-byte SF, zero-padded
-        let p = deframe_single(&[0x06, 0x67, 0x01, 0x13, 0x37, 0xC0, 0xDE, 0x00]).unwrap();
-        assert_eq!(p.service, 0x67);
-        assert_eq!(p.data, vec![0x01, 0x13, 0x37, 0xC0, 0xDE]);
-    }
-
-    #[test]
-    fn nak_single_frame() {
-        let p = deframe_single(&[0x03, 0x7F, 0xA0, 0x31, 0, 0, 0, 0]).unwrap();
-        assert_eq!(p.service, 0x7F);
-        assert_eq!(p.data, vec![0xA0, 0x31]);
-    }
 
     #[test]
     fn raw_frame_stream_roundtrip() {
@@ -266,11 +219,4 @@ mod tests {
         assert!(d.buffer.is_none(), "buffer cleared on seq mismatch");
     }
 
-    #[test]
-    fn normalize_reassembled_path() {
-        let p = Deframer::normalize_reassembled(&[0x28, 1, 2, 3]).unwrap();
-        assert_eq!(p.service, 0x28);
-        assert_eq!(p.data, vec![1, 2, 3]);
-        assert!(Deframer::normalize_reassembled(&[]).is_none());
-    }
 }

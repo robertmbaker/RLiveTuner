@@ -8,6 +8,7 @@
 use serde_json::{Value, json};
 
 use rt_comms::worker::WorkerCommand;
+use rt_core::snapshot::{RamTableStatus, RamTuneSnapshot};
 
 use super::rom::{ecu_cell_addr, rom_table};
 use crate::hub::Session;
@@ -229,6 +230,21 @@ pub(super) fn commit_live_tune_to_rom(s: &Session, args: &Value) -> Result<Value
     }))
 }
 
+/// The table's entry in the ECU's RAM-tune window, if it holds a RAM copy.
+pub(crate) fn allocated_table<'a>(
+    rt: &'a RamTuneSnapshot,
+    ecu_addr: u32,
+    name: &str,
+) -> Result<&'a RamTableStatus, String> {
+    let entry = rt.tables.iter().find(|t| t.rom_addr == ecu_addr);
+    let entry = entry
+        .ok_or_else(|| format!("{name} is not registered in the RAM live-tune window"))?;
+    if !entry.allocated {
+        return Err(format!("{name} has no RAM slot (ramtune_load_table first)"));
+    }
+    Ok(entry)
+}
+
 /// Single-table RAM -> ROM copy (the per-table counterpart of
 /// commit_live_tune_to_rom): fresh pull, bake live bytes into the
 /// ROM model, leave every other table alone.
@@ -237,16 +253,7 @@ pub(super) fn copy_ram_table_to_rom(s: &Session, args: &Value) -> Result<Value, 
     let wait_ms = args["wait_ms"].as_u64().unwrap_or(3000);
     let (tname, ecu_addr) = resolve_table_addr(s, args)?;
     let rt = ram_snapshot_for_rom(s, want_pull, wait_ms)?;
-    let entry = rt
-        .tables
-        .iter()
-        .find(|x| x.rom_addr == ecu_addr)
-        .ok_or_else(|| format!("{tname} is not registered in the RAM live-tune window"))?;
-    if !entry.allocated {
-        return Err(format!(
-            "{tname} has no RAM slot (ramtune_load_table first)"
-        ));
-    }
+    let entry = allocated_table(&rt, ecu_addr, &tname)?;
     let live = entry
         .live
         .clone()

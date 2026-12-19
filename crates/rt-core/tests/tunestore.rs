@@ -123,10 +123,10 @@ fn vehicle_and_revision_lifecycle() {
     let mut renamed = rev2.clone();
     renamed.label = "stage1-patched".into();
     store.update_tune(&v.id, renamed).unwrap();
-    let tunes = store.list_tunes(&v.id);
+    let tunes = store.list_tunes(&v.id).unwrap();
     assert_eq!(tunes.len(), 2);
     store.delete_tune(&v.id, &rev.id).unwrap();
-    let tunes = store.list_tunes(&v.id);
+    let tunes = store.list_tunes(&v.id).unwrap();
     assert_eq!(tunes.len(), 1);
     assert_eq!(tunes[0].label, "stage1-patched");
     assert!(!store.tune_path(&v.id, &rev).exists());
@@ -144,10 +144,10 @@ fn vehicle_and_revision_lifecycle() {
         .add_log(&v.id, &src, "pull 3rd gear", "52125A5007")
         .unwrap();
     assert_eq!(log.ecu_id, "52125A5007");
-    assert_eq!(store.list_logs(&v.id).len(), 1);
+    assert_eq!(store.list_logs(&v.id).unwrap().len(), 1);
     assert!(store.log_path(&v.id, &log).exists());
     store.delete_log(&v.id, &log.id).unwrap();
-    assert!(store.list_logs(&v.id).is_empty());
+    assert!(store.list_logs(&v.id).unwrap().is_empty());
 
     // vehicle delete takes the whole tree with it
     store.delete_vehicle(&v.id).unwrap();
@@ -206,4 +206,95 @@ fn reported_vin_matches_profiles_without_guessing_from_firmware() {
     assert!(status.matching_vehicles(&store.list_vehicles()).is_empty());
     assert!(!status.vin_conflict("different"));
     fs::remove_dir_all(store.root()).unwrap();
+}
+
+#[test]
+fn a_damaged_list_is_never_replaced() {
+    let store = tmp_store("damaged");
+    let mut v = store.create_vehicle("Subaru", "Legacy", "2008");
+    v.rom_id = "A2TB000N".into();
+    v.ecu_id = "52125A5007".into();
+    let v = store.update_vehicle(v).unwrap();
+    let dir = store.root().join("vehicles").join(&v.id);
+    let src = store.root().join("src.bin");
+    fs::write(&src, b"x").unwrap();
+    let tune = store
+        .add_tune(&v.id, &src, "one", "", "import", "A2TB000N")
+        .unwrap();
+    let log = store.add_log(&v.id, &src, "one", "52125A5007").unwrap();
+    let files = || {
+        let count = |d: &str| fs::read_dir(dir.join(d)).unwrap().count();
+        (count("roms"), count("logs"))
+    };
+    for name in ["tunes.json", "logs.json"] {
+        let path = dir.join(name);
+        let half = fs::read(&path).unwrap()[..20].to_vec();
+        fs::write(&path, &half).unwrap();
+    }
+    let kept = files();
+    assert!(store.list_tunes(&v.id).is_err() && store.list_logs(&v.id).is_err());
+    assert!(
+        store
+            .add_tune(&v.id, &src, "two", "", "import", "A2TB000N")
+            .is_err()
+    );
+    assert!(store.add_log(&v.id, &src, "two", "52125A5007").is_err());
+    assert!(store.delete_tune(&v.id, &tune.id).is_err());
+    assert!(store.delete_log(&v.id, &log.id).is_err());
+    assert_eq!(files(), kept, "no file added or removed");
+    for name in ["tunes.json", "logs.json"] {
+        assert_eq!(fs::read(dir.join(name)).unwrap().len(), 20, "{name}");
+    }
+    let _ = fs::remove_dir_all(store.root());
+}
+
+#[test]
+fn one_damaged_dtc_report_does_not_hide_the_others() {
+    use rt_core::tunestore::{DtcSource, StoredScan};
+    let store = tmp_store("dtc-damaged");
+    let mut v = store.create_vehicle("Subaru", "Legacy", "2008");
+    v.ecu_id = "52125A5007".into();
+    let v = store.update_vehicle(v).unwrap();
+    let good = store
+        .file_dtc_report(
+            &v.id,
+            &v.ecu_id,
+            None,
+            DtcSource::Mock,
+            vec!["P0301".into()],
+            StoredScan::NotScanned,
+            Default::default(),
+        )
+        .unwrap();
+    let dir = store.root().join("vehicles").join(&v.id).join("dtc-reports");
+    fs::write(dir.join("bad.json"), b"{").unwrap();
+    let (reports, damaged) = store.read_dtc_reports(&v.id).unwrap();
+    assert!(reports.len() == 1 && reports[0].id == good.id);
+    assert_eq!(damaged, ["bad.json"]);
+    store.delete_dtc_report(&v.id, &good.id).unwrap();
+    assert!(dir.join("bad.json").exists());
+    let _ = fs::remove_dir_all(store.root());
+}
+
+#[test]
+fn similar_profile_names_cannot_replace_each_other() {
+    let store = tmp_store("profiles");
+    let save = |name: &str, param: &str| {
+        store.save_profile(rt_core::tunestore::LogProfile {
+            name: name.into(),
+            params: vec![param.into()],
+            push: None,
+            notes: String::new(),
+            created: 0,
+        })
+    };
+    save("Cold/start", "RPM").unwrap();
+    assert!(save("Cold start", "MAP").is_err());
+    assert!(store.delete_profile("Cold start").is_err());
+    assert_eq!(store.get_profile("Cold/start").unwrap().params, ["RPM"]);
+    save("Cold/start", "MAP").unwrap();
+    assert_eq!(store.get_profile("Cold/start").unwrap().params, ["MAP"]);
+    store.delete_profile("Cold/start").unwrap();
+    assert!(store.list_profiles().is_empty());
+    let _ = fs::remove_dir_all(store.root());
 }

@@ -1144,12 +1144,12 @@ mod tests {
     /// the connected ECU populates the loggable-parameter list from the
     /// RomRaider logger definitions (id-matching like RomRaider/FastECU)
     #[test]
-    fn worker_param_list_resolves_from_logger_defs() {
+    #[ignore = "needs the private fixtures/ folder"]
+    fn worker_param_list_resolves_from_logger_defs_private_files() {
         let root =
             std::path::Path::new(r"fixtures/SubaruDefs");
         let Some(f) = rt_core::loggerdef::find_logger_defs(root) else {
-            eprintln!("defs repo not present; skipping");
-            return;
+            panic!("needs the private fixtures/ folder");
         };
         let lg = rt_core::loggerdef::LoggerDef::load(&f).unwrap();
         // the worker upgrades defs to the MerpMod per-CAL file for this
@@ -1228,12 +1228,12 @@ mod tests {
 
     /// defs present but the ECU id is unknown to them: built-in set kept
     #[test]
-    fn worker_keeps_builtin_for_unknown_ecu_id() {
+    #[ignore = "needs the private fixtures/ folder"]
+    fn worker_keeps_builtin_for_unknown_ecu_id_private_files() {
         let root =
             std::path::Path::new(r"fixtures/SubaruDefs");
         let Some(f) = rt_core::loggerdef::find_logger_defs(root) else {
-            eprintln!("defs repo not present; skipping");
-            return;
+            panic!("needs the private fixtures/ folder");
         };
         let lg = rt_core::loggerdef::LoggerDef::load(&f).unwrap();
         let (log_tx, _log_rx) = bounded::<SampleFrame>(10);
@@ -1891,6 +1891,70 @@ mod tests {
         handle.send(WorkerCommand::RamTuneInit).unwrap();
         wait(&|| handle.ramtune.load().pull_seq > pull_seq);
         assert!(handle.ramtune.load().supported);
+        handle.shutdown();
+    }
+
+    /// MockCanPhy whose ECU answers only while the flag is set.
+    struct SilentPhy(MockCanPhy, Arc<AtomicBool>);
+    impl Phy for SilentPhy {
+        fn initialize(&mut self) -> Result<()> {
+            self.0.initialize()
+        }
+        fn terminate(&mut self) {
+            self.0.terminate();
+        }
+        fn framing(&self) -> crate::phy::Framing {
+            self.0.framing()
+        }
+        fn read(&mut self, count: usize, timeout: u32) -> Vec<crate::phy::CanFrame> {
+            if self.1.load(Ordering::SeqCst) {
+                return self.0.read(count, timeout);
+            }
+            std::thread::sleep(Duration::from_millis(timeout.min(20).into()));
+            Vec::new()
+        }
+        fn write(&mut self, id: u32, payload: &[u8], timeout: u32) -> Result<()> {
+            if self.1.load(Ordering::SeqCst) {
+                return self.0.write(id, payload, timeout);
+            }
+            Ok(())
+        }
+        fn clear_buffers(&mut self) {
+            self.0.clear_buffers();
+        }
+    }
+
+    #[test]
+    fn logging_can_be_stopped_while_the_ecu_is_silent() {
+        let answers = Arc::new(AtomicBool::new(false));
+        let mut handle = spawn_worker(
+            Some(Box::new(SilentPhy(
+                MockCanPhy::new(EcuSim::new()),
+                answers.clone(),
+            ))),
+            Translator::new(builtin_param_set()),
+            "mock",
+            20,
+            None,
+            None,
+            Default::default(),
+        );
+        let wait = |want: &dyn Fn(&WorkerStatus) -> bool| {
+            let end = Instant::now() + Duration::from_secs(15);
+            while !want(&handle.status.load()) {
+                assert!(Instant::now() < end, "{:?}", handle.status.load());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        handle.send(WorkerCommand::Start).unwrap();
+        wait(&|s| s.running && !s.connected && s.state == "RETRY_CONNECT");
+        handle.send(WorkerCommand::Stop).unwrap();
+        wait(&|s| !s.running && s.state == "STOPPED");
+        // and the retry still picks up an ECU that wakes
+        handle.send(WorkerCommand::Start).unwrap();
+        wait(&|s| s.running);
+        answers.store(true, Ordering::SeqCst);
+        wait(&|s| s.connected && s.state == "LOGGING" && s.total_samples > 0);
         handle.shutdown();
     }
 

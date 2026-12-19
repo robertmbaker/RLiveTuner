@@ -58,13 +58,13 @@ fn mock_session_connects_and_flows() {
 /// definitions — the connected ECU (id from the bus) drives what is
 /// loggable, exactly like RomRaider / FastECU
 #[test]
-fn mock_session_param_list_follows_ecu_defs() {
+#[ignore = "needs the private fixtures/ folder"]
+fn mock_session_param_list_follows_ecu_defs_private_files() {
     let defs = rt_core::loggerdef::find_logger_defs(std::path::Path::new(
         r"fixtures/SubaruDefs",
     ));
     let Some(path) = defs else {
-        eprintln!("defs repo not present; skipping");
-        return;
+        panic!("needs the private fixtures/ folder");
     };
     let session = Session::start(
         20,

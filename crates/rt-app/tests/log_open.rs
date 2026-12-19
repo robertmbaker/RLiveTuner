@@ -5,6 +5,9 @@
 //! forever. This test drives the real seam and requires the parse
 //! result to arrive on the app's channel.
 
+mod common;
+
+use common::click_at;
 use rt_app::app::RtApp;
 use rt_app::session::Session;
 
@@ -230,7 +233,7 @@ fn find_exact(out: &egui::FullOutput, text: &str) -> Option<egui::Rect> {
 
 #[test]
 fn loaded_log_graphs_and_strip_click_moves_window() {
-    use egui::{Context, PointerButton, RawInput, Rect, Shape};
+    use egui::{Context, RawInput, Rect, Shape};
     use rt_app::app::RtApp;
     use rt_app::session::Session;
 
@@ -288,32 +291,7 @@ fn loaded_log_graphs_and_strip_click_moves_window() {
 
     // tick RPM in the sidebar -> file data graphs it
     let rpm = find_text(&out, "RPM").expect("RPM row in telemetry sidebar");
-    for ev in [
-        vec![egui::Event::PointerMoved(rpm.center())],
-        vec![
-            egui::Event::PointerMoved(rpm.center()),
-            egui::Event::PointerButton {
-                pos: rpm.center(),
-                button: PointerButton::Primary,
-                pressed: true,
-                modifiers: Default::default(),
-            },
-        ],
-        vec![
-            egui::Event::PointerMoved(rpm.center()),
-            egui::Event::PointerButton {
-                pos: rpm.center(),
-                button: PointerButton::Primary,
-                pressed: false,
-                modifiers: Default::default(),
-            },
-        ],
-    ] {
-        input.events = ev;
-        out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
-        out.textures_delta.clear();
-    }
-    input.events.clear();
+    out = click_at(&ctx, &input, &mut app, rpm.center());
     let graphs: Vec<&Shape> = out
         .shapes
         .iter()
@@ -356,33 +334,7 @@ fn loaded_log_graphs_and_strip_click_moves_window() {
     assert!(find_text(&out, "Knock").is_some(), "timeline legend");
     assert!(find_exact(&out, "Values at 30.00 s").is_some());
     let pt = timeline.center();
-    for ev in [
-        vec![egui::Event::PointerMoved(pt)],
-        vec![
-            egui::Event::PointerMoved(pt),
-            egui::Event::PointerButton {
-                pos: pt,
-                button: PointerButton::Primary,
-                pressed: true,
-                modifiers: Default::default(),
-            },
-        ],
-        vec![
-            egui::Event::PointerMoved(pt),
-            egui::Event::PointerButton {
-                pos: pt,
-                button: PointerButton::Primary,
-                pressed: false,
-                modifiers: Default::default(),
-            },
-        ],
-        vec![egui::Event::PointerMoved(pt)],
-    ] {
-        input.events = ev;
-        out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
-        out.textures_delta.clear();
-    }
-    input.events.clear();
+    out = click_at(&ctx, &input, &mut app, pt);
     let end: f64 = out
         .shapes
         .iter()

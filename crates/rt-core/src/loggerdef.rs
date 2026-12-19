@@ -453,6 +453,15 @@ impl LoggerDef {
     }
 }
 
+/// N from `..._vN.xml`, or 0.
+fn file_version(path: &Path) -> u32 {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.rsplit_once("_v"))
+        .and_then(|(_, v)| v.trim_end_matches(".xml").parse().ok())
+        .unwrap_or(0)
+}
+
 /// Locate a RomRaider logger definition file near an ECUFlash-style
 /// definitions checkout. Given any path inside the defs repo (e.g.
 /// `.../SubaruDefs/ECUFlash/subaru standard`), walks ancestors for a
@@ -479,12 +488,7 @@ pub fn find_logger_defs(from: &Path) -> Option<PathBuf> {
                             .is_some_and(|n| n.starts_with("logger_"))
                 })
                 .map(|p| {
-                    let v = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .and_then(|n| n.rsplit_once("_v"))
-                        .and_then(|(_, v)| v.trim_end_matches(".xml").parse::<u32>().ok())
-                        .unwrap_or(0);
+                    let v = file_version(&p);
                     (v, p)
                 })
                 .collect();
@@ -593,12 +597,7 @@ pub fn find_logger_defs_for_ecu(
                     if in_metric != prefer_metric {
                         continue;
                     }
-                    let v = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .and_then(|n| n.rsplit_once("_v"))
-                        .and_then(|(_, v)| v.trim_end_matches(".xml").parse::<u32>().ok())
-                        .unwrap_or(0);
+                    let v = file_version(&p);
                     let nested = rel
                         .parent()
                         .map(|r| !r.as_os_str().is_empty())
@@ -722,12 +721,12 @@ mod tests {
     }
 
     #[test]
-    fn real_defs_repo() {
+    #[ignore = "needs the private fixtures/ folder"]
+    fn real_defs_repo_private_files() {
         let root =
             std::path::Path::new(r"fixtures/SubaruDefs");
         let Some(f) = find_logger_defs(root) else {
-            eprintln!("defs repo not present; skipping");
-            return;
+            panic!("needs the private fixtures/ folder");
         };
         let def = LoggerDef::load(&f).expect("parse logger defs");
         assert!(def.params.len() > 300, "params {}", def.params.len());
@@ -788,12 +787,12 @@ mod tests {
     /// per-CAL logger file (standard units) beats the generic top-level
     /// v290 file, and adds the mod's RAM-window live params
     #[test]
-    fn per_cal_defs_upgrade_for_connected_ecu() {
+    #[ignore = "needs the private fixtures/ folder"]
+    fn per_cal_defs_upgrade_for_connected_ecu_private_files() {
         let root =
             std::path::Path::new(r"fixtures/SubaruDefs");
         let Some(top) = find_logger_defs(root) else {
-            eprintln!("defs repo not present; skipping");
-            return;
+            panic!("needs the private fixtures/ folder");
         };
         let base = LoggerDef::load(&top).unwrap();
         let up = find_logger_defs_for_ecu(&top, "52125A5007", Some("A2TBAM16"), false)

@@ -295,3 +295,38 @@ fn bad_requests_change_nothing() {
     }
     assert_eq!(f.rom_raw(), CELLS);
 }
+
+#[test]
+fn unsaved_edits_are_tracked_and_never_dropped_silently() {
+    let f = Fixture::new("unsaved");
+    let unsaved = || f.s.rom.lock().unwrap().as_ref().unwrap().doc.unsaved();
+    let cell = json!({"x0":0,"y0":0,"x1":0,"y1":0});
+    let set = json!({"op":"set","value":70.0,"rect":cell});
+    let (rom, defs) = (f.dir.join("a.bin"), f.dir.join("a.xml"));
+    let open = json!({"rom_path": rom, "defs_path": defs});
+
+    assert!(!unsaved());
+    assert!(f.call("save_rom", json!({})).is_err(), "nothing to save");
+    f.edit("rom", set.clone()).unwrap();
+    assert!(unsaved());
+    assert!(f.call("open_rom", open.clone()).unwrap_err().contains("unsaved"));
+    assert!(f.call("close_rom", json!({})).unwrap_err().contains("unsaved"));
+    assert_eq!(f.rom_raw()[0], 140, "edits kept");
+
+    f.call("save_rom", json!({})).unwrap();
+    assert!(!unsaved());
+    // The file has the edit now, so reverting is a change to save.
+    f.edit("rom", json!({"op":"revert","rect":cell})).unwrap();
+    assert!(unsaved());
+    f.call("save_rom", json!({})).unwrap();
+    assert!(!unsaved());
+    let file = fs::read(&rom).unwrap();
+    assert_eq!(file[0x3000..0x3002], CELLS[0].to_be_bytes());
+
+    f.edit("rom", set).unwrap();
+    let mut discard = open;
+    discard["discard_unsaved"] = json!(true);
+    f.call("open_rom", discard).unwrap();
+    assert!(!unsaved() && f.rom_raw() == CELLS);
+    f.call("close_rom", json!({})).unwrap();
+}

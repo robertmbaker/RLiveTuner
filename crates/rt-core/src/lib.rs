@@ -3,6 +3,7 @@ pub mod dtype;
 pub mod dynamic_push;
 pub mod dynamic_push_v2;
 pub mod error;
+pub mod fsutil;
 pub mod gauges;
 pub mod isotp;
 pub mod logcfg;

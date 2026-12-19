@@ -226,13 +226,8 @@ impl Layouts {
 
     fn store(&mut self, next: BTreeMap<String, Graphs>) -> bool {
         let path = self.root.join(LAYOUT_FILE);
-        let stage = path.with_extension(format!("{}.tmp", std::process::id()));
         let plain: BTreeMap<_, _> = next.iter().map(|(name, g)| (name, &g.0)).collect();
-        let result = serde_json::to_vec_pretty(&plain)
-            .map_err(std::io::Error::from)
-            .and_then(|body| std::fs::write(&stage, body))
-            .and_then(|()| std::fs::rename(&stage, &path));
-        match result {
+        match rt_core::fsutil::write_json_atomic(&path, &plain) {
             Ok(()) => {
                 self.error.clear();
                 self.saved = next;

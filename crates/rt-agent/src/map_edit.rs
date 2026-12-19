@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::args::req_str;
 use crate::hub::Session;
-use crate::registry::{ecu_cell_addr, find_table};
+use crate::registry::{allocated_table, ecu_cell_addr, find_table};
 
 #[derive(Clone)]
 enum Edit {
@@ -303,16 +303,7 @@ fn edit_ram(
     let tname = t.name.trim().to_string();
     let scale = scale.min(t.scalings.len().saturating_sub(1));
     let rt = s.worker.ramtune.load_full();
-    let entry = rt
-        .tables
-        .iter()
-        .find(|x| x.rom_addr == ecu_addr)
-        .ok_or_else(|| format!("{tname} is not registered in the RAM live-tune window"))?;
-    if !entry.allocated {
-        return Err(format!(
-            "{tname} has no RAM slot (ramtune_load_table first)"
-        ));
-    }
+    let entry = allocated_table(&rt, ecu_addr, &tname)?;
     let base = entry
         .staged
         .as_ref()

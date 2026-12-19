@@ -8,11 +8,30 @@ use rt_core::maps::{RomDoc, eval_formula, load_defs_for_rom};
 
 use super::round2;
 use crate::args::{req_f64, req_str, req_u64};
-use crate::hub::Session;
+use crate::hub::{RomState, Session};
+
+/// Opening or closing must not silently drop edits that are in no file.
+fn check_unsaved(open: &Option<RomState>, discard: bool) -> Result<(), String> {
+    if !discard && open.as_ref().is_some_and(|rs| rs.doc.unsaved()) {
+        return Err("The open ROM has unsaved edits. Save them with save_rom first, or ask the \
+                    user and pass discard_unsaved: true to drop them."
+            .into());
+    }
+    Ok(())
+}
+
+pub(super) fn close_rom(s: &Session, args: &Value) -> Result<Value, String> {
+    let mut open = s.rom.lock().unwrap();
+    check_unsaved(&open, args["discard_unsaved"].as_bool().unwrap_or(false))?;
+    *open = None;
+    Ok(json!({"closed": true}))
+}
 
 pub(super) fn open_rom(s: &Session, args: &Value) -> Result<Value, String> {
     let rp = req_str(args, "rom_path")?;
     let dp = req_str(args, "defs_path")?;
+    let discard = args["discard_unsaved"].as_bool().unwrap_or(false);
+    check_unsaved(&s.rom.lock().unwrap(), discard)?;
     // IO happens outside the session lock
     let doc = RomDoc::load(Path::new(rp)).map_err(|e| e.to_string())?;
     let store = load_defs_for_rom(Path::new(dp), &doc).map_err(|e| e.to_string())?;
@@ -28,11 +47,15 @@ pub(super) fn open_rom(s: &Session, args: &Value) -> Result<Value, String> {
     let total = rd.tables.len();
     let xmlid = rd.xmlid.clone();
     let warns: Vec<String> = store.warns.iter().take(5).cloned().collect();
-    *s.rom.lock().unwrap() = Some(crate::hub::RomState {
+    let mut open = s.rom.lock().unwrap();
+    // edited while the files were loading
+    check_unsaved(&open, discard)?;
+    *open = Some(RomState {
         doc,
         store,
         rom_def_idx: idx,
     });
+    drop(open);
     Ok(
         json!({"opened": true, "xmlid": xmlid, "total_tables": total,
               "editable": editable, "def_warnings": warns}),
@@ -142,8 +165,8 @@ pub(super) fn revert_map_table(s: &Session, args: &Value) -> Result<Value, Strin
 }
 
 pub(super) fn save_rom(s: &Session, args: &Value) -> Result<Value, String> {
-    let g = s.rom.lock().unwrap();
-    let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
+    let mut g = s.rom.lock().unwrap();
+    let rs = g.as_mut().ok_or("no ROM open (use open_rom)")?;
     let path: std::path::PathBuf = match args["path"].as_str() {
         Some(p) => p.into(),
         None => rs.doc.path.clone().ok_or("ROM has no path; supply one")?,
@@ -156,7 +179,8 @@ pub(super) fn save_rom(s: &Session, args: &Value) -> Result<Value, String> {
     {
         return Err("Preserve the original ECU backup. Use Save as with a new filename.".into());
     }
-    if rs.doc.edited.is_empty() {
+    // reverting after a save leaves no edits, but the file still has them
+    if rs.doc.edited.is_empty() && !rs.doc.unsaved() {
         return Err("nothing edited to save".into());
     }
     rs.doc.save_as(&path).map_err(|e| e.to_string())?;

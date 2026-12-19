@@ -97,15 +97,15 @@ fn vehicles_switch_views_and_edit_in_place() {
     click(&ctx, &mut app, "Rename and edit notes");
     app.mgr_edit.as_mut().unwrap().label = "Stock read".into();
     click(&ctx, &mut app, "Save");
-    assert_eq!(store.list_tunes(&a.id)[0].label, "Stock read");
-    assert_eq!(store.list_tunes(&a.id)[0].notes, "stock");
+    assert_eq!(store.list_tunes(&a.id).unwrap()[0].label, "Stock read");
+    assert_eq!(store.list_tunes(&a.id).unwrap()[0].notes, "stock");
 
     // Deleting takes two clicks.
     click(&ctx, &mut app, "…");
     click(&ctx, &mut app, "Delete");
-    assert_eq!(store.list_tunes(&a.id).len(), 1);
+    assert_eq!(store.list_tunes(&a.id).unwrap().len(), 1);
     click(&ctx, &mut app, "Click again to delete");
-    assert!(store.list_tunes(&a.id).is_empty());
+    assert!(store.list_tunes(&a.id).unwrap().is_empty());
 
     // Unsaved details are not lost by switching.
     click(&ctx, &mut app, "Details");
@@ -150,7 +150,7 @@ fn new_vehicle_takes_the_connected_ecu_and_lists_its_log() {
     click(&ctx, &mut app, "Edit note");
     app.mgr_edit.as_mut().unwrap().notes = "Third gear".into();
     click(&ctx, &mut app, "Save");
-    assert_eq!(store.list_logs(&v.id)[0].note, "Third gear");
+    assert_eq!(store.list_logs(&v.id).unwrap()[0].note, "Third gear");
     click(&ctx, &mut app, "View");
     assert!(app.tab == Tab::Telemetry);
     std::fs::remove_dir_all(root).unwrap();

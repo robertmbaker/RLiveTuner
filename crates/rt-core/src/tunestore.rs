@@ -213,6 +213,11 @@ fn slug(text: &str) -> String {
     }
 }
 
+fn entry_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
 fn sha256_of(path: &Path) -> Result<(String, u64)> {
     Ok(crate::sha256_reader(fs::File::open(path)?)?)
 }
@@ -222,10 +227,18 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_str(&text).map_err(|e| Error::Parse(format!("{}: {e}", path.display())))
 }
 
+/// A vehicle's tune or log list. Missing means empty, but a damaged list is
+/// an error: saving over it would lose every name and note in it.
+fn read_list<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+    if path.try_exists()? {
+        read_json(path)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 fn write_json<T: Serialize>(path: &Path, v: &T) -> Result<()> {
-    let text = serde_json::to_string_pretty(v).map_err(|e| Error::Other(e.to_string()))?;
-    fs::write(path, text)?;
-    Ok(())
+    Ok(crate::fsutil::write_json_atomic(path, v)?)
 }
 
 /// copy src into the store and hash it; returns (stored name relative to
@@ -336,19 +349,29 @@ impl Store {
     }
 
     pub fn dtc_reports(&self, vid: &str) -> Result<Vec<DtcReport>> {
+        Ok(self.read_dtc_reports(vid)?.0)
+    }
+
+    /// Reports, newest first, and the names of report files that are damaged.
+    pub fn read_dtc_reports(&self, vid: &str) -> Result<(Vec<DtcReport>, Vec<String>)> {
         self.saved_vehicle(vid)?;
         let dir = self.vdir(vid).join("dtc-reports");
         let mut reports: Vec<DtcReport> = Vec::new();
+        let mut damaged = Vec::new();
         if dir.try_exists()? {
             for entry in fs::read_dir(dir)? {
                 let path = entry?.path();
                 if path.extension().is_some_and(|ext| ext == "json") {
-                    reports.push(read_json(&path)?);
+                    match read_json(&path) {
+                        Ok(report) => reports.push(report),
+                        Err(_) => damaged.push(entry_name(&path)),
+                    }
                 }
             }
         }
         reports.sort_by(|a, b| (b.captured_at, &b.id).cmp(&(a.captured_at, &a.id)));
-        Ok(reports)
+        damaged.sort();
+        Ok((reports, damaged))
     }
 
     pub fn delete_dtc_report(&self, vid: &str, id: &str) -> Result<()> {
@@ -387,12 +410,9 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
-        // Write once per scan, then publish; a failed write never replaces history.
         let report = loop {
             let id = new_id();
-            if !dir.join(format!("{id}.json")).try_exists()?
-                && !dir.join(format!("{id}.tmp")).try_exists()?
-            {
+            if !dir.join(format!("{id}.json")).try_exists()? {
                 break DtcReport {
                     id,
                     captured_at: now_epoch(),
@@ -405,12 +425,7 @@ impl Store {
                 };
             }
         };
-        let tmp = dir.join(format!("{}.tmp", report.id));
-        let file = dir.join(format!("{}.json", report.id));
-        if let Err(e) = write_json(&tmp, &report).and_then(|()| Ok(fs::rename(&tmp, file)?)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
+        write_json(&dir.join(format!("{}.json", report.id)), &report)?;
         Ok(report)
     }
 
@@ -487,8 +502,8 @@ impl Store {
         self.vdir(vid).join("tunes.json")
     }
 
-    pub fn list_tunes(&self, vid: &str) -> Vec<TuneRev> {
-        read_json(&self.tune_file(vid)).unwrap_or_default()
+    pub fn list_tunes(&self, vid: &str) -> Result<Vec<TuneRev>> {
+        read_list(&self.tune_file(vid))
     }
 
     /// copies src under <vehicle>/roms/ and records it. `rom_id` is the
@@ -524,6 +539,7 @@ impl Store {
                 v.rom_id
             )));
         }
+        let mut all = self.list_tunes(vid)?;
         let id = new_id();
         let (name, sha, size) = stage_copy(&self.vdir(vid).join("roms"), &id, src)?;
         let rev = TuneRev {
@@ -538,7 +554,6 @@ impl Store {
             rom_id: rom_id.to_string(),
             source_path: src.display().to_string(),
         };
-        let mut all = self.list_tunes(vid);
         all.push(rev.clone());
         write_json(&self.tune_file(vid), &all)?;
         Ok(rev)
@@ -546,7 +561,7 @@ impl Store {
 
     /// persists caller's label/notes edits
     pub fn update_tune(&self, vid: &str, rev: TuneRev) -> Result<()> {
-        let mut all = self.list_tunes(vid);
+        let mut all = self.list_tunes(vid)?;
         if let Some(slot) = all.iter_mut().find(|t| t.id == rev.id) {
             *slot = rev;
             write_json(&self.tune_file(vid), &all)
@@ -556,7 +571,7 @@ impl Store {
     }
 
     pub fn delete_tune(&self, vid: &str, rev_id: &str) -> Result<()> {
-        let all = self.list_tunes(vid);
+        let all = self.list_tunes(vid)?;
         if let Some(rev) = all.iter().find(|t| t.id == rev_id) {
             let _ = fs::remove_file(self.vdir(vid).join(&rev.file));
         }
@@ -570,7 +585,8 @@ impl Store {
 
     /// rev whose copy is byte-identical to the file at `path`, if any
     pub fn find_tune_by_sha(&self, vid: &str, sha: &str) -> Option<TuneRev> {
-        self.list_tunes(vid).into_iter().find(|t| t.sha256 == sha)
+        let tunes = self.list_tunes(vid).ok()?;
+        tunes.into_iter().find(|t| t.sha256 == sha)
     }
 
     // ---------------- logs ----------------
@@ -579,8 +595,8 @@ impl Store {
         self.vdir(vid).join("logs.json")
     }
 
-    pub fn list_logs(&self, vid: &str) -> Vec<LogEntry> {
-        read_json(&self.log_file(vid)).unwrap_or_default()
+    pub fn list_logs(&self, vid: &str) -> Result<Vec<LogEntry>> {
+        read_list(&self.log_file(vid))
     }
 
     /// files a log under the vehicle. `ecu_id` is the ECU identified on
@@ -608,6 +624,7 @@ impl Store {
                 v.ecu_id
             )));
         }
+        let mut all = self.list_logs(vid)?;
         let id = new_id();
         let (name, sha, size) = stage_copy(&self.vdir(vid).join("logs"), &id, src)?;
         let e = LogEntry {
@@ -620,14 +637,13 @@ impl Store {
             source_path: src.display().to_string(),
             ecu_id: ecu_id.to_string(),
         };
-        let mut all = self.list_logs(vid);
         all.push(e.clone());
         write_json(&self.log_file(vid), &all)?;
         Ok(e)
     }
 
     pub fn update_log(&self, vid: &str, entry: LogEntry) -> Result<()> {
-        let mut all = self.list_logs(vid);
+        let mut all = self.list_logs(vid)?;
         let Some(slot) = all.iter_mut().find(|l| l.id == entry.id) else {
             return Err(Error::Config(format!("unknown log in {vid}")));
         };
@@ -636,7 +652,7 @@ impl Store {
     }
 
     pub fn delete_log(&self, vid: &str, log_id: &str) -> Result<()> {
-        let all = self.list_logs(vid);
+        let all = self.list_logs(vid)?;
         if let Some(l) = all.iter().find(|x| x.id == log_id) {
             let _ = fs::remove_file(self.vdir(vid).join(&l.file));
         }
@@ -692,12 +708,24 @@ impl Store {
             .and_then(|t| serde_json::from_str(&t).ok())
     }
 
+    /// Refuse a name whose file belongs to a differently named profile:
+    /// names that differ only in punctuation share one.
+    fn own_profile(&self, name: &str) -> Result<()> {
+        match self.get_profile(name) {
+            Some(old) if !old.name.eq_ignore_ascii_case(name.trim()) => Err(Error::Config(
+                format!("the name is too similar to the saved profile '{}'", old.name),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// create or overwrite — the name is the profile's identity
     pub fn save_profile(&self, mut pr: LogProfile) -> Result<LogProfile> {
         pr.name = pr.name.trim().to_string();
         if pr.name.is_empty() {
             return Err(Error::Config("profile name is empty".into()));
         }
+        self.own_profile(&pr.name)?;
         pr.params.retain(|n| !n.trim().is_empty());
         pr.params.sort();
         pr.params.dedup();
@@ -713,6 +741,7 @@ impl Store {
     }
 
     pub fn delete_profile(&self, name: &str) -> Result<()> {
+        self.own_profile(name)?;
         fs::remove_file(self.profile_path(name))
             .map_err(|_| Error::Config(format!("no profile named {name}")))
     }

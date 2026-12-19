@@ -96,24 +96,6 @@ pub trait Phy: Send + std::any::Any {
             "bootloader CAN capture unavailable".into(),
         ))
     }
-    /// Repeat a raw CAN frame from the cable's own scheduler (no host
-    /// per-frame round trip): DensoCAN ENTER_BL spam while the ECU
-    /// power-cycles. Returns a handle for `stop_bl_spam`.
-    /// Start the cable's own periodic transmit (used for keep-alives
-    /// where the firmware path is proven). NOTE: Denso bootloader entry
-    /// deliberately does NOT use this — its raw-CAN periodic send is
-    /// unproven, so `denso_enter_bl` spams ENTER_BL from the host over
-    /// `send_bl_frame` instead, mirroring the FastECU reference.
-    fn start_bl_spam(&mut self, _id: u32, _data: &[u8; 8], _interval_us: u32) -> Result<u32> {
-        Err(rt_core::error::Error::Config(
-            "bootloader raw CAN spam unavailable".into(),
-        ))
-    }
-    fn stop_bl_spam(&mut self, _handle: u32) -> Result<()> {
-        Err(rt_core::error::Error::Config(
-            "bootloader raw CAN spam unavailable".into(),
-        ))
-    }
     /// False => the worker must NOT impose a fixed poll period: the
     /// loop runs as fast as transactions complete, so the adapter +
     /// ECU are the only rate governors (OpenPort: blocking ISO-TP

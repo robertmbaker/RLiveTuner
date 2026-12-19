@@ -326,11 +326,11 @@ mod tests {
         // 4x4: left column 0, right column 12; fill the two center columns of row 0
         let mut e = vec![0.0; 16];
         for y in 0..4 {
-            e[y * 4 + 0] = 0.0;
+            e[y * 4] = 0.0;
             e[y * 4 + 3] = 12.0;
         }
-        e[0 * 4 + 1] = f64::NAN;
-        e[0 * 4 + 2] = f64::NAN;
+        e[1] = f64::NAN;
+        e[2] = f64::NAN;
         let out = apply(
             Op::Interp2D,
             0.0,

@@ -118,8 +118,8 @@ mod tests {
         let csv = dir.join("take.csv");
         std::fs::write(&csv, "time,rpm\n0,800\n").unwrap();
         app.file_recording(&csv, Some(owner));
-        assert_eq!(store.list_logs(&a.id).len(), 1, "{}", app.rec_note);
-        assert!(store.list_logs(&b.id).is_empty());
+        assert_eq!(store.list_logs(&a.id).unwrap().len(), 1, "{}", app.rec_note);
+        assert!(store.list_logs(&b.id).unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -161,7 +161,7 @@ mod tests {
         app.mgr_vehicle = Some(vehicle.id.clone());
         app.workflow.list_under = Some(vehicle.id.clone());
         app.accept_read(&report);
-        let tunes = store.list_tunes(&vehicle.id);
+        let tunes = store.list_tunes(&vehicle.id).unwrap();
         assert_eq!(tunes.len(), 1, "{}", app.mgr_note);
         assert_eq!((&*tunes[0].origin, &*tunes[0].rom_id), ("read", "A2TBAM16"));
         assert!(app.workflow.list_under.is_none());
@@ -258,6 +258,20 @@ pub(super) fn ask_replace_rom_edits(tables: &str) -> bool {
         == rfd::MessageDialogResult::Yes
 }
 
+/// Ask before edits that are in no file are lost.
+pub(super) fn ask_drop_rom_edits() -> bool {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Discard unsaved ROM edits?")
+        .set_description(
+            "The open ROM has edits that are not saved to a file.\n\n\
+             Discard them? To keep them, choose No and save the ROM first.",
+        )
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        == rfd::MessageDialogResult::Yes
+}
+
 // Exclusive creation protects the baseline and prior tuning revisions.
 fn save_revision(source: &Path, image: &[u8]) -> Result<PathBuf, String> {
     let source = std::path::absolute(source).map_err(|e| e.to_string())?;
@@ -340,7 +354,7 @@ impl RtApp {
                 .lock()
                 .unwrap()
                 .as_ref()
-                .is_some_and(|rs| !rs.doc.edited.is_empty())
+                .is_some_and(|rs| rs.doc.unsaved())
         {
             self.editor_note =
                 "Read saved. Preserve your open edits, then choose Open ROM to load the backup."
@@ -370,7 +384,9 @@ impl RtApp {
                 }
             }
         }
-        if ui.ctx().input(|i| i.viewport().close_requested()) && !self.confirm_end_session() {
+        if ui.ctx().input(|i| i.viewport().close_requested())
+            && !(self.confirm_end_session() && self.may_drop_rom_edits())
+        {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
@@ -404,7 +420,7 @@ impl RtApp {
                             self.tab = Tab::Editor;
                             if let Some(path) = rfd::FileDialog::new().add_filter("ROM image", &["bin","hex","smw","sgen"]).pick_file() {
                                 self.rom_path_text = path.display().to_string();
-                                let edited = self.session.rom.lock().unwrap().as_ref().is_some_and(|rs| !rs.doc.edited.is_empty());
+                                let edited = self.session.rom.lock().unwrap().as_ref().is_some_and(|rs| rs.doc.unsaved());
                                 if !edited && !self.defs_path_text.trim().is_empty() {
                                     self.open_rom_now();
                                 } else {
@@ -596,11 +612,18 @@ impl RtApp {
                 doc.image.clone(),
             )
         };
+        let rom_path = Some(source.clone());
         let source = match vehicle_dir {
             Some(dir) => dir.join(source.file_name().ok_or("Missing ROM filename.")?),
             None => source,
         };
         let path = save_revision(&source, &image)?;
+        // Unless another ROM was opened meanwhile, its edits are in a file now.
+        if let Some(rs) = self.session.rom.lock().unwrap().as_mut()
+            && rs.doc.path == rom_path
+        {
+            rs.doc.mark_saved(image.clone());
+        }
         Ok((
             path.display().to_string(),
             rt_core::sha256_hex(&image),

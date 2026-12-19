@@ -3,7 +3,10 @@
 //! NAME in the sidebar, and require the graph strip to replace the
 //! "No graphs" hint. The user reported clicking names does nothing.
 
-use egui::{Context, PointerButton, RawInput, Rect, Shape};
+mod common;
+
+use common::click_at;
+use egui::{Context, RawInput, Rect, Shape};
 use rt_app::app::RtApp;
 use rt_app::session::Session;
 
@@ -44,7 +47,7 @@ fn telemetry_name_click_renders_graphs() {
 
     let mut app = RtApp::new(session, "mock".into(), "telemetry".into(), "");
     let ctx = Context::default();
-    let mut input = RawInput {
+    let input = RawInput {
         screen_rect: Some(Rect::from_min_max(
             egui::Pos2::ZERO,
             egui::pos2(1360.0, 890.0),
@@ -95,35 +98,7 @@ fn telemetry_name_click_renders_graphs() {
         }
     }
     let pt = name.center();
-    let mut out = out0;
-    let evts: [Vec<egui::Event>; 4] = [
-        vec![egui::Event::PointerMoved(pt)],
-        vec![
-            egui::Event::PointerMoved(pt),
-            egui::Event::PointerButton {
-                pos: pt,
-                button: PointerButton::Primary,
-                pressed: true,
-                modifiers: Default::default(),
-            },
-        ],
-        vec![
-            egui::Event::PointerMoved(pt),
-            egui::Event::PointerButton {
-                pos: pt,
-                button: PointerButton::Primary,
-                pressed: false,
-                modifiers: Default::default(),
-            },
-        ],
-        vec![egui::Event::PointerMoved(pt)],
-    ];
-    for ev in evts {
-        input.events = ev;
-        out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
-        out.textures_delta.clear();
-    }
-    input.events.clear();
+    let out = click_at(&ctx, &input, &mut app, pt);
 
     // the name click must have graphed RPM: hint gone + strip shapes present
     let hint_after = find_text(&out, "No graphs");
@@ -168,13 +143,13 @@ fn telemetry_name_click_renders_graphs() {
 /// the configuration in the user's screenshot. A click on "Engine Load"
 /// must graph it.
 #[test]
-fn telemetry_name_click_renders_graphs_with_defs() {
+#[ignore = "needs the private fixtures/ folder"]
+fn telemetry_name_click_renders_graphs_with_defs_private_files() {
     let path = rt_core::loggerdef::find_logger_defs(std::path::Path::new(
         r"fixtures/SubaruDefs",
     ));
     let Some(path) = path else {
-        eprintln!("defs repo not present; skipping");
-        return;
+        panic!("needs the private fixtures/ folder");
     };
     let defs = rt_core::loggerdef::LoggerDef::load(&path).unwrap();
     let session = Session::start(30, Some(defs));
@@ -216,7 +191,7 @@ fn telemetry_name_click_renders_graphs_with_defs() {
 
     let mut app = RtApp::new(session, "mock", "telemetry", "");
     let ctx = Context::default();
-    let mut input = RawInput {
+    let input = RawInput {
         screen_rect: Some(Rect::from_min_max(
             egui::Pos2::ZERO,
             egui::pos2(1100.0, 780.0),
@@ -231,32 +206,7 @@ fn telemetry_name_click_renders_graphs_with_defs() {
     assert!(find_text(&out, "No graphs").is_some());
 
     let pt = name.center();
-    for ev in [
-        vec![egui::Event::PointerMoved(pt)],
-        vec![
-            egui::Event::PointerMoved(pt),
-            egui::Event::PointerButton {
-                pos: pt,
-                button: PointerButton::Primary,
-                pressed: true,
-                modifiers: Default::default(),
-            },
-        ],
-        vec![
-            egui::Event::PointerMoved(pt),
-            egui::Event::PointerButton {
-                pos: pt,
-                button: PointerButton::Primary,
-                pressed: false,
-                modifiers: Default::default(),
-            },
-        ],
-        vec![egui::Event::PointerMoved(pt)],
-    ] {
-        input.events = ev;
-        out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
-        out.textures_delta.clear();
-    }
+    out = click_at(&ctx, &input, &mut app, pt);
 
     assert!(
         find_text(&out, "No graphs").is_none(),
@@ -287,44 +237,6 @@ fn telemetry_name_click_renders_graphs_with_defs() {
 
 // ---------------- bulk select/deselect (All / None) ----------------
 
-/// move, press, release, settle: the app is redrawn every frame so
-/// egui hit-tests the live widgets, as in the existing test above
-fn click_at(
-    ctx: &Context,
-    input: &mut RawInput,
-    app: &mut RtApp,
-    pt: egui::Pos2,
-) -> egui::FullOutput {
-    let mut out = egui::FullOutput::default();
-    for ev in [
-        vec![egui::Event::PointerMoved(pt)],
-        vec![
-            egui::Event::PointerMoved(pt),
-            egui::Event::PointerButton {
-                pos: pt,
-                button: PointerButton::Primary,
-                pressed: true,
-                modifiers: Default::default(),
-            },
-        ],
-        vec![
-            egui::Event::PointerMoved(pt),
-            egui::Event::PointerButton {
-                pos: pt,
-                button: PointerButton::Primary,
-                pressed: false,
-                modifiers: Default::default(),
-            },
-        ],
-        vec![egui::Event::PointerMoved(pt)],
-    ] {
-        input.events = ev;
-        out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
-        out.textures_delta.clear();
-    }
-    input.events.clear();
-    out
-}
 
 /// graph series drawn in the graph panel (polylines spanning x>700)
 fn series_count(out: &egui::FullOutput) -> usize {
@@ -353,7 +265,7 @@ fn telemetry_all_none_graphs_every_logged_param() {
 
     let mut app = RtApp::new(session, "mock".into(), "telemetry".into(), "");
     let ctx = Context::default();
-    let mut input = RawInput {
+    let input = RawInput {
         screen_rect: Some(Rect::from_min_max(
             egui::Pos2::ZERO,
             egui::pos2(1360.0, 890.0),
@@ -372,7 +284,7 @@ fn telemetry_all_none_graphs_every_logged_param() {
     // "All": every LOGGED param gets a lane
     let all = find_text(&out, "All").expect("All button on Telemetry sidebar");
     for _ in 0..3 {
-        out = click_at(&ctx, &mut input, &mut app, all.center());
+        click_at(&ctx, &input, &mut app, all.center());
         out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
         out.textures_delta.clear();
     }
@@ -395,7 +307,7 @@ fn telemetry_all_none_graphs_every_logged_param() {
     // "None": graphs clear, hint returns
     let none = find_text(&out, "None").expect("None button on Telemetry sidebar");
     for _ in 0..3 {
-        out = click_at(&ctx, &mut input, &mut app, none.center());
+        click_at(&ctx, &input, &mut app, none.center());
         out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
         out.textures_delta.clear();
     }
@@ -419,7 +331,7 @@ fn logger_all_none_enables_every_column() {
 
     let mut app = RtApp::new(session, "mock".into(), "logger".into(), "");
     let ctx = Context::default();
-    let mut input = RawInput {
+    let input = RawInput {
         screen_rect: Some(Rect::from_min_max(
             egui::Pos2::ZERO,
             egui::pos2(1360.0, 890.0),
@@ -438,11 +350,11 @@ fn logger_all_none_enables_every_column() {
     let mut out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
     out.textures_delta.clear();
     let menu = find_text(&out, "Poll \u{25be}").expect("Poll menu on the channel list");
-    click_at(&ctx, &mut input, &mut app, menu.center());
+    click_at(&ctx, &input, &mut app, menu.center());
     out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
     out.textures_delta.clear();
     let all = find_text(&out, "Poll all shown").expect("Poll all in the menu");
-    click_at(&ctx, &mut input, &mut app, all.center());
+    click_at(&ctx, &input, &mut app, all.center());
     // worker applies the command on its own cadence; poll briefly
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
     while on_count() != total && std::time::Instant::now() < deadline {
@@ -450,11 +362,11 @@ fn logger_all_none_enables_every_column() {
     }
     assert_eq!(on_count(), total, "All must enable every column");
 
-    click_at(&ctx, &mut input, &mut app, menu.center());
+    click_at(&ctx, &input, &mut app, menu.center());
     out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
     out.textures_delta.clear();
     let none = find_text(&out, "Poll none shown").expect("Poll none in the menu");
-    click_at(&ctx, &mut input, &mut app, none.center());
+    click_at(&ctx, &input, &mut app, none.center());
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
     while on_count() != 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));

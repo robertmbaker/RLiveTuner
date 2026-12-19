@@ -122,7 +122,7 @@ impl ActiveDtcPanel {
             .resizable(true)
             .default_size(290.0)
             .size_range(230.0..=460.0)
-            .show(ui, |ui| self.report_list(ui, &history.reports));
+            .show(ui, |ui| self.report_list(ui, &history));
         theme::main_area(ui, |ui| {
             let reports = &history.reports;
             let at = self.open_report(reports);
@@ -283,12 +283,18 @@ impl ActiveDtcPanel {
         });
     }
 
-    fn report_list(&mut self, ui: &mut Ui, reports: &[DtcReport]) {
+    fn report_list(&mut self, ui: &mut Ui, history: &DtcHistory) {
+        let reports = &history.reports;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.strong("Reports");
             ui.weak(format!("· {}", reports.len()));
         });
+        let damaged = history.damaged_files.len();
+        if damaged > 0 {
+            ui.colored_label(theme::WARN, format!("Damaged report files: {damaged}"))
+                .on_hover_text(history.damaged_files.join("\n"));
+        }
         if reports.is_empty() {
             ui.weak("No saved DTC reports.");
             return;

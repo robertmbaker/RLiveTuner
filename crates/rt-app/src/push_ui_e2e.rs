@@ -363,9 +363,10 @@ fn poll_enabled(session: &Session, name: &str) -> bool {
 }
 
 #[test]
-fn expanded_catalog_rows_scroll_in_one_list() {
+#[ignore = "set PUSH_V2_A2TB000N_LOGGER_XML to the A2TB000N logger XML"]
+fn expanded_catalog_rows_scroll_in_one_list_private_files() {
     let Some(path) = std::env::var_os("PUSH_V2_A2TB000N_LOGGER_XML") else {
-        return;
+        panic!("set PUSH_V2_A2TB000N_LOGGER_XML to the A2TB000N logger XML");
     };
     let defs = rt_core::loggerdef::LoggerDef::load(std::path::Path::new(&path)).unwrap();
     let session = Session::start(30, Some(defs));

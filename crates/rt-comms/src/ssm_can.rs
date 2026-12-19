@@ -152,6 +152,7 @@ impl SsmCan {
         self.phy.initialize()
     }
 
+    #[cfg(test)]
     pub fn set_endpoint(&mut self, endpoint: Endpoint) {
         self.resp_id = match endpoint {
             Endpoint::Ecu => CAN_RESP_ECU,

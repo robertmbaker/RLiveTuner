@@ -5,10 +5,10 @@ const ROM: &str =
     r"fixtures/08-USDM-LGT-LTD-5MT.hex";
 
 #[test]
-fn dump_merge() {
+#[ignore = "needs the private fixtures/ folder"]
+fn dump_merge_private_files() {
     if !std::path::Path::new(ROM).is_file() {
-        eprintln!("Private ROM fixture absent, skipping definition dump");
-        return;
+        panic!("needs the private fixtures/ folder");
     }
     let store = load_defs(std::path::Path::new(
         r"fixtures/SubaruDefs/ECUFlash/subaru standard",

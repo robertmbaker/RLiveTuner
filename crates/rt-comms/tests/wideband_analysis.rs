@@ -1,7 +1,7 @@
 use rt_comms::wideband_analysis::*;
 #[test]
-#[ignore = "requires the local A2TBAM16 standard definition"]
-fn installed_wideband_channels() {
+#[ignore = "set PUSH_V2_A2TB000N_LOGGER_XML to the A2TB000N logger XML"]
+fn installed_wideband_channels_private_files() {
     let path = std::path::PathBuf::from(std::env::var_os("PUSH_V2_A2TB000N_LOGGER_XML").unwrap());
     let lg = rt_core::loggerdef::LoggerDef::load(&path).unwrap();
     let set = lg.param_set_for_ecu("52125A5007", &rt_core::defs::builtin_param_set());

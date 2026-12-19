@@ -1,9 +1,10 @@
 use rt_core::dynamic_push_v2::{self as v2, Layout, Receiver};
 
 #[test]
-fn installed_a2tb000n_standard_logger_catalog_coverage() {
+#[ignore = "set PUSH_V2_A2TB000N_LOGGER_XML to the A2TB000N logger XML"]
+fn installed_a2tb000n_standard_logger_catalog_coverage_private_files() {
     let Some(path) = std::env::var_os("PUSH_V2_A2TB000N_LOGGER_XML") else {
-        return;
+        panic!("set PUSH_V2_A2TB000N_LOGGER_XML to the A2TB000N logger XML");
     };
     let defs = rt_core::loggerdef::LoggerDef::load(std::path::Path::new(&path)).unwrap();
     let set = defs.param_set_for_ecu("52125A5007", &rt_core::defs::builtin_param_set());

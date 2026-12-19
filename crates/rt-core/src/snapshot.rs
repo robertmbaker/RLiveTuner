@@ -12,15 +12,6 @@ pub struct SampleFrame {
     pub values: Box<[f64]>,
 }
 
-impl SampleFrame {
-    pub fn new_empty(n: usize, t_micros: i64) -> Self {
-        Self {
-            t_micros,
-            values: vec![f64::NAN; n].into_boxed_slice(),
-        }
-    }
-}
-
 /// Latest-values snapshot for gauges / AI reads / MCP (ArcSwap'd).
 #[derive(Debug, Clone, Default)]
 pub struct ParamSnapshot {
@@ -247,7 +238,6 @@ pub struct DynamicPushV2Attempt {
     pub first_candidate_after_commit_ms: Option<u64>,
     pub first_candidate: Option<DynamicPushV2Candidate>,
     pub first_generation_mismatch: Option<DynamicPushV2Candidate>,
-    pub slowest_confirmation_a8: Option<DynamicPushV2A8>,
     /// Fixed reason labels only; no frame contents or unbounded event list.
     pub rejects: std::collections::BTreeMap<&'static str, u64>,
 }
@@ -256,12 +246,6 @@ pub struct DynamicPushV2Attempt {
 pub struct DynamicPushV2Candidate {
     pub expected_generation: u8,
     pub received: crate::dynamic_push_v2::SampleMetadata,
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
-pub struct DynamicPushV2A8 {
-    pub elapsed_ms: u64,
-    pub failure_phase: Option<&'static str>,
 }
 
 impl WorkerStatus {
@@ -320,19 +304,5 @@ impl Default for WorkerStatus {
             push_hz: 0.0,
             dynamic_push_v2: DynamicPushV2Status::default(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::defs::builtin_param_set;
-
-    #[test]
-    fn empty_frame_is_all_nan() {
-        let set = builtin_param_set();
-        let f = SampleFrame::new_empty(set.params.len(), 0);
-        assert_eq!(f.values.len(), 30);
-        assert!(f.values.iter().all(|v| v.is_nan()));
     }
 }

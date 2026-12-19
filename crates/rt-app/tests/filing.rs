@@ -40,7 +40,7 @@ fn filed_take_lands_in_vehicle_logs_and_gates_on_ecu() {
         "filed at {}",
         dest.display()
     );
-    assert_eq!(store.list_logs(&v.id).len(), 1);
+    assert_eq!(store.list_logs(&v.id).unwrap().len(), 1);
 
     // caller removes the temp copy; the filed file is independent
     std::fs::remove_file(&csv).unwrap();

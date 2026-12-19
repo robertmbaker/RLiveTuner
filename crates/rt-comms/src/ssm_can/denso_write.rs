@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use rt_core::error::{Error, Result};
 
 use super::SsmCan;
-use super::denso_backup::{BackupProgress, BackupProfile, DensoSpec, KERN_MAGIC};
+use super::denso_backup::{BackupProfile, BackupProgress, DensoSpec, KERN_MAGIC, hex_head};
 
 // -- flash SIDs (FastECU kernelcomms.h, OpenECU/BEEF set) ----------------
 const SID_CRC: u8 = 0x02;
@@ -273,16 +273,6 @@ fn kern_pdu(sid: u8, params: &[u8]) -> Vec<u8> {
     sdu
 }
 
-/// Hex preview for log lines: first `n` bytes, space separated.
-fn hex_head(bytes: &[u8], n: usize) -> String {
-    bytes
-        .iter()
-        .take(n)
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// `0x02` region-CRC request params: addr4 then 0x00 + len3 (reference
 /// `check_romcrc`).
 fn crc_params(addr: u32, len: u32) -> [u8; 8] {
@@ -491,7 +481,7 @@ impl SsmCan {
         }
         let readback_sha256 = if !dry_run && changed_after == 0 {
             let hash = verify_resident(spec, image, progress, |addr, len| {
-                let page = self.denso_read_area_raw(addr, len, spec.page, &entry_progress, deadline)?;
+                let page = self.denso_read_area(addr, len, spec.page, &entry_progress, deadline, true)?;
                 if Instant::now() >= deadline {
                     return Err(Error::Timeout);
                 }
@@ -684,18 +674,18 @@ impl SsmCan {
                 if r[4] == sid | 0x40 {
                     return Ok(r);
                 }
-                let head: Vec<String> = r.iter().take(16).map(|b| format!("{b:02X}")).collect();
+                let head = hex_head(&r, 16);
                 return Err(Error::BadResponse(format!(
                     "SID 0x{sid:02X}: kernel reply 0x{:02X}, expected 0x{:02X}; head [{}]",
                     r[4],
                     sid | 0x40,
-                    head.join(" ")
+                    head
                 )));
             }
-            let head: Vec<String> = r.iter().take(8).map(|b| format!("{b:02X}")).collect();
+            let head = hex_head(&r, 8);
             log::warn!(
                 "SID 0x{sid:02X}: skipping stray SDU [{}] ({} bytes)",
-                head.join(" "),
+                head,
                 r.len()
             );
         }

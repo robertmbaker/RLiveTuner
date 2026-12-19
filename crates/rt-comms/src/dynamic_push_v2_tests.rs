@@ -550,9 +550,10 @@ mod a8_transmit_timeout {
 }
 
 #[test]
-fn engine_speed_only_uses_its_two_a8_bytes_plus_status() {
+#[ignore = "set PUSH_V2_A2TB000N_LOGGER_XML to the A2TB000N logger XML"]
+fn engine_speed_only_uses_its_two_a8_bytes_plus_status_private_files() {
     let Some(path) = std::env::var_os("PUSH_V2_A2TB000N_LOGGER_XML") else {
-        return;
+        panic!("set PUSH_V2_A2TB000N_LOGGER_XML to the A2TB000N logger XML");
     };
     let defs = rt_core::loggerdef::LoggerDef::load(std::path::Path::new(&path)).unwrap();
     let mut tr = Translator::new(defs.param_set_for_ecu("52125A5007", &builtin_param_set()));
@@ -575,9 +576,10 @@ fn engine_speed_only_uses_its_two_a8_bytes_plus_status() {
 }
 
 #[test]
-fn sixty_matched_columns_hold_only_their_own_freshness_and_record_sparse_rows() {
+#[ignore = "set PUSH_V2_A2TB000N_LOGGER_XML to the A2TB000N logger XML"]
+fn sixty_matched_columns_hold_only_their_own_freshness_and_record_sparse_rows_private_files() {
     let Some(path) = std::env::var_os("PUSH_V2_A2TB000N_LOGGER_XML") else {
-        return;
+        panic!("set PUSH_V2_A2TB000N_LOGGER_XML to the A2TB000N logger XML");
     };
     let defs = rt_core::loggerdef::LoggerDef::load(std::path::Path::new(&path)).unwrap();
     let mut set = defs.param_set_for_ecu("52125A5007", &builtin_param_set());

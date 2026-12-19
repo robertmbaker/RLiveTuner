@@ -1,10 +1,10 @@
 //! Shared gauge persistence and snapshots for the desktop and registry.
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use rt_core::fsutil::write_json_atomic;
 use rt_core::gauges::{GaugeConfig, Reading};
 use serde::Serialize;
 
@@ -45,31 +45,8 @@ fn load(root: &Path) -> Result<GaugeConfig, String> {
 }
 
 fn save(root: &Path, config: &GaugeConfig) -> Result<(), String> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let path = root.join(FILE);
-    let body = serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?;
-    let result = (|| -> io::Result<()> {
-        fs::create_dir_all(root)?;
-        let (stage, mut file) = loop {
-            let stage = root.join(format!(
-                ".{FILE}.{}.{}.tmp",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            match OpenOptions::new().create_new(true).write(true).open(&stage) {
-                Ok(file) => break (stage, file),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        };
-        let wrote = file.write_all(&body).and_then(|()| file.sync_all());
-        drop(file);
-        let result = wrote.and_then(|()| fs::rename(&stage, &path));
-        if result.is_err() {
-            let _ = fs::remove_file(stage);
-        }
-        result
-    })();
+    let result = fs::create_dir_all(root).and_then(|()| write_json_atomic(&path, config));
     result.map_err(|e| format!("{}: {e}", path.display()))
 }
 

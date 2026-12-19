@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::fsutil::write_atomic;
 use crate::{Error, Result};
 
 // ---------------------------------------------------------------------------
@@ -140,6 +141,8 @@ pub struct RomDoc {
     /// cells and breakpoints edited here that the table's ECU RAM copy has
     /// not held: copying RAM over them would lose the edit
     rom_only: HashSet<u32>,
+    /// the image as it was last read from or written to a file
+    saved: Vec<u8>,
 }
 
 impl RomDoc {
@@ -166,6 +169,7 @@ impl RomDoc {
             path: Some(path.to_path_buf()),
             origin,
             style,
+            saved: image.clone(),
             image,
             orig,
             edited: HashSet::new(),
@@ -174,20 +178,37 @@ impl RomDoc {
     }
 
     /// re-snapshot the pristine baseline (call after bank-window rebasing)
+    #[cfg(test)]
     pub fn after_load(&mut self) {
         self.orig = self.image.clone();
     }
 
-    pub fn save_as(&self, path: &Path) -> Result<()> {
+    /// True while the image holds changes that are in no file.
+    pub fn unsaved(&self) -> bool {
+        self.image != self.saved
+    }
+
+    /// `image` is now in a file.
+    pub fn mark_saved(&mut self, image: Vec<u8>) {
+        self.saved = image;
+    }
+
+    /// The file that held these changes is gone.
+    pub fn mark_unsaved(&mut self) {
+        self.saved.clear();
+    }
+
+    pub fn save_as(&mut self, path: &Path) -> Result<()> {
         let ext = path
             .extension()
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
         if ext == "hex" && self.style != HexStyle::Binary {
-            fs::write(path, self.to_ihex())?;
+            write_atomic(path, &self.to_ihex())?;
         } else {
-            fs::write(path, &self.image)?;
+            write_atomic(path, &self.image)?;
         }
+        self.saved.clone_from(&self.image);
         Ok(())
     }
 
@@ -761,6 +782,21 @@ struct RomHeaderMeta {
     id_string: Option<String>,
 }
 
+impl RomHeaderMeta {
+    /// Queue the definitions this one includes or is based on, once each.
+    fn queue_parents(
+        &self,
+        seen: &mut HashSet<String>,
+        queue: &mut std::collections::VecDeque<String>,
+    ) {
+        for id in self.include_names.iter().chain(&self.base_attr) {
+            if seen.insert(id.clone()) {
+                queue.push_back(id.clone());
+            }
+        }
+    }
+}
+
 /// Fast streaming scan of an XML definition file that reads ONLY `<rom>`
 /// header metadata (`xmlid`, `base`, `<include>`, `<romid>`'s
 /// `internalidaddress`/`internalidstring`) and skips `<table>`/`<scaling>`
@@ -1003,16 +1039,7 @@ pub fn load_defs_for_rom(path: &Path, rom: &RomDoc) -> Result<DefStore> {
                 if queued_files.insert(m.path.clone()) {
                     needed_files.push(m.path.clone());
                 }
-                for inc in &m.include_names {
-                    if seen_ids.insert(inc.clone()) {
-                        id_queue.push_back(inc.clone());
-                    }
-                }
-                if let Some(base) = &m.base_attr {
-                    if seen_ids.insert(base.clone()) {
-                        id_queue.push_back(base.clone());
-                    }
-                }
+                m.queue_parents(&mut seen_ids, &mut id_queue);
             }
         }
 
@@ -1025,16 +1052,7 @@ pub fn load_defs_for_rom(path: &Path, rom: &RomDoc) -> Result<DefStore> {
                 }
             }
             for m in all_meta.iter().filter(|m| m.xmlid == id) {
-                for inc in &m.include_names {
-                    if seen_ids.insert(inc.clone()) {
-                        id_queue.push_back(inc.clone());
-                    }
-                }
-                if let Some(base) = &m.base_attr {
-                    if seen_ids.insert(base.clone()) {
-                        id_queue.push_back(base.clone());
-                    }
-                }
+                m.queue_parents(&mut seen_ids, &mut id_queue);
             }
         }
 
@@ -1997,6 +2015,7 @@ mod tests {
             orig: vec![],
             edited: HashSet::new(),
             rom_only: HashSet::new(),
+            saved: Vec::new(),
         };
         let text = String::from_utf8(doc.to_ihex()).unwrap();
         let (origin, img, style) = parse_ihex(&text).unwrap();
@@ -2072,6 +2091,7 @@ mod tests {
             orig: vec![],
             edited: HashSet::new(),
             rom_only: HashSet::new(),
+            saved: Vec::new(),
         };
         doc.image[0x2000..0x2008].copy_from_slice(b"MAINXBIN");
         for (i, v) in [100u8, 110, 120, 130].iter().enumerate() {
@@ -2132,8 +2152,8 @@ mod tests {
     /// real A2TB000N ROM (raw bin despite .hex) + MeRp definitions
     /// (local machine; run with `cargo test -p rt-core -- --ignored`)
     #[test]
-    #[ignore]
-    fn real_a2tb000n() {
+    #[ignore = "needs the private fixtures/ folder"]
+    fn real_a2tb000n_private_files() {
         let bin = Path::new(
             r"fixtures/08-USDM-LGT-LTD-5MT.hex",
         );
@@ -2141,8 +2161,7 @@ mod tests {
             r"fixtures/A2TB000N.MeRpMoD.Switch.Testing.v00.60.d16.11.17.1514.xml",
         );
         if !bin.exists() || !xml.exists() {
-            eprintln!("real files not present, skipping");
-            return;
+            panic!("needs the private fixtures/ folder");
         }
         let mut doc = RomDoc::load(bin).unwrap();
         doc.after_load();

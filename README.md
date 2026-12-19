@@ -29,7 +29,7 @@ cargo run --locked --release -p rt-app -- --driver mock
 
 The executable is in `target/release/rt-app.exe`. The app opens on **Vehicles** with the last vehicle remembered. It preselects an available OpenPort 2.0 or falls back to mock. Connection always requires **Connect**. Use `--driver mock` for simulation or `--tab logger` to start in Logger.
 
-Run `cargo test --locked --workspace -- --test-threads=1` for the default suite. Hardware and private fixture tests require separate equipment and data.
+Run `cargo test --locked --workspace -- --test-threads=1` for the default suite. Tests that need hardware or private files are reported as ignored, with the reason. Run those that only need files with `cargo test --locked --workspace -- --test-threads=1 --ignored private_files`. Do not run every ignored test at once, because some of them write to a connected ECU.
 
 ## From ECU read to a reviewed write
 

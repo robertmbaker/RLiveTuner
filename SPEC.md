@@ -374,7 +374,8 @@ local files only), `list_rom_tables`, `get_rom_table(name, scale_idx)`
 (decoded axes + engineering cells).
 **Action tools** (policy-gated, audited): `edit_map_cell(name, x, y,
 value)` + `revert_map_table(name)` + `save_rom(path?)` +
-`close_rom` (ROM edits are in-memory until saved), `start_logging`,
+`close_rom` (ROM edits are in-memory until saved; `open_rom` and `close_rom`
+refuse to drop unsaved ones without `discard_unsaved`), `start_logging`,
 `stop_logging`, `set_param_enabled`, `security_unlock`,
 `set_recording`; MerpMod RAM live-tune: `ramtune_load_table(name)`
 (register + allocate a defs table into an ECU RAM slot),

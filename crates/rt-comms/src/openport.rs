@@ -143,8 +143,6 @@ pub fn find_interfaces() -> Vec<(String, String)> {
 // ---------------------------------------------------------------------------
 
 pub mod proto {
-    pub const ISO9141: u8 = 3;
-    pub const ISO14230: u8 = 4;
     pub const CAN: u8 = 5;
     pub const ISO15765: u8 = 6;
 }
@@ -162,20 +160,10 @@ pub const TXFLAGS_CAN_ID_BOTH: u32 = 0x800;
 
 // J2534 error codes the cable reports on `are` replies.
 pub mod cable_err {
-    pub const NOT_SUPPORTED: u16 = 1;
-    pub const INVALID_DEVICE_ID: u16 = 2;
-    pub const INVALID_PROTOCOL_ID: u16 = 3;
-    pub const NULL_PARAMETER: u16 = 5;
     pub const FAILED: u16 = 7;
-    pub const NAME_NOT_FOUND: u16 = 8;
     pub const TIMEOUT: u16 = 9;
     pub const INVALID_MSG: u16 = 10;
-    pub const EXCEEDED_LIMIT: u16 = 12;
-    pub const INVALID_TIME_INTERVAL: u16 = 13;
-    pub const PIN_INVALID: u16 = 19;
     pub const CHANNEL_IN_USE: u16 = 20;
-    pub const INVALID_FILTER_ID: u16 = 22;
-    pub const INVALID_BAUDRATE: u16 = 25;
 }
 
 fn cable_err_name(code: u16) -> &'static str {
@@ -451,10 +439,12 @@ impl<T: OpenportTransport> AtEngine<T> {
         self.t
     }
 
+    #[cfg(test)]
     pub fn version(&self) -> Option<&str> {
         self.version.as_deref()
     }
 
+    #[cfg(test)]
     pub fn transport_mut(&mut self) -> &mut T {
         &mut self.t
     }
@@ -761,30 +751,6 @@ impl<T: OpenportTransport> AtEngine<T> {
         .map(|_| ())
     }
 
-    /// `arm<p> <msg_id> <seq>`
-    pub fn start_periodic(
-        &mut self,
-        proto: u8,
-        interval_us: u32,
-        body: &[u8],
-        txflags: u32,
-    ) -> std::result::Result<u32, AtError> {
-        let r = self.cmd(
-            &format!("atm{proto} {interval_us} 0 {txflags} {}", body.len()),
-            Some(body),
-            500,
-        )?;
-        r.split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| AtError::Io(io::Error::other(format!("bad arm reply: {r}"))))
-    }
-
-    pub fn stop_periodic(&mut self, proto: u8, msg_id: u32) -> std::result::Result<(), AtError> {
-        self.cmd(&format!("atn{proto} {msg_id}"), None, 500)
-            .map(|_| ())
-    }
-
     pub fn close_all(&mut self) {
         let _ = self.cmd("ata", None, 500);
     }
@@ -893,7 +859,7 @@ impl OpenPortIso15765<SerialTransport> {
                     "Unknown OpenPort interface '{interface_name}' (known: {known:?})"
                 ))
             })?;
-        Ok(Self::from_path(port))
+        Ok(Self::from_source(PhySource::Path(port)))
     }
 
     /// First discovered/overridden OpenPort 2.0.
@@ -903,12 +869,19 @@ impl OpenPortIso15765<SerialTransport> {
             .into_iter()
             .next()
             .ok_or_else(|| Error::Config("no OpenPort 2.0 found".to_string()))?;
-        Ok(Self::from_path(port))
+        Ok(Self::from_source(PhySource::Path(port)))
+    }
+}
+
+impl<T: OpenportTransport> OpenPortIso15765<T> {
+    /// Drive a caller-provided transport (scripted fake in tests).
+    pub fn with_transport(transport: T) -> Self {
+        Self::from_source(PhySource::Cable(Some(transport)))
     }
 
-    fn from_path(port: String) -> Self {
+    fn from_source(source: PhySource<T>) -> Self {
         Self {
-            source: PhySource::Path(port),
+            source,
             eng: None,
             baud: 500_000,
             flags: 0,
@@ -929,34 +902,8 @@ impl OpenPortIso15765<SerialTransport> {
             raw_inbox: std::collections::VecDeque::new(),
         }
     }
-}
 
-impl<T: OpenportTransport> OpenPortIso15765<T> {
-    /// Drive a caller-provided transport (scripted fake in tests).
-    pub fn with_transport(transport: T) -> Self {
-        Self {
-            source: PhySource::Cable(Some(transport)),
-            eng: None,
-            baud: 500_000,
-            flags: 0,
-            ioctl: vec![(30, 0), (31, 0)],
-            flow_filter: (
-                0x7FF, // standard 11-bit CAN ID
-                rt_core::ssm::CAN_RESP_ECU,
-                rt_core::ssm::CAN_REQ_PHYSICAL_ECU,
-            ),
-            filter_id: None,
-            initialized: false,
-            partial: None,
-            bc_ids: Vec::new(),
-            can_channel_open: false,
-            can_filter_ids: Vec::new(),
-            bl_filter_id: None,
-            can_channel_flags: 0,
-            raw_inbox: std::collections::VecDeque::new(),
-        }
-    }
-
+    #[cfg(test)]
     pub fn is_initialized(&self) -> bool {
         self.initialized
     }
@@ -966,6 +913,7 @@ impl<T: OpenportTransport> OpenPortIso15765<T> {
         self.eng.as_ref().is_some_and(|eng| eng.t.uses_event_io())
     }
 
+    #[cfg(test)]
     pub fn firmware_version(&self) -> Option<&str> {
         self.eng.as_ref().and_then(|e| e.version())
     }
@@ -1127,26 +1075,6 @@ impl<T: OpenportTransport> OpenPortIso15765<T> {
             }
         }
         Ok(mv)
-    }
-
-    /// Firmware-scheduled periodic message (jitter-free logging).
-    pub fn start_periodic_msg(
-        &mut self,
-        interval_us: u32,
-        can_id: u32,
-        payload: &[u8],
-        txflags: u32,
-    ) -> Result<u32> {
-        let body = [can_id.to_be_bytes().as_slice(), payload].concat();
-        self.eng_mut()?
-            .start_periodic(proto::ISO15765, interval_us, &body, txflags)
-            .map_err(Error::from)
-    }
-
-    pub fn stop_periodic_msg(&mut self, msg_id: u32) -> Result<()> {
-        self.eng_mut()?
-            .stop_periodic(proto::ISO15765, msg_id)
-            .map_err(Error::from)
     }
 
     // -- ISO-TP deframing (ported from ssm.SSM_CAN._iso_tp_reassemble) -----
@@ -1621,24 +1549,6 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
         }
     }
 
-    fn start_bl_spam(&mut self, id: u32, data: &[u8; 8], interval_us: u32) -> Result<u32> {
-        if !self.can_channel_open {
-            return Err(Error::Config("bootloader raw CAN channel not open".into()));
-        }
-        let mut body = [0u8; 12];
-        body[..4].copy_from_slice(&id.to_be_bytes());
-        body[4..].copy_from_slice(data);
-        self.eng_mut()?
-            .start_periodic(proto::CAN, interval_us, &body, TXFLAGS_CAN_29BIT_ID)
-            .map_err(Error::from)
-    }
-
-    fn stop_bl_spam(&mut self, handle: u32) -> Result<()> {
-        self.eng_mut()?
-            .stop_periodic(proto::CAN, handle)
-            .map_err(Error::from)
-    }
-
     fn take_raw(&mut self) -> Vec<CanFrame> {
         if let Some(eng) = self.eng.as_mut() {
             eng.pump_rx();
@@ -1679,7 +1589,7 @@ mod tests {
     /// the firmware behaviour the phy depends on (bisak/openport-j2534
     /// PROTOCOL.md): CRLF command lines with optional binary payloads,
     /// seq echo on every reply, `ati` -> `ari`, ERR_CHANNEL_IN_USE(20),
-    /// config store, filter/periodic bookkeeping, no-bus -> ERR_TIMEOUT(9)
+    /// config store, filter bookkeeping, no-bus -> ERR_TIMEOUT(9)
     /// on `att` (LOOPBACK never rescues it), and the measured 0x10/0x20
     /// self-frames on a successful transmit.
     use std::collections::HashMap;
@@ -1696,9 +1606,7 @@ mod tests {
         channels: HashMap<u8, (u32, u32)>, // proto -> (baud, flags)
         config: HashMap<(u8, i64), i64>,
         filters: HashMap<(u8, u32), (u8, u8, Vec<Vec<u8>>)>,
-        periodics: HashMap<(u8, u32), Vec<u8>>,
         next_filter_id: u32,
-        next_periodic_id: u32,
         bus_partner: bool,
         scripted: std::collections::VecDeque<Vec<(u32, Vec<u8>)>>,
         auto_responder: Option<Box<dyn FnMut(u32, &[u8]) -> Option<Vec<u8>> + Send>>,
@@ -1720,9 +1628,7 @@ mod tests {
                 channels: HashMap::new(),
                 config: HashMap::new(),
                 filters: HashMap::new(),
-                periodics: HashMap::new(),
                 next_filter_id: 0,
-                next_periodic_id: 0,
                 bus_partner: false,
                 scripted: Default::default(),
                 auto_responder: None,
@@ -1820,7 +1726,6 @@ mod tests {
             if cmd == "ata" || cmd == "atz" {
                 self.channels.clear();
                 self.filters.clear();
-                self.periodics.clear();
                 self.next_filter_id = 0;
                 self.reply("aro", seq);
                 return;
@@ -1980,27 +1885,6 @@ mod tests {
                         }
                     }
                     self.reply("aro", seq);
-                }
-                b'm' => {
-                    // atm<proto> <interval> 0 <txf> <len> <seq> + payload
-                    let mid = self.next_periodic_id;
-                    self.next_periodic_id += 1;
-                    self.periodics.insert(
-                        (proto, mid),
-                        payload.map(<[u8]>::to_vec).unwrap_or_default(),
-                    );
-                    self.reply(&format!("arm{proto} {mid}"), seq);
-                }
-                b'n' => {
-                    let mid: u32 = parts
-                        .get(1)
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(u32::MAX);
-                    if self.periodics.remove(&(proto, mid)).is_some() {
-                        self.reply("aro", seq);
-                    } else {
-                        self.err(13, seq);
-                    }
                 }
                 _ => self.err(7, seq),
             }
@@ -2592,25 +2476,6 @@ mod tests {
     }
 
     // -- periodic messages -----------------------------------------------------
-
-    #[test]
-    fn periodic_message_start_stop() {
-        let cable = Arc::new(Mutex::new(FakeCable::new()));
-        let mut phy = init_phy(&cable);
-        let mid = phy
-            .start_periodic_msg(100_000, 0x7E8, &[0xA8, 0x00], 0)
-            .expect("atm");
-        phy.stop_periodic_msg(mid).expect("atn");
-        let cmds = commands(&cable);
-        assert!(
-            cmds.iter().any(|c| c.starts_with("atm6 100000 0 0 6 ")),
-            "{cmds:?}"
-        );
-        assert!(
-            cmds.iter().any(|c| c.starts_with(&format!("atn6 {mid}"))),
-            "{cmds:?}"
-        );
-    }
 
     // -- teardown ----------------------------------------------------------------
 
