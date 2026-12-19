@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 
 use rt_core::maps::{RomDoc, eval_formula, load_defs_for_rom};
 
-use super::round2;
 use crate::args::{req_f64, req_str, req_u64};
 use crate::hub::{RomState, Session};
 
@@ -86,6 +85,7 @@ pub(super) fn list_rom_tables(s: &Session, args: &Value) -> Result<Value, String
                 "kind": if t.kind == rt_core::maps::Kind::D3 { "3D" } else { "2D" },
                 "addr": t.addr.map(|a| format!("{a:#x}")),
                 "sizex": t.sizex, "sizey": t.sizey,
+                "supports_ram": t.supports_ram(),
                 "editable": t.complete() && t.fits(&rs.doc),
                 "modified": modified,
                 "units": t.scalings.first().map(|sc| sc.units.clone()),
@@ -104,11 +104,9 @@ pub(super) fn get_rom_table(s: &Session, args: &Value) -> Result<Value, String> 
     let si = args["scale_idx"].as_u64().unwrap_or(0) as usize;
     let sc = t.scaling(si);
     let d = rs.doc.decode(t).map_err(|e| e.to_string())?;
-    let cell_eng = |v: f64| eval_formula(&sc.expr, v).map(round2).unwrap_or(f64::NAN);
+    let cell_eng = |v: f64| eval_formula(&sc.expr, v).unwrap_or(f64::NAN);
     let axis_eng = |ax: &rt_core::maps::AxisDef, raw: f64| {
-        eval_formula(&ax.scaling.expr, raw)
-            .map(round2)
-            .unwrap_or(f64::NAN)
+        eval_formula(&ax.scaling.expr, raw).unwrap_or(f64::NAN)
     };
     let rows: Vec<Value> = (0..t.sizey)
         .map(|y| {
@@ -125,6 +123,7 @@ pub(super) fn get_rom_table(s: &Session, args: &Value) -> Result<Value, String> 
         "scale_idx": si, "units": sc.units,
         "x_axis": t.x.as_ref().map(|ax| d.x.iter().map(|v| axis_eng(ax, *v)).collect::<Vec<f64>>()),
         "y_axis": t.y.as_ref().map(|ax| d.y.iter().map(|v| axis_eng(ax, *v)).collect::<Vec<f64>>()),
+        "x_labels": t.static_x, "y_labels": t.static_y, "choices": sc.choices, "supports_ram": t.supports_ram(),
         "cells": rows,
     }))
 }
@@ -148,7 +147,7 @@ pub(super) fn edit_map_cell(s: &Session, args: &Value) -> Result<Value, String> 
     let back = eval_formula(&t.scaling(si).expr, d.cells[y * t.sizex + x]).unwrap_or(f64::NAN);
     Ok(
         json!({"edited": true, "name": t.name.trim(), "x": x, "y": y,
-              "written_back_as": round2(back), "units": t.scaling(si).units,
+              "written_back_as": back, "units": t.scaling(si).units,
               "note": "in-memory; call save_rom to persist"}),
     )
 }
@@ -223,7 +222,7 @@ pub(super) fn edit_map_axis(s: &Session, args: &Value) -> Result<Value, String> 
         "name": t.name.trim(),
         "axis": axis_s,
         "index": idx,
-        "written_back_as": round2(back),
+        "written_back_as": back,
         "units": units,
         "note": "in-memory; call save_rom to persist",
     }))

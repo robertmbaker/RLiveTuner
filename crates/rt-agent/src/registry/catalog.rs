@@ -108,7 +108,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "get_rom_table",
-            desc: "decoded axes + engineering cells of one ROM table",
+            desc: "decoded axes, static row labels, engineering cells, switch choices [name, value] and RAM eligibility",
             action: false,
             schema: json!({"type":"object","properties":{"name":{"type":"string"},"scale_idx":{"type":"integer"}},"required":["name"]}),
         },
@@ -168,7 +168,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "edit_map_cell",
-            desc: "edit one ROM table cell (engineering value; in-memory until save_rom)",
+            desc: "edit one ROM table cell (engineering value or exact switch value from get_rom_table choices, in-memory until save_rom)",
             action: true,
             schema: json!({"type":"object","properties":{"name":{"type":"string"},"x":{"type":"integer"},"y":{"type":"integer"},"value":{"type":"number"},"scale_idx":{"type":"integer"}},"required":["name","x","y","value"]}),
         },
@@ -245,7 +245,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "ramtune_load_table",
-            desc: "copy an editable ROM table into an ECU RAM slot (register + allocate; prerequisite for running it from RAM)",
+            desc: "copy a ROM table with an ECU lookup axis into an ECU RAM slot (register + allocate; prerequisite for running it from RAM)",
             action: true,
             schema: json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
         },

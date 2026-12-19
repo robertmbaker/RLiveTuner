@@ -150,7 +150,7 @@ fn finest(t: &TableDef, scale: usize, raws: &[f64], i: usize, dir: f64) -> Optio
 
 /// New raw values as (cell index, raw) pairs, computed before anything is
 /// written so a bad conversion formula cannot leave a half-applied edit.
-/// Cells without a finite result are skipped. Revert has no new values:
+/// Invalid storage conversions reject the whole edit. Revert has no new values:
 /// each target restores its own original bytes.
 fn new_raws(
     edit: &Edit,
@@ -160,7 +160,7 @@ fn new_raws(
     raws: &[f64],
 ) -> Result<Vec<(usize, f64)>, String> {
     let cells = sel.cells(t.sizex, t.sizey);
-    let mut out = match edit {
+    let out: Vec<(usize, f64)> = match edit {
         Edit::Revert => Vec::new(),
         Edit::StepRaw(step) => cells.iter().map(|&i| (i, raws[i] + step)).collect(),
         Edit::Finest(dir) => cells
@@ -181,7 +181,9 @@ fn new_raws(
                 .map_err(|e| e.to_string())?
         }
     };
-    out.retain(|(_, raw)| raw.is_finite());
+    for &(_, raw) in &out {
+        t.validate_raw(raw).map_err(|e| e.to_string())?;
+    }
     Ok(out)
 }
 
@@ -296,6 +298,9 @@ fn edit_ram(
         let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
         let tables = &rs.store.roms[rs.rom_def_idx].tables;
         let t = &tables[find_table(tables, name)?];
+        if !t.supports_ram() {
+            return Err("RAM tuning requires an ECU lookup axis".into());
+        }
         let (ecu_addr, len) = ecu_cell_addr(rs, t)?;
         let rom_bytes = t.addr.and_then(|a| rs.doc.get(a, len)).map(|b| b.to_vec());
         (t.clone(), ecu_addr, rom_bytes)

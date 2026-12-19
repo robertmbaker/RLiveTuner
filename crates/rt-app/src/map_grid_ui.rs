@@ -105,6 +105,8 @@ pub(super) struct Grid {
     pub(super) heat_min: f64,
     pub(super) heat_max: f64,
     /// table is loaded in the ECU RAM live-tune window (has bytes)
+    supports_ram: bool,
+    choices: Option<Vec<(String, u32)>>,
     pub(super) ram_avail: bool,
     /// this grid snapshot was built from the RAM staged copy
     pub(super) from_ram: bool,
@@ -284,7 +286,10 @@ impl RtApp {
         let count = t.sizex * t.sizey;
         // RAM live-tune slot for this table (drives RAM view + buttons)
         let rt = self.session.worker.ramtune.load_full();
-        let slot = rt.tables.iter().find(|x| x.rom_addr == ecu_addr);
+        let slot = rt
+            .tables
+            .iter()
+            .find(|x| t.supports_ram() && x.rom_addr == ecu_addr);
         let staged = slot.and_then(|s| s.staged.clone().or_else(|| s.live.clone()));
         let ram_avail = staged
             .as_ref()
@@ -308,7 +313,7 @@ impl RtApp {
             (edited, raws)
         } else {
             let edited = (0..count)
-                .map(|i| rs.doc.edited.contains(&(addr + i as u32 * n as u32)))
+                .map(|i| rs.doc.cell_edited(t, i / t.sizex, i % t.sizex))
                 .collect();
             (edited, d.cells.clone())
         };
@@ -354,6 +359,13 @@ impl RtApp {
         };
         let x_eng = ax_eng(t.x.as_ref(), &d.x);
         let y_eng = ax_eng(t.y.as_ref(), &d.y);
+        let axis_text = |values: &[f64], labels: &[String]| {
+            if labels.is_empty() {
+                values.iter().map(|v| fmt_cell(*v)).collect()
+            } else {
+                labels.to_vec()
+            }
+        };
         let mut heat_min = f64::INFINITY;
         let mut heat_max = f64::NEG_INFINITY;
         for v in &cell_eng {
@@ -379,16 +391,18 @@ impl RtApp {
             y_label: ax_label(t.y.as_ref(), "Y axis"),
             x_name: ax_name(t.x.as_ref()),
             y_name: ax_name(t.y.as_ref()),
-            x_eng: x_eng.clone(),
-            y_eng: y_eng.clone(),
-            x_txt: x_eng.iter().map(|v| fmt_cell(*v)).collect(),
-            y_txt: y_eng.iter().map(|v| fmt_cell(*v)).collect(),
+            x_txt: axis_text(&x_eng, &t.static_x),
+            y_txt: axis_text(&y_eng, &t.static_y),
+            x_eng,
+            y_eng,
             cell_txt: cell_eng.iter().map(|v| fmt_cell(*v)).collect(),
             cell_edited,
             cell_eng,
             resolution,
             heat_min,
             heat_max,
+            supports_ram: t.supports_ram(),
+            choices: sc.choices.clone(),
             ram_avail,
             from_ram,
             ram_active: active,
@@ -430,10 +444,21 @@ impl RtApp {
                 ui.colored_label(theme::MUTED, &gd.units);
             }
             ui.separator();
-            self.ram_controls(ui, gd);
+            if gd.supports_ram {
+                self.ram_controls(ui, gd);
+            } else {
+                ui.weak("ROM only")
+                    .on_hover_text("RAM tuning requires an ECU lookup axis");
+            }
         });
         if surface {
             self.surfaces.get_mut(&gd.ti).unwrap().controls(ui, gd);
+            return;
+        }
+        if gd.choices.is_some() {
+            if ui.button("Revert table").clicked() {
+                self.revert_table(gd);
+            }
             return;
         }
         self.edit_bar(ui, gd, cur_si);
@@ -882,8 +907,19 @@ impl RtApp {
         (is_x, i): (bool, usize),
         size: [f32; 2],
     ) {
-        let axis = if is_x { &gd.x_txt } else { &gd.y_txt };
+        let (axis, values) = if is_x {
+            (&gd.x_txt, &gd.x_eng)
+        } else {
+            (&gd.y_txt, &gd.y_eng)
+        };
         let value = axis.get(i).map_or("", String::as_str);
+        if values.is_empty() {
+            ui.add_sized(
+                size,
+                egui::Label::new(egui::RichText::new(value).monospace()),
+            );
+            return;
+        }
         let (_, commit) = map_field(ui, id, value, size, |te| te);
         if let Some(txt) = commit {
             self.commit_axis(gd.ti, is_x, i, &txt);
@@ -902,6 +938,31 @@ impl RtApp {
         let i = y * gd.sizex + x;
         let value = gd.cell_txt.get(i).map_or("", String::as_str);
         let edited = gd.cell_edited.get(i).copied().unwrap_or(false);
+        if let Some(choices) = &gd.choices {
+            let current = gd.cell_eng[i];
+            let label = choices
+                .iter()
+                .find(|(_, v)| f64::from(*v) == current)
+                .map(|(name, _)| name.clone())
+                .unwrap_or_else(|| format!("Unknown ({:#X})", current as u32));
+            let mut text = egui::RichText::new(label);
+            if edited {
+                text = text.color(theme::WARN);
+            }
+            egui::ComboBox::from_id_salt(id)
+                .selected_text(text)
+                .show_ui(ui, |ui| {
+                    for (name, raw) in choices {
+                        if ui
+                            .selectable_label(f64::from(*raw) == current, name)
+                            .clicked()
+                        {
+                            self.commit_cell(gd, y, x, &raw.to_string());
+                        }
+                    }
+                });
+            return;
+        }
         let heat = gd.heat(i);
         let traced = self.tracing && self.trace_cells.get(&gd.ti) == Some(&(y, x));
         let stroke = if selected {
@@ -952,7 +1013,7 @@ impl RtApp {
     /// commit one edited grid cell — routes to the grid's current source:
     /// ROM view edits the ROM model, RAM view stages the live ECU copy
     pub(super) fn commit_cell(&mut self, gd: &Grid, y: usize, x: usize, txt: &str) {
-        let Ok(v) = txt.trim().parse::<f64>() else {
+        let Some(v) = txt.trim().parse::<f64>().ok().filter(|v| v.is_finite()) else {
             self.editor_note = format!("not a number: {txt:?}");
             return;
         };
@@ -1030,8 +1091,8 @@ impl RtApp {
         let mut value = None;
         if matches!(op, "set" | "add" | "multiply") {
             match self.op_value.trim().parse::<f64>() {
-                Ok(v) => value = Some(v),
-                Err(_) => {
+                Ok(v) if v.is_finite() => value = Some(v),
+                _ => {
                     self.editor_note = format!(
                         "'{op}' needs a number in the value field (got {:?})",
                         self.op_value

@@ -400,7 +400,7 @@ impl RtApp {
         let rs = rom.as_ref()?;
         rs.store.roms[rs.rom_def_idx].tables.iter().position(|t| {
             t.name.trim() == table.name
-                && t.complete()
+                && t.supports_ram()
                 && t.fits(&rs.doc)
                 && t.addr.map(|a| (rs.doc.origin + a) & 0x00FF_FFFF) == Some(table.rom_addr)
                 && t.sizex * t.sizey * t.st.size() == table.num_bytes

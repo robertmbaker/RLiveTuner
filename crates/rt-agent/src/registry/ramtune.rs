@@ -69,6 +69,9 @@ pub(super) fn ramtune_load_table(s: &Session, args: &Value) -> Result<Value, Str
                 t.name.trim()
             ));
         }
+        if !t.supports_ram() {
+            return Err("RAM tuning requires an ECU lookup axis".into());
+        }
         let (ecu_addr, len) = ecu_cell_addr(rs, t)?;
         let bytes = rs
             .doc
@@ -95,7 +98,7 @@ pub(super) fn ramtune_load_table(s: &Session, args: &Value) -> Result<Value, Str
 
 /// Run a loaded table from RAM, or go back to its ROM copy.
 pub(super) fn ramtune_run(s: &Session, args: &Value, on: bool) -> Result<Value, String> {
-    let (tname, ecu_addr) = resolve_table_addr(s, args)?;
+    let (tname, ecu_addr) = resolve_table_addr(s, args, on)?;
     s.command(WorkerCommand::RamTuneActivate {
         rom_addr: ecu_addr,
         on,
@@ -107,7 +110,7 @@ pub(super) fn ramtune_run(s: &Session, args: &Value, on: bool) -> Result<Value, 
 }
 
 pub(super) fn ramtune_release(s: &Session, args: &Value) -> Result<Value, String> {
-    let (name, ecu_addr) = resolve_table_addr(s, args)?;
+    let (name, ecu_addr) = resolve_table_addr(s, args, false)?;
     s.command(WorkerCommand::RamTuneAllocate {
         rom_addr: ecu_addr,
         on: false,
@@ -191,7 +194,7 @@ pub(super) fn commit_live_tune_to_rom(s: &Session, args: &Value) -> Result<Value
         };
         let td = rs.store.roms[rs.rom_def_idx].tables.iter().find(|td| {
             td.addr.is_some()
-                && td.complete()
+                && td.supports_ram()
                 && td.fits(&rs.doc)
                 && ((rs.doc.origin + td.addr.unwrap()) & 0x00FF_FFFF) == st.rom_addr
                 && td.sizex * td.sizey * td.st.size() == live.len()
@@ -263,7 +266,7 @@ pub(crate) fn allocated_table<'a>(
 pub(super) fn copy_ram_table_to_rom(s: &Session, args: &Value) -> Result<Value, String> {
     let want_pull = args["pull"].as_bool().unwrap_or(true);
     let wait_ms = args["wait_ms"].as_u64().unwrap_or(3000);
-    let (tname, ecu_addr) = resolve_table_addr(s, args)?;
+    let (tname, ecu_addr) = resolve_table_addr(s, args, true)?;
     let rt = ram_snapshot_for_rom(s, want_pull, wait_ms)?;
     let entry = allocated_table(&rt, ecu_addr, &tname)?;
     let live = entry
@@ -318,7 +321,7 @@ fn tables_in_ram(rs: &RomState, snap: &RamTuneSnapshot) -> Vec<(String, u32, Vec
     let mut matched = HashSet::new();
     let mut out = Vec::new();
     for t in &rs.store.roms[rs.rom_def_idx].tables {
-        let Some(addr) = t.addr.filter(|_| t.complete() && t.fits(&rs.doc)) else {
+        let Some(addr) = t.addr.filter(|_| t.supports_ram() && t.fits(&rs.doc)) else {
             continue;
         };
         let ecu_addr = (rs.doc.origin + addr) & 0x00FF_FFFF;
@@ -517,11 +520,18 @@ fn required_ram_refresh_never_uses_a_cached_snapshot() {
 }
 
 /// Look up the opened ROM's table for a ramtune_* tool call.
-fn resolve_table_addr(s: &Session, args: &Value) -> Result<(String, u32), String> {
+fn resolve_table_addr(
+    s: &Session,
+    args: &Value,
+    require_lookup: bool,
+) -> Result<(String, u32), String> {
     let g = s.rom.lock().unwrap();
     let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
     let ti = rom_table(rs, args)?;
     let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
+    if require_lookup && !t.supports_ram() {
+        return Err("RAM tuning requires an ECU lookup axis".into());
+    }
     let (ecu_addr, _) = ecu_cell_addr(rs, t)?;
     Ok((t.name.trim().to_string(), ecu_addr))
 }

@@ -468,3 +468,31 @@ fn a_partial_table_name_is_refused_with_suggestions() {
     edit("boost target a").unwrap();
     assert_eq!(f.rom_raw()[0], 140);
 }
+
+#[test]
+fn invalid_conversions_leave_the_entire_selection_unchanged() {
+    let f = Fixture::new("invalid");
+    {
+        let mut g = f.s.rom.lock().unwrap();
+        let rs = g.as_mut().unwrap();
+        let t = &mut rs.store.roms[rs.rom_def_idx].tables[0];
+        t.scalings[0].to_byte = "100/x".into();
+        assert!(rs.doc.edit_cell(t, 0, 0, 0., 0).is_err());
+        assert!(rs.doc.edit_cell(t, 0, 0, f64::NAN, 0).is_err());
+        assert!(rs.doc.edit_axis(t, true, 0, f64::INFINITY).is_err());
+        let mut float = t.clone();
+        float.st = rt_core::maps::ST::F32;
+        assert!(rs.doc.edit_cell_raw(&float, 0, 0, 1e100).is_err());
+        assert!(rs.doc.edit_cell(&float, 0, 0, 0., 0).is_err());
+        assert!(rs.doc.edited.is_empty());
+    }
+    // Only the second selected value hits the singularity.
+    assert!(
+        f.edit(
+            "rom",
+            json!({"op":"add","value":-100,"cells":[[0,0],[1,0]]})
+        )
+        .is_err()
+    );
+    assert_eq!(f.rom_raw(), CELLS);
+}

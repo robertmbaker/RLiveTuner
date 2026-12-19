@@ -13,7 +13,17 @@ fn fixture(tag: &str) -> (RtApp, std::path::PathBuf) {
     <table name="Test Surface" type="3D" address="9" scaling="scaled">
         <table name="Load" type="X Axis" elements="2" address="d" scaling="scaled"/>
         <table name="RPM" type="Y Axis" elements="2" address="f" scaling="scaled"/>
-    </table></rom>"#).unwrap();
+    </table>
+    <scaling name="switch" storagetype="bloblist"><data name="Disabled" value="0A14"/><data name="Enabled" value="0008"/></scaling>
+    <scaling name="tiny" storagetype="uint16" toexpr="x/1000000" frexpr="x*1000000"/>
+    <table name="Limits" category="Static" type="2D" address="d" scaling="tiny">
+        <table type="Static Y Axis" elements="2"><data>On Above</data><data>Off Below</data></table>
+    </table>
+    <table name="Switch" category="Static" type="1D" address="9" scaling="switch"/>
+    <table name="Thresholds" category="Static" type="2D" address="d" scaling="tiny">
+        <table type="Static X Axis" elements="2"><data>High</data><data>Low</data></table>
+    </table>
+    </rom>"#).unwrap();
     let s = Session::start(30, None);
     registry::call(
         &s,
@@ -811,5 +821,62 @@ fn a_rom_reader_that_dies_does_not_leave_the_editor_loading() {
     });
     assert!(!app.rom_loading);
     assert!(app.editor_note.contains("stopped"), "{}", app.editor_note);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn static_rows_switches_and_rom_only_controls() {
+    let (mut app, root) = fixture("static");
+    let ctx = Context::default();
+    let draw = |app: &mut RtApp, ti| {
+        let gd = app.grid_snapshot(ti).unwrap();
+        labels(&paint(&ctx, egui::vec2(1360., 960.), vec![], |ui| {
+            app.map_grid(ui, &gd)
+        }))
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect::<Vec<_>>()
+    };
+    for ti in [0, 2, 3] {
+        let _ = draw(&mut app, ti);
+        let labels = draw(&mut app, ti);
+        assert!(labels.iter().any(|s| s == "ROM only"), "{labels:?}");
+        assert!(!labels.iter().any(|s| s == "Load to RAM"));
+        if ti == 2 {
+            for name in ["On Above", "Off Below"] {
+                assert!(labels.iter().any(|s| s == name), "{labels:?}");
+            }
+        }
+        if ti == 3 {
+            assert!(labels.iter().any(|s| s == "Disabled"), "{labels:?}");
+        }
+        let name = app.grid_snapshot(ti).unwrap().name;
+        for tool in ["ramtune_load_table", "ramtune_enable"] {
+            assert!(registry::call(&app.session, tool, &json!({"name":name}), "ui").is_err());
+        }
+    }
+    let limits = registry::call(
+        &app.session,
+        "get_rom_table",
+        &json!({"name":"Limits"}),
+        "ui",
+    )
+    .unwrap();
+    assert_eq!(limits["cells"], json!([[0.000258], [0.000772]]));
+    assert_eq!(limits["y_labels"], json!(["On Above", "Off Below"]));
+    let horizontal = app.grid_snapshot(4).unwrap();
+    assert_eq!(horizontal.x_txt, ["High", "Low"]);
+    assert_eq!((horizontal.sizex, horizontal.sizey), (2, 1));
+    let switch = app.grid_snapshot(3).unwrap();
+    app.commit_cell(&switch, 0, 0, "1");
+    assert_eq!(app.grid_snapshot(3).unwrap().cell_eng, [0x0a14 as f64]);
+    app.commit_cell(&switch, 0, 0, "8");
+    {
+        let mut g = app.session.rom.lock().unwrap();
+        let doc = &mut g.as_mut().unwrap().doc;
+        assert_eq!(doc.get(9, 3).unwrap(), &[0, 8, 30]);
+        doc.set_bytes(13, &[1, 2, 3, 5]).unwrap();
+    }
+    assert_eq!(app.grid_snapshot(2).unwrap().cell_edited, [false, true]);
     std::fs::remove_dir_all(root).unwrap();
 }

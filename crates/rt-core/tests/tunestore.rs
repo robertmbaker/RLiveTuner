@@ -236,6 +236,22 @@ fn a_damaged_list_is_never_replaced() {
         let count = |d: &str| fs::read_dir(dir.join(d)).unwrap().count();
         (count("roms"), count("logs"))
     };
+    // Both lists remain readable, but atomic replacement is denied.
+    for name in ["tunes.json", "logs.json"] {
+        let path = dir.join(name);
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut protected = original.clone();
+        protected.set_readonly(true);
+        fs::set_permissions(&path, protected).unwrap();
+        if name == "tunes.json" {
+            assert!(store.delete_tune(&v.id, &tune.id).is_err());
+            assert!(store.tune_path(&v.id, &tune).exists());
+        } else {
+            assert!(store.delete_log(&v.id, &log.id).is_err());
+            assert!(store.log_path(&v.id, &log).exists());
+        }
+        fs::set_permissions(&path, original).unwrap();
+    }
     for name in ["tunes.json", "logs.json"] {
         let path = dir.join(name);
         let half = fs::read(&path).unwrap()[..20].to_vec();

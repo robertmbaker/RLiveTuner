@@ -6,7 +6,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 
 use serde_json::{Value, json};
@@ -30,8 +30,6 @@ pub fn spawn(session: Arc<Session>, alive_ext: Arc<AtomicBool>) -> (u16, JoinHan
     let alive = alive_ext; // owned by Session; Drop clears it, then self-connects
     let alive_t = alive.clone();
     th("rt-mcp", move || {
-        let conns: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
-        let last = std::time::Instant::now();
         loop {
             if !alive_t.load(Ordering::Relaxed) {
                 break;
@@ -50,13 +48,7 @@ pub fn spawn(session: Arc<Session>, alive_ext: Arc<AtomicBool>) -> (u16, JoinHan
             }
             let s = session.clone();
             let a = alive_t.clone();
-            let h = th("rt-mcp-conn", move || handle_conn(sock, &s, &a));
-            let mut c = conns.lock().unwrap();
-            c.retain(|j| !j.is_finished());
-            if let Some(h) = h {
-                c.push(h);
-            }
-            let _ = last;
+            th("rt-mcp-conn", move || handle_conn(sock, &s, &a));
         }
     })
     .map(|h| (port, h))
@@ -150,7 +142,7 @@ pub fn dispatch(req: &Value, s: &Session) -> Option<Value> {
         "notifications/initialized" => Ok(serde_json::Value::Null), // notification, no reply
         other => Err(format!("method not found: {other}")),
     };
-    if !is_request && result.is_ok() {
+    if !is_request {
         return None;
     }
     Some(match result {

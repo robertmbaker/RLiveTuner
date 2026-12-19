@@ -405,11 +405,7 @@ pub fn transmit_budget_us(timeout_ms: u32) -> u64 {
 pub struct AtEngine<T: OpenportTransport> {
     t: T,
     buf: VecDeque<u8>,
-    rx: VecDeque<OpenportMsg>, // received OpenportMsg queue
-    #[cfg(test)]
-    selector_capture: bool,
-    #[cfg(test)]
-    selector_capture_dropped: u64,
+    rx: VecDeque<OpenportMsg>,  // received OpenportMsg queue
     last_reply: Option<String>, // most recent ASCII reply line
     seq: u32,
     version: Option<String>,
@@ -421,10 +417,6 @@ impl<T: OpenportTransport> AtEngine<T> {
             t: transport,
             buf: VecDeque::new(),
             rx: VecDeque::new(),
-            #[cfg(test)]
-            selector_capture: false,
-            #[cfg(test)]
-            selector_capture_dropped: 0,
             last_reply: None,
             seq: 0,
             version: None,
@@ -539,24 +531,6 @@ impl<T: OpenportTransport> AtEngine<T> {
             let rx_status = rec[0];
             let timestamp_us = u32::from_be_bytes([rec[1], rec[2], rec[3], rec[4]]);
             let can_id = u32::from_be_bytes([rec[5], rec[6], rec[7], rec[8]]);
-            #[cfg(test)]
-            if self.selector_capture {
-                use rt_core::dynamic_push_v2::{DATA_ID, REQUEST_ID};
-                if third == b'5' && matches!(can_id, REQUEST_ID | DATA_ID) {
-                    if self.rx.len() < 512 {
-                        self.rx.push_back(OpenportMsg {
-                            proto: proto::CAN,
-                            rx_status,
-                            timestamp_us,
-                            can_id,
-                            data: rec[9..].to_vec(),
-                        });
-                    } else {
-                        self.selector_capture_dropped += 1;
-                    }
-                }
-                return true;
-            }
             if rx_status & 0x30 != 0 {
                 // 0x10 transmit indication / 0x20 loopback echo (bisak
                 // PROTOCOL.md sec 7.2 + 7.7): the cable talking about OUR
@@ -1571,11 +1545,6 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-
-    mod selector_probe {
-        use super::*;
-        include!("selector_bench.rs");
-    }
 
     /// Scripted OpenPort 2.0 cable simulator — a port of PyRRhic's
     /// `pyrrhic/tests/comms/phy/openport_sim.py::FakeOpenPort`, modelling

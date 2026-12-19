@@ -226,6 +226,13 @@ fn ram_snapshot_via_mcp_uses_live_mock_and_respects_policy() {
 #[test]
 fn mcp_dispatch_notifications_are_silent() {
     let s = mock_hub();
+    let mut unknown = json!({"jsonrpc":"2.0","method":"notifications/future"});
+    assert!(mcp::dispatch(&unknown, &s).is_none());
+    unknown["id"] = json!(7);
+    assert_eq!(
+        mcp::dispatch(&unknown, &s).unwrap()["error"]["code"],
+        -32601
+    );
     assert!(
         mcp::dispatch(
             &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),

@@ -572,12 +572,18 @@ impl Store {
     }
 
     pub fn delete_tune(&self, vid: &str, rev_id: &str) -> Result<()> {
-        let all = self.list_tunes(vid)?;
-        if let Some(rev) = all.iter().find(|t| t.id == rev_id) {
-            let _ = fs::remove_file(self.vdir(vid).join(&rev.file));
+        let mut all = self.list_tunes(vid)?;
+        let Some(index) = all.iter().position(|item| item.id == rev_id) else {
+            return Ok(());
+        };
+        let removed = all.remove(index);
+        write_json(&self.tune_file(vid), &all)?;
+        if let Err(e) = fs::remove_file(self.vdir(vid).join(removed.file))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
         }
-        let kept: Vec<TuneRev> = all.into_iter().filter(|t| t.id != rev_id).collect();
-        write_json(&self.tune_file(vid), &kept)
+        Ok(())
     }
 
     pub fn tune_path(&self, vid: &str, rev: &TuneRev) -> PathBuf {
@@ -653,12 +659,18 @@ impl Store {
     }
 
     pub fn delete_log(&self, vid: &str, log_id: &str) -> Result<()> {
-        let all = self.list_logs(vid)?;
-        if let Some(l) = all.iter().find(|x| x.id == log_id) {
-            let _ = fs::remove_file(self.vdir(vid).join(&l.file));
+        let mut all = self.list_logs(vid)?;
+        let Some(index) = all.iter().position(|item| item.id == log_id) else {
+            return Ok(());
+        };
+        let removed = all.remove(index);
+        write_json(&self.log_file(vid), &all)?;
+        if let Err(e) = fs::remove_file(self.vdir(vid).join(removed.file))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
         }
-        let kept: Vec<LogEntry> = all.into_iter().filter(|x| x.id != log_id).collect();
-        write_json(&self.log_file(vid), &kept)
+        Ok(())
     }
 
     pub fn log_path(&self, vid: &str, entry: &LogEntry) -> PathBuf {

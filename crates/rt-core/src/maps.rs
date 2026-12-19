@@ -85,6 +85,15 @@ impl ST {
         }
     }
 
+    fn validate(self, raw: f64) -> Result<()> {
+        if !raw.is_finite() || (self == ST::F32 && !(raw as f32).is_finite()) {
+            return Err(Error::Parse(
+                "value must be finite and fit in storage".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Integers round to nearest and stop at the storage type's limits.
     pub fn encode(self, v: f64, e: Endian) -> Vec<u8> {
         let (lo, hi) = match self {
@@ -540,7 +549,8 @@ pub enum Kind {
 pub struct Scaling {
     pub name: String,
     pub units: String,
-    pub expr: String,    // raw -> engineering
+    pub expr: String, // raw -> engineering
+    pub choices: Option<Vec<(String, u32)>>,
     pub to_byte: String, // engineering -> raw
 }
 
@@ -550,6 +560,7 @@ impl Scaling {
             name: name.into(),
             units: String::new(),
             expr: "x".into(),
+            choices: None,
             to_byte: "x".into(),
         }
     }
@@ -577,12 +588,35 @@ pub struct TableDef {
     pub scalings: Vec<Scaling>, // index 0 is the default unit system
     pub x: Option<AxisDef>,
     pub y: Option<AxisDef>,
+    /// Definition-only labels occupy no ROM bytes.
+    pub static_x: Vec<String>,
+    pub static_y: Vec<String>,
     pub desc: String,
 }
 
 impl TableDef {
+    /// MerpMod redirects axis lookups. Static labels have no ECU lookup.
+    pub fn supports_ram(&self) -> bool {
+        self.complete()
+            && (self.x.is_some() || self.y.is_some())
+            && self.scaling(0).choices.is_none()
+    }
+
+    pub fn validate_raw(&self, raw: f64) -> Result<()> {
+        self.st.validate(raw)?;
+        if let Some(choices) = &self.scaling(0).choices
+            && !choices.iter().any(|(_, value)| raw == f64::from(*value))
+        {
+            return Err(Error::Parse("select a defined switch state".into()));
+        }
+        Ok(())
+    }
+
     /// editable once format and all addresses are known
     pub fn complete(&self) -> bool {
+        if self.scaling(0).choices.as_ref().is_some_and(Vec::is_empty) {
+            return false;
+        }
         if self.addr.is_none() || self.sizex == 0 || self.sizey == 0 {
             return false;
         }
@@ -634,6 +668,7 @@ static STANDARD: Scaling = Scaling {
     name: String::new(),
     units: String::new(),
     expr: String::new(),
+    choices: None,
     to_byte: String::new(),
 };
 
@@ -1231,12 +1266,28 @@ fn keep_most_complete(roms: Vec<RomDef>) -> Vec<RomDef> {
 /// Fill in what the merged definitions leave out: the scaling, the dimensions
 /// of scalars and lists, and the axis addresses.
 fn finish_table(t: &mut TableDef) {
+    if t.scaling(0).choices.is_some() {
+        t.endian = Endian::Big;
+    }
     if t.scalings.is_empty() {
         t.scalings.push(Scaling::passthrough("Default"));
     }
     // RomRaider 2D tables carry only sizex; treat them as one row
     if t.kind == Kind::D2 && t.sizey == 0 {
         t.sizey = 1;
+    }
+    if !t.static_x.is_empty() || !t.static_y.is_empty() {
+        t.sizex = if t.static_x.is_empty() {
+            t.sizex.max(1)
+        } else {
+            t.static_x.len()
+        };
+        t.sizey = if t.static_y.is_empty() {
+            t.sizey.max(1)
+        } else {
+            t.static_y.len()
+        };
+        t.kind = Kind::D2;
     }
     let declared_axis = t.x.is_some() || t.y.is_some();
     // 1D scalar with no axis nodes and no elements: single value.
@@ -1309,7 +1360,38 @@ fn registry_scaling(c: &Node) -> Option<((String, Scaling), Option<ST>)> {
     let name = c.attr("name")?;
     // ECUFlash defs spell the conversions toexpr (raw->eng) / frexpr
     // (eng->raw); RomRaider inline scalings use expression / to_byte
+    let mut st = c.attr("storagetype").and_then(ST::parse);
+    let choices = if c
+        .attr("storagetype")
+        .is_some_and(|v| v.eq_ignore_ascii_case("bloblist"))
+    {
+        // Blob values are literal byte strings, independent of numeric endianness.
+        let mut choices = Vec::new();
+        for data in c.children.iter().filter(|d| d.name == "data") {
+            let hex = data.attr("value").unwrap_or("").trim();
+            let width = match hex.len() {
+                2 => Some(ST::U8),
+                4 => Some(ST::U16),
+                8 => Some(ST::U32),
+                _ => None,
+            };
+            let Ok(value) = u32::from_str_radix(hex, 16) else {
+                choices.clear();
+                break;
+            };
+            if width.is_none() || (st.is_some() && st != width) {
+                choices.clear();
+                break;
+            }
+            st = width;
+            choices.push((data.attr("name").unwrap_or(hex).to_owned(), value));
+        }
+        Some(choices)
+    } else {
+        None
+    };
     let sc = Scaling {
+        choices,
         name: name.to_string(),
         units: c.attr("units").unwrap_or("").to_string(),
         expr: c
@@ -1323,10 +1405,7 @@ fn registry_scaling(c: &Node) -> Option<((String, Scaling), Option<ST>)> {
             .unwrap_or("x")
             .to_string(),
     };
-    Some((
-        (name.to_string(), sc),
-        c.attr("storagetype").and_then(ST::parse),
-    ))
+    Some(((name.to_string(), sc), st))
 }
 
 fn apply_registry(node: &Node, store: &mut Merge) {
@@ -1387,6 +1466,8 @@ impl Merge {
             scalings: Vec::new(),
             x: None,
             y: None,
+            static_x: Vec::new(),
+            static_y: Vec::new(),
             desc: String::new(),
         });
         let i = self.map.len() - 1;
@@ -1593,7 +1674,14 @@ fn apply_table_attrs(node: &Node, t: &mut TableDef, registry: &ScalingRegistry) 
         .filter(|s| !s.is_empty() && *s != "ChecksumFix")
         .and_then(|s| registry.get(s));
     let own_st = node.attr("storagetype").and_then(ST::parse);
-    if let Some(st) = own_st.or(named.and_then(|(_, st)| *st)) {
+    // A byte-string switch must always use the full width of its defined states.
+    if let Some((sc, Some(st))) = named
+        && sc.choices.is_some()
+    {
+        t.st = *st;
+    } else if let Some(st) = own_st.or(named.and_then(|(_, st)| *st))
+        && t.scaling(0).choices.is_none()
+    {
         t.st = st;
     }
     if let Some(e) = node.attr("endian") {
@@ -1627,13 +1715,36 @@ fn apply_table_attrs(node: &Node, t: &mut TableDef, registry: &ScalingRegistry) 
 
 /// Apply an axis node: a `<table>` inside a `<table>`.
 fn apply_axis(node: &Node, t: &mut TableDef, registry: &ScalingRegistry) {
+    let ty = node.attr("type").unwrap_or("");
+    if ty.eq_ignore_ascii_case("Static X Axis") || ty.eq_ignore_ascii_case("Static Y Axis") {
+        let (slot, labels) = if ty.eq_ignore_ascii_case("Static X Axis") {
+            (&mut t.x, &mut t.static_x)
+        } else {
+            (&mut t.y, &mut t.static_y)
+        };
+        *slot = None;
+        let data: Vec<_> = node
+            .children
+            .iter()
+            .filter(|d| d.name == "data")
+            .map(|d| d.text.trim().to_owned())
+            .collect();
+        if !data.is_empty() {
+            *labels = data;
+        }
+        if let Some(n) = node.attr("elements").and_then(|v| v.parse::<u16>().ok()) {
+            labels.resize(usize::from(n), String::new());
+        }
+        return;
+    }
     let Some(axis) = axis_of(node, t) else {
         return;
     };
-    let (slot, size, letter) = match axis {
-        Axis::X => (&mut t.x, &mut t.sizex, "X"),
-        Axis::Y => (&mut t.y, &mut t.sizey, "Y"),
+    let (slot, size, letter, labels) = match axis {
+        Axis::X => (&mut t.x, &mut t.sizex, "X", &mut t.static_x),
+        Axis::Y => (&mut t.y, &mut t.sizey, "Y", &mut t.static_y),
     };
+    labels.clear();
     let ax = slot.get_or_insert_with(|| AxisDef {
         name: match node.attr("name") {
             Some(n) if !n.is_empty() => n.to_string(),
@@ -1723,6 +1834,7 @@ fn inline_scaling(node: &Node, default_name: &str) -> Scaling {
         name: node.attr("name").unwrap_or(default_name).to_string(),
         units: node.attr("units").unwrap_or("").to_string(),
         expr: node.attr("expression").unwrap_or("x").to_string(),
+        choices: None,
         to_byte: node.attr("to_byte").unwrap_or("x").to_string(),
     }
 }
@@ -1798,13 +1910,11 @@ impl RomDoc {
         eng: f64,
         scaling_idx: usize,
     ) -> Result<()> {
+        if !eng.is_finite() {
+            return Err(Error::Parse("enter a finite number".into()));
+        }
         let raw = eval_formula(&def.scaling(scaling_idx).to_byte, eng)?;
-        self.write_raw(
-            def.addr.unwrap() + (row * def.sizex + col) as u32 * def.st.size() as u32,
-            def.st,
-            def.endian,
-            raw,
-        )
+        self.edit_cell_raw(def, row, col, raw)
     }
 
     /// Raw-value variant of `edit_cell`: writes the raw number directly
@@ -1827,6 +1937,7 @@ impl RomDoc {
             )));
         }
         let off = a + (row * def.sizex + col) as u32 * def.st.size() as u32;
+        def.validate_raw(raw)?;
         self.write_raw(off, def.st, def.endian, raw)
     }
 
@@ -1846,11 +1957,15 @@ impl RomDoc {
                 "{axis}-axis index {idx} outside 0..{len}"
             )));
         }
+        if !eng.is_finite() {
+            return Err(Error::Parse("enter a finite number".into()));
+        }
         let raw = eval_formula(&ax.scaling.to_byte, eng)?;
         self.write_raw(a + idx as u32 * ax.st.size() as u32, ax.st, ax.endian, raw)
     }
 
     fn write_raw(&mut self, off: u32, st: ST, endian: Endian, raw: f64) -> Result<()> {
+        st.validate(raw)?;
         let bytes = st.encode(raw, endian);
         if !self.put(off, &bytes) {
             return Err(Error::Parse(format!("write at {off:#x} outside image")));
@@ -1975,9 +2090,11 @@ impl RomDoc {
 
     pub fn cell_edited(&self, def: &TableDef, row: usize, col: usize) -> bool {
         match def.addr {
-            Some(a) => self
-                .edited
-                .contains(&(a + (row * def.sizex + col) as u32 * def.st.size() as u32)),
+            Some(a) => {
+                let width = def.st.size() as u32;
+                let start = a + (row * def.sizex + col) as u32 * width;
+                (0..width).any(|i| self.edited.contains(&(start + i)))
+            }
             None => false,
         }
     }
