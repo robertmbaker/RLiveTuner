@@ -28,6 +28,8 @@ struct Lease {
 
 pub(crate) struct DynamicPushV2 {
     pub status: DynamicPushV2Status,
+    /// Catalog of the ECU that last beaconed; control frames echo its key.
+    catalog: wire::CatalogId,
     layout: Layout,
     cols: [Option<(usize, Binding)>; wire::MAX_IDS],
     held: [Option<(Instant, f64)>; wire::MAX_IDS],
@@ -46,6 +48,7 @@ impl Default for DynamicPushV2 {
     fn default() -> Self {
         Self {
             status: DynamicPushV2Status::default(),
+            catalog: wire::CatalogId::default(),
             layout: Layout::default(),
             cols: [None; wire::MAX_IDS],
             held: [None; wire::MAX_IDS],
@@ -149,7 +152,7 @@ impl DynamicPushV2 {
                     .upload_started
                     .is_some_and(|t| now.duration_since(t) >= UPLOAD_TIMEOUT);
             if !desired || self.release || no_confirmation || upload_timeout {
-                let result = client.send_push_v2(wire::control(wire::RELEASE, lease.token));
+                let result = client.send_push_v2(wire::control_in(self.catalog, wire::RELEASE, lease.token));
                 if no_confirmation {
                     self.status.diagnostics.last_confirmation_timeout =
                         self.status.diagnostics.latest_attempt.clone();
@@ -192,7 +195,7 @@ impl DynamicPushV2 {
                 if step == 5 {
                     lease.commit_sent = Some(dispatched);
                 }
-                let result = client.send_push_v2(self.layout.request(lease.token, step));
+                let result = client.send_push_v2(self.layout.request_in(self.catalog, lease.token, step));
                 lease.tx = Instant::now(); // pace from adapter acknowledgement, not dispatch
                 self.note_upload_result(result.is_ok(), step, dispatched, lease.tx);
                 lease.next_step += 1;
@@ -207,7 +210,7 @@ impl DynamicPushV2 {
                     self.release = true;
                 }
             } else if self.last_valid.is_some() && now.duration_since(lease.tx) >= RENEW {
-                if let Err(e) = client.send_push_v2(wire::control(wire::RENEW, lease.token)) {
+                if let Err(e) = client.send_push_v2(wire::control_in(self.catalog, wire::RENEW, lease.token)) {
                     self.record_error(format!("RENEW transmit: {e}"));
                 }
                 lease.tx = Instant::now();
@@ -231,7 +234,7 @@ impl DynamicPushV2 {
         });
         let dispatched = Instant::now();
         self.upload_started = Some(dispatched);
-        let result = client.send_push_v2(self.layout.request(token, 0));
+        let result = client.send_push_v2(self.layout.request_in(self.catalog, token, 0));
         let completed = Instant::now();
         self.note_upload_result(result.is_ok(), 0, dispatched, completed);
         self.lease = Some(Lease {
@@ -387,8 +390,13 @@ impl DynamicPushV2 {
         use wire::SharedDataKind::*;
         let kind = wire::classify_shared_data(frame);
         match kind {
-            V2Idle { catalog_matches } => {
-                self.idle_beacon(catalog_matches, tr);
+            V2Idle { catalog } => {
+                // The beacon names the ECU's catalog; adopt it before any
+                // control frame goes out, and flag unknown keys as mismatch.
+                if let Some(c) = catalog {
+                    self.catalog = c;
+                }
+                self.idle_beacon(catalog.is_some(), tr);
                 return None;
             }
             V1Idle | V1Sample => {

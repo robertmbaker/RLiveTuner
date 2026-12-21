@@ -69,3 +69,30 @@ fn exact_catalog_and_known_cross_language_frames() {
         Some([Some((1, 100)), None, None])
     );
 }
+
+#[test]
+#[ignore = "set PUSH_V2_A2UI001L_LOGGER_XML to the MerpMod A2UI001L logger XML"]
+fn installed_a2ui001l_merpmod_logger_catalog_coverage_private_files() {
+    let Some(path) = std::env::var_os("PUSH_V2_A2UI001L_LOGGER_XML") else {
+        panic!("set PUSH_V2_A2UI001L_LOGGER_XML to the MerpMod A2UI001L logger XML");
+    };
+    let defs = rt_core::loggerdef::LoggerDef::load(std::path::Path::new(&path)).unwrap();
+    let set = defs.param_set_for_ecu("4B12785207", &rt_core::defs::builtin_param_set());
+    let mut matched: Vec<_> = set
+        .params
+        .iter()
+        .filter_map(|p| {
+            v2::binding(&p.def).map(|b| (b.id, p.def.name.as_str(), p.def.unit.as_str()))
+        })
+        .collect();
+    matched.sort_unstable();
+    eprintln!(
+        "{}/{} ordinary parameters match: {matched:?}",
+        matched.len(),
+        set.params.len()
+    );
+    assert_eq!(
+        matched.iter().map(|x| x.0).collect::<Vec<_>>(),
+        (1..=60).collect::<Vec<_>>()
+    );
+}

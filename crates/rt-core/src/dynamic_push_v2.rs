@@ -1,4 +1,5 @@
-//! A2TB000N wire compatibility. The channel catalog is built in.
+//! Push-v2 wire compatibility. Channel catalogs are built in, one per
+//! target; the ECU's idle beacon identifies which catalog it carries.
 use crate::params::ParamDef;
 
 // The firmware advertises this fixed protocol revision.
@@ -6,6 +7,47 @@ const KEY: [u8; 4] = 0x5FAB1BD5u32.to_be_bytes();
 /// One row per firmware signal, in ID order. The first four rows also name
 /// the matching `builtin_param_set` parameters. It must match the firmware.
 const CATALOG: &str = include_str!("push_v2_a2tb000n.tsv");
+
+/// Per-target channel catalog. The firmware embeds its catalog key in the
+/// idle beacon and requires every control frame to echo it back; A2TB000N
+/// remains the default for existing builds and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+pub enum CatalogId {
+    #[default]
+    A2Tb000n,
+    A2Ui001L,
+}
+
+/// CRC-32 of the embedded A2UI001L catalog text; mirrors the firmware's
+/// tools/generate_push_v2.py output (PUSH_V2_CATALOG_KEY). The in-file
+/// drift test pins this constant to the include_str! bytes.
+const A2UI_KEY: [u8; 4] = 0xF876749Eu32.to_be_bytes();
+const A2UI_CATALOG: &str = include_str!("push_v2_a2ui001l.tsv");
+
+impl CatalogId {
+    pub fn key(self) -> [u8; 4] {
+        match self {
+            Self::A2Tb000n => KEY,
+            Self::A2Ui001L => A2UI_KEY,
+        }
+    }
+    pub fn capability(self) -> [u8; 8] {
+        let k = self.key();
+        [0xD3, b'R', b'L', 0x82, k[0], k[1], k[2], k[3]]
+    }
+    fn catalog(self) -> &'static str {
+        match self {
+            Self::A2Tb000n => CATALOG,
+            Self::A2Ui001L => A2UI_CATALOG,
+        }
+    }
+    /// The ECU idle beacon names its catalog by key; unknown keys match none.
+    pub fn known(data: &[u8]) -> Option<Self> {
+        [Self::A2Tb000n, Self::A2Ui001L]
+            .into_iter()
+            .find(|c| data == &c.capability())
+    }
+}
 
 fn conversion_matches(def: &ParamDef, gain: f64, offset: f64) -> bool {
     [0.0, 1.0, 17.0, 100.0, 251.0]
@@ -41,12 +83,24 @@ impl Binding {
 
 /// Match the ordinary logger's name, unit, address and data type. A different
 /// conversion/unit definition is Poll, not an alias with silently wrong units.
+/// Tries every known catalog; a def can only match rows whose address equals
+/// its own, so cross-target confusion is impossible except for protocol-level
+/// rows (identical name/unit/address in both catalogs by construction).
 pub fn binding(def: &ParamDef) -> Option<Binding> {
+    binding_in(CATALOG, def).or_else(|| binding_in(A2UI_CATALOG, def))
+}
+
+/// Match against one target's catalog only.
+pub fn binding_for(catalog: CatalogId, def: &ParamDef) -> Option<Binding> {
+    binding_in(catalog.catalog(), def)
+}
+
+fn binding_in(tsv: &str, def: &ParamDef) -> Option<Binding> {
     if def.virtual_src {
         return None;
     }
     let dtype = format!("{:?}", def.dtype);
-    for line in CATALOG.lines().skip(1) {
+    for line in tsv.lines().skip(1) {
         let c: Vec<_> = line.split('\t').collect();
         for (base, addr) in [(3, 11), (7, 13)] {
             if def.name == c[base]
@@ -88,7 +142,13 @@ pub const RENEW: u8 = 0xD9;
 pub const RELEASE: u8 = 0xDA;
 
 pub fn control(op: u8, token: u8) -> [u8; 8] {
-    [op, token, 0, 0, KEY[0], KEY[1], KEY[2], KEY[3]]
+    control_in(CatalogId::default(), op, token)
+}
+
+/// Control frames must echo the catalog key of the ECU they came from.
+pub fn control_in(catalog: CatalogId, op: u8, token: u8) -> [u8; 8] {
+    let k = catalog.key();
+    [op, token, 0, 0, k[0], k[1], k[2], k[3]]
 }
 
 fn layout_crc(bytes: &[u8; 16]) -> [u8; 4] {
@@ -123,12 +183,17 @@ impl Layout {
         (64 - (self.fast | self.slow).leading_zeros()) as usize <= 60
     }
     pub fn request(self, token: u8, step: u8) -> [u8; 8] {
+        self.request_in(CatalogId::default(), token, step)
+    }
+    /// BEGIN/CHUNK/COMMIT frames echo the active catalog's key (BEGIN only;
+    /// CHUNK carries layout bytes, COMMIT a layout CRC — neither embeds it).
+    pub fn request_in(self, catalog: CatalogId, token: u8, step: u8) -> [u8; 8] {
         assert!(token < MAX_GENERATIONS && step < 6 && !self.is_empty());
         let mut bytes = [0; 16];
         bytes[..8].copy_from_slice(&self.fast.to_le_bytes());
         bytes[8..].copy_from_slice(&self.slow.to_le_bytes());
         match step {
-            0 => control(BEGIN, token),
+            0 => control_in(catalog, BEGIN, token),
             5 => {
                 let [a, b, c, d] = layout_crc(&bytes);
                 [COMMIT, token, 0, 0, a, b, c, d]
@@ -183,7 +248,8 @@ pub struct SampleMetadata {
 pub enum SharedDataKind {
     V1Idle,
     V1Sample,
-    V2Idle { catalog_matches: bool },
+    /// The ECU announced push v2; `None` means its catalog key is unknown.
+    V2Idle { catalog: Option<CatalogId> },
     V2Candidate(SampleMetadata),
     InvalidLength,
     OutsideV2Index,
@@ -200,7 +266,7 @@ pub fn classify_shared_data(data: &[u8]) -> SharedDataKind {
     // Preserve detection of the unsupported compact capability and mismatched catalogs.
     if data.starts_with(&[0xD3, b'R', b'L', 0x82]) || data.starts_with(&[0xD3, b'R', b'L', 2]) {
         return SharedDataKind::V2Idle {
-            catalog_matches: supports(data),
+            catalog: CatalogId::known(data),
         };
     }
     let [hi, lo, a, _, _, b, _, _] = *data else {
@@ -328,5 +394,72 @@ impl Receiver {
         Ok(std::array::from_fn(|i| {
             (ids[i] != 0).then_some((ids[i], raw[i]))
         }))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The embedded catalog text must hash to the pinned wire key, or the
+    /// firmware and host would silently disagree about which ECU this is.
+    #[test]
+    fn catalog_keys_match_embedded_tsv_crc32() {
+        assert_eq!(
+            fingerprint_binary(CATALOG.as_bytes()),
+            u32::from_be_bytes(KEY)
+        );
+        assert_eq!(
+            fingerprint_binary(A2UI_CATALOG.as_bytes()),
+            u32::from_be_bytes(A2UI_KEY)
+        );
+    }
+
+    #[test]
+    fn known_capability_identifies_each_target() {
+        assert_eq!(CatalogId::known(&CAPABILITY), Some(CatalogId::A2Tb000n));
+        let a2ui = CatalogId::A2Ui001L.capability();
+        assert_eq!(CatalogId::known(&a2ui), Some(CatalogId::A2Ui001L));
+        assert_eq!(a2ui, [0xD3, b'R', b'L', 0x82, 0xF8, 0x76, 0x74, 0x9E]);
+        let mut wrong = a2ui;
+        wrong[7] ^= 1;
+        assert_eq!(CatalogId::known(&wrong), None);
+    }
+
+    #[test]
+    fn control_frames_echo_the_active_catalog_key() {
+        assert_eq!(control(BEGIN, 41), control_in(CatalogId::A2Tb000n, BEGIN, 41));
+        assert_eq!(
+            control_in(CatalogId::A2Ui001L, BEGIN, 41),
+            [0xD6, 41, 0, 0, 0xF8, 0x76, 0x74, 0x9E]
+        );
+        let l = Layout::new(0x07, 0x98).unwrap();
+        // COMMIT carries the layout CRC only; identical across catalogs.
+        assert_eq!(
+            l.request_in(CatalogId::A2Ui001L, 41, 5),
+            l.request_in(CatalogId::A2Tb000n, 41, 5)
+        );
+        assert_eq!(
+            l.request_in(CatalogId::A2Ui001L, 41, 0),
+            [0xD6, 41, 0, 0, 0xF8, 0x76, 0x74, 0x9E]
+        );
+    }
+
+    #[test]
+    fn classify_v2_idle_beacons_carry_the_catalog() {
+        assert_eq!(
+            classify_shared_data(&CAPABILITY),
+            SharedDataKind::V2Idle { catalog: Some(CatalogId::A2Tb000n) }
+        );
+        assert_eq!(
+            classify_shared_data(&CatalogId::A2Ui001L.capability()),
+            SharedDataKind::V2Idle { catalog: Some(CatalogId::A2Ui001L) }
+        );
+        // Unsupported compact capability: recognized shape, unknown catalog.
+        assert_eq!(
+            classify_shared_data(&[0xD3, b'R', b'L', 2]),
+            SharedDataKind::V2Idle { catalog: None }
+        );
     }
 }
