@@ -2,7 +2,7 @@
 
 [User guide](README.md) · [Bench wiring and power](bench.md) · [Edit maps](editor.md) · [Troubleshooting](troubleshooting.md)
 
-**Only the 2008 Legacy 2.5 GT Limited bench ECU, ID `52125A5007`, has physical test evidence.** The supported layout is a 1 MiB Denso SH7058 using ISO 15765. Use authorized bench equipment and independent recovery capability. A failed transfer can leave the ECU unable to run. Use a stable power supply and a secure adapter connection. Preserve a verified original image before making changes.
+**This flash workflow covers A2TB000N** (2008 Legacy 2.5 GT Limited, ECU ID `52125A5007`). [A2UI001L also passed bench testing](bench.md#bench-tested-roms). Compatibility with this flash procedure remains unverified for A2UI001L. The supported layout is a 1 MiB Denso SH7058 using ISO 15765. Use authorized bench equipment and independent recovery capability. A failed transfer can leave the ECU unable to run. Use a stable power supply and a secure adapter connection. Preserve a verified original image before making changes.
 
 The screenshots use the RLiveTuner interface with simulated ECU states and a synthetic ROM. The paths, hashes, memory addresses and table values are examples. No ECU was read or programmed to create this guide.
 

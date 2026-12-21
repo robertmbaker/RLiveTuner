@@ -6,6 +6,8 @@
 
 ## 1. What it is
 
+**Bench coverage (2026-12-21).** Two ROMs have passed bench testing, `A2TB000N` (ECU `52125A5007`) and `A2UI001L` (ECU `4B12785207`). See the [application table](docs/guide/bench.md#bench-tested-roms). Feature-specific evidence below applies to the ROM and build named in each test.
+
 RLiveTuner is a Subaru ECU live-logging and live-tuning workstation for
 SH7058-era Denso ECUs (live SSM over CAN), rebuilt from the
 ground up in Rust with **AI as a first-class citizen**:

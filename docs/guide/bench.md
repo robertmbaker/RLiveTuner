@@ -2,7 +2,20 @@
 
 [User guide](README.md) · [First session](start.md) · [Bench tuning workflow](tuning.md)
 
-**RLiveTuner primarily targets CAN bus vehicles.** This guide describes the project's 2008 Subaru Legacy 2.5 GT Limited bench ECU (H4DOTC, Denso SH7058, ECU ID `52125A5007`). The goal is to power the ECU, simulate the ignition switch and read its identity over CAN without a vehicle. [K-Line requires different wiring and software](#what-changes-for-k-line).
+**RLiveTuner primarily targets CAN bus vehicles.**
+
+## Bench-tested ROMs
+
+| ROM ID | ECU ID | USDM Subaru application |
+|---|---|---|
+| `A2TB000N` | `52125A5007` | 2008 Legacy 2.5 GT Limited |
+| `A2UI001L` | `4B12785207` | 2007 Legacy GT spec.B |
+
+Both ROMs have worked on the bench. Check the exact ROM ID before selecting definitions or firmware. Flashing, Push telemetry and live tuning have separate requirements.
+
+## A2TB000N bench setup
+
+The wiring and power instructions below describe the project's 2008 Subaru Legacy 2.5 GT Limited bench ECU (H4DOTC, Denso SH7058, ECU ID `52125A5007`). The goal is to power the ECU, simulate the ignition switch and read its identity over CAN without a vehicle. [K-Line requires different wiring and software](#what-changes-for-k-line).
 
 The bench uses only power, grounds, CAN high and CAN low. There are no sensors, injectors, ignition coils, throttle body or other vehicle modules attached. Missing equipment can produce fault codes and implausible readings. A successful connection establishes communication only.
 

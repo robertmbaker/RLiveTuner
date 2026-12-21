@@ -1,6 +1,6 @@
 # RLiveTuner user guide
 
-RLiveTuner is an early Windows alpha for Subaru ECU logging, diagnostics and calibration. Start with the simulator. The only physical test target so far is a **2008 Subaru Legacy 2.5 GT Limited bench ECU**, ID `52125A5007`. A kernel name, vehicle year or matching connector alone cannot establish compatibility.
+RLiveTuner is an early Windows alpha for Subaru ECU logging, diagnostics and calibration. Start with the simulator. We have bench tested two ROMs, **A2TB000N** and **A2UI001L**. [Match your ROM and ECU IDs](bench.md#bench-tested-roms) before choosing a workflow. A kernel name, vehicle year or matching connector alone cannot establish compatibility.
 
 ## Choose a task
 

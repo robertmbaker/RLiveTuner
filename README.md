@@ -6,7 +6,7 @@ Free, open-source Subaru ECU logging, diagnostics and calibration software for 6
 
 **[Tune Assist](docs/guide/tune-assist.md)** adds nine logging profiles, local analysis of live and recorded data, and optional AI explanations in Logger. Experimental MAF and VE trials require individual approval and a verified MerpMod configuration. Monitoring and rollback have been tested in simulation only.
 
-**Early alpha.** Hardware testing has been limited to a bench ECU from a 2008 Subaru Legacy 2.5 GT Limited. No other vehicle or ECU combination is verified. A successful bench test does not establish roadworthiness or emissions compliance.
+**Early alpha.** We’ve successfully bench tested two Subaru Legacy ROMs, **A2TB000N** and **A2UI001L**. Check the ROM and ECU IDs in the [bench compatibility table](docs/guide/bench.md#bench-tested-roms). A successful bench test does not establish roadworthiness or emissions compliance.
 
 ## [User guide](docs/guide/README.md)
 
@@ -44,9 +44,9 @@ Run `cargo test --locked --workspace -- --test-threads=1` for the default suite.
 
 ## Choose a flash kernel
 
-Open **Diagnostics > Subaru ECU flash kernel**. On the matching Legacy bench ECU, the app prefers the verified local read/write kernel when available and otherwise selects the bundled read kernel. Connecting alone never starts a read or write. A new connection resets the confirmations and rechecks compatibility.
+Open **Diagnostics > Subaru ECU flash kernel**. On the matching A2TB000N bench ECU, the app prefers the verified local read/write kernel when available and otherwise selects the bundled read kernel. Connecting alone never starts a read or write. A new connection resets the confirmations and rechecks compatibility.
 
-While disconnected you can filter the catalog by vehicle example, ECU processor or transport. Model and year are only clues. The Legacy bench ECU uses ISO 15765. The similarly named SH7058 raw CAN kernel did not respond on this ECU.
+While disconnected you can filter the catalog by vehicle example, ECU processor or transport. Model and year are only clues. The A2TB000N bench ECU uses ISO 15765. The similarly named SH7058 raw CAN kernel did not respond on this ECU.
 
 - **Experimental read** uses the included SH7058 ISO 15765 build on the 2008 Legacy 2.5 GT Limited bench profile (ECU ID `52125A5007`) with a compatible adapter. This build is untested on hardware. Its reads cannot authorize writing or automatic restore.
 - **Reference** entries show the seven other bundled Subaru ECU kernels. They cannot be uploaded until the matching transport, memory layout and ECU identity have been validated.
