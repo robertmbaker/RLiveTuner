@@ -1,5 +1,5 @@
 //! Push-v2 wire compatibility. Channel catalogs are built in, one per
-//! target; the ECU's idle beacon identifies which catalog it carries.
+//! firmware variant; the ECU's idle beacon identifies which catalog it carries.
 use crate::params::ParamDef;
 
 // The firmware advertises this fixed protocol revision.
@@ -15,6 +15,7 @@ const CATALOG: &str = include_str!("push_v2_a2tb000n.tsv");
 pub enum CatalogId {
     #[default]
     A2Tb000n,
+    A2Tb000nKnock,
     A2Ui001L,
     Az1G202G,
 }
@@ -28,12 +29,19 @@ const A2UI_CATALOG: &str = include_str!("push_v2_a2ui001l.tsv");
 const STI_KEY: [u8; 4] = 0xF583A24Bu32.to_be_bytes();
 const STI_CATALOG: &str = include_str!("push_v2_az1g202g.tsv");
 
+const KNOCK_KEY: [u8; 4] = 0x3EDD62F0u32.to_be_bytes();
+const KNOCK_CATALOG: &str = concat!(
+    include_str!("push_v2_a2tb000n.tsv"),
+    include_str!("push_v2_a2tb000n_knock.tsv"),
+);
+
 impl CatalogId {
-    const ALL: [Self; 3] = [Self::A2Tb000n, Self::A2Ui001L, Self::Az1G202G];
+    const ALL: [Self; 4] = [Self::A2Tb000n, Self::A2Tb000nKnock, Self::A2Ui001L, Self::Az1G202G];
 
     pub fn key(self) -> [u8; 4] {
         match self {
             Self::A2Tb000n => KEY,
+            Self::A2Tb000nKnock => KNOCK_KEY,
             Self::A2Ui001L => A2UI_KEY,
             Self::Az1G202G => STI_KEY,
         }
@@ -45,6 +53,7 @@ impl CatalogId {
     fn catalog(self) -> &'static str {
         match self {
             Self::A2Tb000n => CATALOG,
+            Self::A2Tb000nKnock => KNOCK_CATALOG,
             Self::A2Ui001L => A2UI_CATALOG,
             Self::Az1G202G => STI_CATALOG,
         }
@@ -412,6 +421,7 @@ mod tests {
     /// firmware and host would silently disagree about which ECU this is.
     #[test]
     fn catalog_keys_match_embedded_tsv_crc32() {
+        assert_eq!(fingerprint_binary(KNOCK_CATALOG.as_bytes()), u32::from_be_bytes(KNOCK_KEY));
         assert_eq!(
             fingerprint_binary(CATALOG.as_bytes()),
             u32::from_be_bytes(KEY)

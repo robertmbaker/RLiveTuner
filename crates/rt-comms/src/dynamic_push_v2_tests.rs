@@ -584,7 +584,9 @@ fn sixty_matched_columns_hold_only_their_own_freshness_and_record_sparse_rows_pr
     let defs = rt_core::loggerdef::LoggerDef::load(std::path::Path::new(&path)).unwrap();
     let mut set = defs.param_set_for_ecu("52125A5007", &builtin_param_set());
     set.params.reverse(); // Actual XML column order is not catalog ID order.
-    let all: Vec<_> = set.params.iter().map(|p| wire::binding(&p.def)).collect();
+    let all: Vec<_> = set.params.iter()
+        .map(|p| wire::binding_for(wire::CatalogId::A2Tb000n, &p.def))
+        .collect();
     let channels: Vec<_> = set
         .params
         .iter()
@@ -729,4 +731,44 @@ fn sti_beacon_replaces_legacy_selection_without_reusing_lease() {
     push.configure(vec![("RPM".into(), 100)], &mut tr).unwrap();
     push.receive(&sti, false, now, &tr);
     assert_eq!(push.status.selected.len(), 1);
+}
+
+#[test]
+fn knock_slots_use_top_four_bits_and_require_the_recorder_beacon() {
+    let mut set = builtin_param_set();
+    let start = set.params.len();
+    let mut channels = Vec::new();
+    for slot in 0..4 {
+        let mut p = set.params[0].clone();
+        p.def.name = format!("A2TB Knock Edge Slot {slot}");
+        p.def.unit = "count".into();
+        p.def.address = 0xffafb0 + slot;
+        p.def.dtype = rt_core::dtype::DType::U8;
+        p.def.formula = rt_core::dtype::Formula::linear(1.0, 0.0);
+        channels.push((p.def.name.clone(), 100));
+        set.params.push(p);
+    }
+    let mut tr = Translator::new(set);
+    let mut push = DynamicPushV2::default();
+    let now = Instant::now();
+    push.receive(&wire::CAPABILITY, false, now, &tr);
+    assert!(push.configure(channels.clone(), &mut tr).is_err());
+    let beacon = [0xd3, b'R', b'L', 0x82, 0x3e, 0xdd, 0x62, 0xf0];
+    push.receive(&beacon, false, now, &tr);
+    push.configure(channels, &mut tr).unwrap();
+    assert_eq!(push.layout, Layout::new(0xf000000000000000, 0).unwrap());
+    assert_eq!(push.layout.request_in(push.catalog, 4, 2)[7], 0xf0);
+    push.lease = Some(Lease {
+        token: 4,
+        next_step: 6,
+        tx: now,
+        commit_sent: Some(now),
+    });
+    let a = wire::sample(4, 1, 0, [0, 1, 128]);
+    let b = wire::sample(4, 1, 1, [255, i16::MIN, i16::MIN]);
+    assert_eq!(push.receive(&a, true, now, &tr).unwrap(),
+               [(start, 0.0), (start + 1, 1.0), (start + 2, 128.0)]);
+    assert_eq!(push.receive(&b, true, now, &tr).unwrap()[0], (start + 3, 255.0));
+    push.receive(&wire::CAPABILITY, false, now, &tr);
+    assert!(push.status.selected.is_empty() && push.lease.is_none());
 }

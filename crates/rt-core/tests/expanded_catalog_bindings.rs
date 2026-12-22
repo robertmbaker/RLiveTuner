@@ -15,7 +15,7 @@ fn exact_binding_and_quantized_conversion_for_all_additions_private_files() {
         .params
         .iter()
         .filter_map(|p| {
-            v2::binding(&p.def)
+            v2::binding_for(v2::CatalogId::A2Tb000n, &p.def)
                 .filter(|b| b.id > 8)
                 .map(|b| (&p.def, b))
         })
@@ -72,6 +72,11 @@ fn exact_binding_and_quantized_conversion_for_all_additions_private_files() {
 #[test]
 fn every_catalog_row_binds_to_its_own_id() {
     check_rows(v2::CatalogId::A2Tb000n, include_str!("../src/push_v2_a2tb000n.tsv"), 60);
+    check_rows(
+        v2::CatalogId::A2Tb000nKnock,
+        concat!(include_str!("../src/push_v2_a2tb000n.tsv"), include_str!("../src/push_v2_a2tb000n_knock.tsv")),
+        64,
+    );
     check_rows(v2::CatalogId::A2Ui001L, include_str!("../src/push_v2_a2ui001l.tsv"), 60);
     check_rows(v2::CatalogId::Az1G202G, include_str!("../src/push_v2_az1g202g.tsv"), 63);
 }

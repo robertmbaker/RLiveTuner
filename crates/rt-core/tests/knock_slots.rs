@@ -3,7 +3,7 @@ use rt_core::{defs::builtin_param_set, dtype::DType, dynamic_push_v2, loggerdef:
 
 #[test]
 #[ignore = "set A2TB_KNOCK_SLOTS_XML to the generated recorder logger definition"]
-fn a2tb_knock_slots_are_poll_only_and_target_specific() {
+fn a2tb_knock_slots_follow_the_advertised_catalog() {
     let file = std::env::var_os("A2TB_KNOCK_SLOTS_XML").unwrap();
     let logger = LoggerDef::load(std::path::Path::new(&file)).unwrap();
     let params = logger.param_set_for_ecu("52125A5007", &builtin_param_set());
@@ -32,7 +32,22 @@ fn a2tb_knock_slots_are_poll_only_and_target_specific() {
         );
         assert_eq!(def.formula.apply(255.0), 255.0);
         assert!(!def.virtual_src);
-        assert!(dynamic_push_v2::binding(def).is_none());
+        use dynamic_push_v2::{CatalogId, binding_for};
+        for other in [
+            CatalogId::A2Tb000n,
+            CatalogId::A2Ui001L,
+            CatalogId::Az1G202G,
+        ] {
+            assert!(binding_for(other, def).is_none());
+        }
+        let binding = binding_for(CatalogId::A2Tb000nKnock, def);
+        if address <= 0xffafb3 {
+            let b = binding.unwrap();
+            assert_eq!(b.id, 61 + (address - 0xffafb0) as u8);
+            assert_eq!(b.decode(255), 255.0);
+        } else {
+            assert!(binding.is_none());
+        }
     }
     assert!(params.params.iter().any(|p| {
         p.def.address == 0xff7fec && dynamic_push_v2::binding(&p.def).is_some_and(|b| b.id == 31)

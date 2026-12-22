@@ -12,11 +12,24 @@ fn installed_a2tb000n_standard_logger_catalog_coverage_private_files() {
         .params
         .iter()
         .filter_map(|p| {
-            v2::binding(&p.def).map(|b| (b.id, p.def.name.as_str(), p.def.unit.as_str()))
+            v2::binding_for(v2::CatalogId::A2Tb000n, &p.def)
+                .map(|b| (b.id, p.def.name.as_str(), p.def.unit.as_str()))
         })
         .collect();
     matched.sort_unstable();
-    assert_eq!(set.params.len(), 484);
+    let recorder_fields = set.params.iter()
+        .filter(|p| p.def.name.starts_with("A2TB Knock "))
+        .count();
+    assert!(matches!(recorder_fields, 0 | 7));
+    assert_eq!(set.params.len(), 484 + recorder_fields);
+    if recorder_fields == 7 {
+        let mut ids: Vec<_> = set.params.iter()
+            .filter_map(|p| v2::binding_for(v2::CatalogId::A2Tb000nKnock, &p.def))
+            .map(|b| b.id)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=64).collect::<Vec<_>>());
+    }
     eprintln!(
         "{}/{} ordinary parameters match: {matched:?}",
         matched.len(),
