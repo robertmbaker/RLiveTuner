@@ -707,3 +707,26 @@ fn sixty_matched_columns_hold_only_their_own_freshness_and_record_sparse_rows_pr
         }
     }
 }
+
+#[test]
+fn sti_beacon_replaces_legacy_selection_without_reusing_lease() {
+    let mut tr = Translator::new(builtin_param_set());
+    let mut push = DynamicPushV2::default();
+    let now = Instant::now();
+    push.receive(&wire::CAPABILITY, false, now, &tr);
+    push.configure(vec![("RPM".into(), 100)], &mut tr).unwrap();
+    push.lease = Some(Lease {
+        token: 4,
+        next_step: 6,
+        tx: now,
+        commit_sent: Some(now),
+    });
+    let sti = wire::CatalogId::Az1G202G.capability();
+    push.receive(&sti, false, now, &tr);
+    assert_eq!(push.catalog, wire::CatalogId::Az1G202G);
+    assert!(push.status.capable && push.status.selected.is_empty());
+    assert!(push.layout.is_empty() && push.lease.is_none() && !push.release);
+    push.configure(vec![("RPM".into(), 100)], &mut tr).unwrap();
+    push.receive(&sti, false, now, &tr);
+    assert_eq!(push.status.selected.len(), 1);
+}

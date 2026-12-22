@@ -96,3 +96,16 @@ fn installed_a2ui001l_merpmod_logger_catalog_coverage_private_files() {
         (1..=60).collect::<Vec<_>>()
     );
 }
+
+#[test]
+#[ignore = "set PUSH_V2_AZ1G202G_LOGGER_XML to the STI MerpMod logger XML"]
+fn installed_sti_logger_coverage() {
+    let path = std::env::var_os("PUSH_V2_AZ1G202G_LOGGER_XML").unwrap();
+    let defs = rt_core::loggerdef::LoggerDef::load(std::path::Path::new(&path)).unwrap();
+    let set = defs.param_set_for_ecu("5A42784207", &rt_core::defs::builtin_param_set());
+    let mut ids: Vec<_> = set.params.iter()
+        .filter_map(|p| v2::binding_for(v2::CatalogId::Az1G202G, &p.def).map(|b| b.id))
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=63).collect::<Vec<_>>());
+}

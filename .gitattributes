@@ -23,3 +23,6 @@
 *.bin -text
 *.srec -text
 *.mot -text
+
+# Trailing tabs encode empty alias fields in the wire-keyed TSV catalogs.
+crates/rt-core/src/push_v2_*.tsv whitespace=-blank-at-eol

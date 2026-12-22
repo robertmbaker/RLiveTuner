@@ -97,7 +97,7 @@ impl DynamicPushV2 {
                 .column_of(name)
                 .filter(|&i| tr.set.params[i].def.name == *name)
                 .ok_or_else(|| Error::Config(format!("unknown logger parameter: {name}")))?;
-            let bind = wire::binding(&tr.set.params[col].def).ok_or_else(|| {
+            let bind = wire::binding_for(self.catalog, &tr.set.params[col].def).ok_or_else(|| {
                 Error::Config(format!("{name} is Poll/Derived, not in this catalog"))
             })?;
             let i = usize::from(bind.id - 1);
@@ -278,6 +278,16 @@ impl DynamicPushV2 {
         }
     }
 
+    // A different ECU must never receive a release for the previous lease.
+    // Preserve ordinary Poll channels and the generation counter.
+    fn drop_catalog_selection(&mut self) {
+        self.lease = None;
+        self.layout = Layout::default();
+        self.cols.fill(None);
+        self.status.selected.clear();
+        self.invalidate();
+    }
+
     /// The ECU announces Push v2 and is not sending: adopt its channels, or
     /// drop the selection if its catalog is not ours.
     fn idle_beacon(&mut self, catalog_matches: bool, tr: &Translator) {
@@ -287,12 +297,7 @@ impl DynamicPushV2 {
         if !catalog_matches {
             self.status.diagnostics.mismatched_capabilities += 1;
             self.status.available.clear();
-            // A selection is scoped to the confirmed catalog. Keep its
-            // ordinary Poll channels enabled, but no longer lock them on.
-            self.layout = Layout::default();
-            self.cols.fill(None);
-            self.status.selected.clear();
-            self.invalidate();
+            self.drop_catalog_selection();
             return;
         }
         self.status.diagnostics.matching_capabilities += 1;
@@ -306,7 +311,9 @@ impl DynamicPushV2 {
                 .set
                 .params
                 .iter()
-                .filter_map(|p| wire::binding(&p.def).map(|bind| (p.def.name.clone(), bind.id)))
+                .filter_map(|p| {
+                    wire::binding_for(self.catalog, &p.def).map(|bind| (p.def.name.clone(), bind.id))
+                })
                 .collect();
         }
         // An idle beacon after confirmation means the ECU reset or
@@ -394,7 +401,11 @@ impl DynamicPushV2 {
                 // The beacon names the ECU's catalog; adopt it before any
                 // control frame goes out, and flag unknown keys as mismatch.
                 if let Some(c) = catalog {
-                    self.catalog = c;
+                    if c != self.catalog {
+                        self.status.capable = false;
+                        self.drop_catalog_selection();
+                        self.catalog = c;
+                    }
                 }
                 self.idle_beacon(catalog.is_some(), tr);
                 return None;

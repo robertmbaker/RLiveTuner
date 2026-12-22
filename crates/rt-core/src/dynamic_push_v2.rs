@@ -16,6 +16,7 @@ pub enum CatalogId {
     #[default]
     A2Tb000n,
     A2Ui001L,
+    Az1G202G,
 }
 
 /// CRC-32 of the embedded A2UI001L catalog text; mirrors the firmware's
@@ -24,11 +25,17 @@ pub enum CatalogId {
 const A2UI_KEY: [u8; 4] = 0xF876749Eu32.to_be_bytes();
 const A2UI_CATALOG: &str = include_str!("push_v2_a2ui001l.tsv");
 
+const STI_KEY: [u8; 4] = 0xF583A24Bu32.to_be_bytes();
+const STI_CATALOG: &str = include_str!("push_v2_az1g202g.tsv");
+
 impl CatalogId {
+    const ALL: [Self; 3] = [Self::A2Tb000n, Self::A2Ui001L, Self::Az1G202G];
+
     pub fn key(self) -> [u8; 4] {
         match self {
             Self::A2Tb000n => KEY,
             Self::A2Ui001L => A2UI_KEY,
+            Self::Az1G202G => STI_KEY,
         }
     }
     pub fn capability(self) -> [u8; 8] {
@@ -39,11 +46,12 @@ impl CatalogId {
         match self {
             Self::A2Tb000n => CATALOG,
             Self::A2Ui001L => A2UI_CATALOG,
+            Self::Az1G202G => STI_CATALOG,
         }
     }
     /// The ECU idle beacon names its catalog by key; unknown keys match none.
     pub fn known(data: &[u8]) -> Option<Self> {
-        [Self::A2Tb000n, Self::A2Ui001L]
+        Self::ALL
             .into_iter()
             .find(|c| data == &c.capability())
     }
@@ -62,7 +70,7 @@ pub const CAPABILITY: [u8; 8] = [0xD3, b'R', b'L', 0x82, KEY[0], KEY[1], KEY[2],
 pub const LEASE_MS: u64 = 2000;
 
 pub fn supports(data: &[u8]) -> bool {
-    data == CAPABILITY
+    CatalogId::known(data).is_some()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -83,11 +91,9 @@ impl Binding {
 
 /// Match the ordinary logger's name, unit, address and data type. A different
 /// conversion/unit definition is Poll, not an alias with silently wrong units.
-/// Tries every known catalog; a def can only match rows whose address equals
-/// its own, so cross-target confusion is impossible except for protocol-level
-/// rows (identical name/unit/address in both catalogs by construction).
+/// For discovery before receiving a beacon. Live sessions use binding_for.
 pub fn binding(def: &ParamDef) -> Option<Binding> {
-    binding_in(CATALOG, def).or_else(|| binding_in(A2UI_CATALOG, def))
+    CatalogId::ALL.into_iter().find_map(|c| binding_for(c, def))
 }
 
 /// Match against one target's catalog only.
@@ -419,6 +425,12 @@ mod tests {
     #[test]
     fn known_capability_identifies_each_target() {
         assert_eq!(CatalogId::known(&CAPABILITY), Some(CatalogId::A2Tb000n));
+        let sti = CatalogId::Az1G202G;
+        assert_eq!(fingerprint_binary(STI_CATALOG.as_bytes()), u32::from_be_bytes(STI_KEY));
+        assert_eq!(CatalogId::known(&sti.capability()), Some(sti));
+        let layout = Layout::new(1 << 62, 0).unwrap();
+        assert_eq!(layout.request_in(sti, 1, 0)[4..], STI_KEY);
+        assert_eq!(layout.request_in(sti, 1, 2)[7], 0x40);
         let a2ui = CatalogId::A2Ui001L.capability();
         assert_eq!(CatalogId::known(&a2ui), Some(CatalogId::A2Ui001L));
         assert_eq!(a2ui, [0xD3, b'R', b'L', 0x82, 0xF8, 0x76, 0x74, 0x9E]);

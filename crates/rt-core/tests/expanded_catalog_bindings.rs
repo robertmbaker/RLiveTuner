@@ -71,12 +71,18 @@ fn exact_binding_and_quantized_conversion_for_all_additions_private_files() {
 
 #[test]
 fn every_catalog_row_binds_to_its_own_id() {
-    let rows: Vec<Vec<_>> = include_str!("../src/push_v2_a2tb000n.tsv")
+    check_rows(v2::CatalogId::A2Tb000n, include_str!("../src/push_v2_a2tb000n.tsv"), 60);
+    check_rows(v2::CatalogId::A2Ui001L, include_str!("../src/push_v2_a2ui001l.tsv"), 60);
+    check_rows(v2::CatalogId::Az1G202G, include_str!("../src/push_v2_az1g202g.tsv"), 63);
+}
+
+fn check_rows(catalog: v2::CatalogId, tsv: &str, count: usize) {
+    let rows: Vec<Vec<_>> = tsv
         .lines()
         .skip(1)
         .map(|line| line.split('\t').collect())
         .collect();
-    assert_eq!(rows.len(), 60);
+    assert_eq!(rows.len(), count);
     for (i, row) in rows.iter().enumerate() {
         let id = i as u8 + 1;
         assert_eq!(row[0], id.to_string());
@@ -98,6 +104,6 @@ fn every_catalog_row_binds_to_its_own_id() {
             other => panic!("unexpected type {other}"),
         };
         def.formula = rt_core::dtype::Formula::linear(gain, bias);
-        assert_eq!(v2::binding(&def).map(|b| b.id), Some(id), "{}", row[3]);
+        assert_eq!(v2::binding_for(catalog, &def).map(|b| b.id), Some(id), "{}", row[3]);
     }
 }
