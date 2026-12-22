@@ -398,6 +398,10 @@ impl DynamicPushV2 {
         let kind = wire::classify_shared_data(frame);
         match kind {
             V2Idle { catalog } => {
+                let first_match = !self.status.capable || catalog != Some(self.catalog);
+                if catalog.is_none() && !self.status.catalog_mismatch {
+                    log::warn!("Unrecognized Push v2 beacon {frame:02X?}");
+                }
                 // The beacon names the ECU's catalog; adopt it before any
                 // control frame goes out, and flag unknown keys as mismatch.
                 if let Some(c) = catalog {
@@ -408,6 +412,13 @@ impl DynamicPushV2 {
                     }
                 }
                 self.idle_beacon(catalog.is_some(), tr);
+                if first_match && let Some(id) = catalog {
+                    log::info!(
+                        "Push v2 catalog {id:?} ({:08X}), {} matching logger channels",
+                        u32::from_be_bytes(id.key()),
+                        self.status.available.len()
+                    );
+                }
                 return None;
             }
             V1Idle | V1Sample => {

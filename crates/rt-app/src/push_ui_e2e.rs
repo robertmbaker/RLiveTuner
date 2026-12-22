@@ -224,6 +224,31 @@ fn logger_discovers_compatible_push_while_hidden_and_stopped() {
 }
 
 #[test]
+#[ignore = "set A2TB_KNOCK_SLOTS_XML to the recorder logger XML"]
+fn bench_knock_beacon_offers_all_slots_in_logger() {
+    let path = std::env::var_os("A2TB_KNOCK_SLOTS_XML").unwrap();
+    let defs = rt_core::loggerdef::LoggerDef::load(std::path::Path::new(&path)).unwrap();
+    let session = Session::start(30, Some(defs));
+    let beacons = attach_beacon_mock(&session);
+    // Captured on 0x643. The legacy idle beacon follows the v2 announcement.
+    beacons.send([0xd3, 0x52, 0x4c, 0x82, 0x3e, 0xdd, 0x62, 0xf0]).unwrap();
+    beacons.send(rt_core::dynamic_push::CAPABILITY).unwrap();
+    until(|| session.worker.status.load().dynamic_push_v2.diagnostics.v1_idle_beacons > 0);
+    let status = session.worker.status.load_full();
+    let push = &status.dynamic_push_v2;
+    assert!(push.capable && !push.catalog_mismatch);
+    assert_eq!(push.available.len(), 64);
+    for slot in 0..4 {
+        assert!(push.available.contains(&(format!("A2TB Knock Edge Slot {slot}"), 61 + slot)));
+    }
+    let ctx = Context::default();
+    let mut app = RtApp::new(session, "mock", "logger", "");
+    frame(&ctx, &mut app, vec![]);
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(texts(&out, "Push").next().is_some());
+}
+
+#[test]
 fn compatible_beacon_without_matching_definitions_keeps_push_hidden() {
     let defs = rt_core::loggerdef::LoggerDef::load_from_bytes(
         "test.xml",

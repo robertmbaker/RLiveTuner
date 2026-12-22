@@ -79,6 +79,9 @@ fn main() -> Result<(), eframe::Error> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(30);
     log::info!("rlivetuner starting: adapter={driver} (not connected until Connect) hz={hz}");
+    if let Ok(exe) = env::current_exe() {
+        log::info!("executable: {}", exe.display());
+    }
 
     let defs = flag(&args, "--defs")
         .or_else(|| rt_app::app::default_defs_path(rt_agent::hub::config().as_ref()));

@@ -423,8 +423,10 @@ impl RtApp {
         let push = &status.dynamic_push_v2;
         let note = if !status.connected {
             "Push channels are offered when a supported modified ECU is connected."
-        } else if push.capable || push.catalog_mismatch {
-            "This ECU can push, but its channel list does not match the loaded definitions."
+        } else if push.catalog_mismatch {
+            "This version of RLiveTuner doesn't recognize the ECU's Push catalog. Use a build that supports this firmware."
+        } else if push.capable {
+            "RLiveTuner recognizes the ECU's Push catalog, but no channels match the loaded logger definitions."
         } else {
             "This ECU supports polling only. Push needs modified firmware."
         };
