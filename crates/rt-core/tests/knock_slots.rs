@@ -2,7 +2,7 @@
 use rt_core::{defs::builtin_param_set, dtype::DType, dynamic_push_v2, loggerdef::LoggerDef};
 
 #[test]
-#[ignore = "set A2TB_KNOCK_SLOTS_XML to the offline recorder logger definition"]
+#[ignore = "set A2TB_KNOCK_SLOTS_XML to the generated recorder logger definition"]
 fn a2tb_knock_slots_are_poll_only_and_target_specific() {
     let file = std::env::var_os("A2TB_KNOCK_SLOTS_XML").unwrap();
     let logger = LoggerDef::load(std::path::Path::new(&file)).unwrap();
@@ -22,6 +22,14 @@ fn a2tb_knock_slots_are_poll_only_and_target_specific() {
         assert!(matches.next().is_none());
         assert_eq!(def.address, address);
         assert_eq!(def.dtype, DType::U8);
+        assert_eq!(
+            def.unit,
+            if name.ends_with("Tag") {
+                "tag"
+            } else {
+                "count"
+            }
+        );
         assert_eq!(def.formula.apply(255.0), 255.0);
         assert!(!def.virtual_src);
         assert!(dynamic_push_v2::binding(def).is_none());
