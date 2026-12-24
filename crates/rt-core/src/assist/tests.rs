@@ -470,3 +470,128 @@ fn serial_measurements_are_delay_matched_once_at_sensor_time() {
     rows[3].wideband_fault = true;
     assert!(hazard(&rows[3]).unwrap().contains("wideband"));
 }
+
+#[test]
+fn push_stage_profiles_cover_all_a2tb000n_push_channels_with_100hz_then_20hz() {
+    use crate::dynamic_push_v2::{MAX_FAST, MAX_SLOW};
+
+    // Build the exact A2TB000N push catalog (60 channels) plus poll-only stage channels.
+    let tsv = include_str!("../push_v2_a2tb000n.tsv");
+    let mut available: Vec<(String, u8)> = Vec::new();
+    let mut columns: Vec<(String, String)> = Vec::new();
+    for line in tsv.lines().skip(1) {
+        let c: Vec<_> = line.split('\t').collect();
+        let id: u8 = c[0].parse().unwrap();
+        let name = c[3].to_string();
+        let unit = c[4].to_string();
+        available.push((name.clone(), id));
+        columns.push((name, unit));
+    }
+    assert_eq!(available.len(), 60);
+
+    // Poll-only channels used by built-in stages (none of these are in A2TB000N push catalog).
+    let poll_only = [
+        ("Intake Air Temperature", "F"),
+        ("Battery Voltage", "V"),
+        ("Vehicle Speed", "mph"),
+        ("Mass Airflow Sensor Voltage", "V"),
+        ("Mass Airflow", "g/s"),
+        ("CL/OL Fueling*", "status"),
+        ("Ignition Total Timing", "degrees"),
+        ("Injector Duty Cycle", "%"),
+        ("Primary Wastegate Duty Cycle", "%"),
+        ("Final Fueling Base (4-byte)*", "lambda"),
+        ("MerpMod SD Mode Switch", "rawdata"),
+        ("MerpMod Map Blending Ratio", "rawdata"),
+        ("Intake VVT Advance Angle Left", "degrees"),
+        ("Intake VVT Advance Angle Right", "degrees"),
+        ("WB Measured", "lambda"),
+        ("WB Aligned Target", "lambda"),
+        ("WB Disagreement", "flag"),
+    ];
+    for (name, unit) in poll_only {
+        assert!(
+            !available.iter().any(|(n, _)| n == name),
+            "{name} unexpectedly exists in A2TB000N push catalog"
+        );
+        columns.push((name.into(), unit.into()));
+    }
+
+    for with_wb in [false, true] {
+        for mut poll_profile in profiles(&columns) {
+            let stage = Stage::by_key(poll_profile.stage).unwrap();
+            let push_name = stage.push_name();
+            assert_eq!(Stage::push_named(&push_name).unwrap().key, stage.key);
+            assert_eq!(Stage::builtin(&push_name).unwrap().key, stage.key);
+            assert_eq!(Stage::builtin(stage.name).unwrap().key, stage.key);
+            assert!(Stage::named(&push_name).is_none());
+
+            if with_wb {
+                poll_profile.params.push("Merpmod Wideband".into());
+            }
+            let (push_profile, rates) = poll_profile.clone().into_push(&available);
+            assert_eq!(push_profile.name, push_name);
+
+            // Every pushable A2TB000N param in the profile MUST be pushed;
+            // only channels not in the A2TB000N push catalog may be polled.
+            for param in &push_profile.params {
+                let is_pushable = available.iter().any(|(a, _)| a == param);
+                assert_eq!(
+                    rates.contains_key(param),
+                    is_pushable,
+                    "stage {}: param '{param}' pushable={is_pushable} but in rates={}",
+                    stage.key,
+                    rates.contains_key(param)
+                );
+            }
+
+            // Exactly min(pushable, 12) at 100 Hz; the rest at 20 Hz; within transport caps.
+            let fast = rates.values().filter(|&&hz| hz == 100).count();
+            let slow = rates.values().filter(|&&hz| hz == 20).count();
+            assert_eq!(fast + slow, rates.len());
+            assert_eq!(fast, rates.len().min(MAX_FAST as usize));
+            assert!(slow <= MAX_SLOW as usize);
+
+            // Core fast signals are always 100 Hz.
+            for core_fast in [
+                "Engine Speed",
+                "Engine Load (4-Byte)*",
+                "Throttle Plate Opening Angle (4-byte)*",
+                "Feedback Knock Correction (4-byte)*",
+            ] {
+                assert_eq!(
+                    rates.get(core_fast).copied(),
+                    Some(100),
+                    "stage {}: {core_fast} must be 100 Hz",
+                    stage.key
+                );
+            }
+            if with_wb {
+                assert_eq!(
+                    rates.get("Merpmod Wideband").copied(),
+                    Some(100),
+                    "stage {}: wideband must be 100 Hz",
+                    stage.key
+                );
+            }
+            // When > 12 pushable channels exist, slow state like Coolant Temperature drops to 20 Hz.
+            if rates.len() > MAX_FAST as usize {
+                assert_eq!(
+                    rates.get("Coolant Temperature").copied(),
+                    Some(20),
+                    "stage {}: Coolant Temperature should be 20 Hz when >12 push channels",
+                    stage.key
+                );
+            }
+            // Open-loop replaces factory polled Injector Duty Cycle with pushed Merpmod Injector Duty Cycle.
+            if stage.key == "open_loop" {
+                assert!(!push_profile.params.iter().any(|n| n == "Injector Duty Cycle"));
+                assert_eq!(rates.get("Merpmod Injector Duty Cycle").copied(), Some(100));
+            }
+            // Verify prioritizes Knock Sum* at 100 Hz even with wideband active.
+            if stage.key == "verify" {
+                assert_eq!(rates.get("Knock Sum*").copied(), Some(100));
+            }
+        }
+    }
+}

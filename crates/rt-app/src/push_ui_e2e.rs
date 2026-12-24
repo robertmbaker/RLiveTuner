@@ -249,6 +249,49 @@ fn bench_knock_beacon_offers_all_slots_in_logger() {
 }
 
 #[test]
+#[ignore = "set A2TB_KNOCK_SLOTS_XML to the recorder logger XML"]
+fn a2tb_push_stage_profiles_follow_both_catalogs() {
+    use rt_agent::registry::call;
+    use rt_core::assist::STAGES;
+    use serde_json::json;
+    let path = std::env::var_os("A2TB_KNOCK_SLOTS_XML").unwrap();
+    let defs = rt_core::loggerdef::LoggerDef::load(std::path::Path::new(&path)).unwrap();
+    let session = Session::start(30, Some(defs));
+    let beacons = attach_beacon_mock(&session);
+    for catalog in [wire::CatalogId::A2Tb000n, wire::CatalogId::A2Tb000nKnock] {
+        beacons.send(catalog.capability()).unwrap();
+        let size = if catalog == wire::CatalogId::A2Tb000n { 60 } else { 64 };
+        until(|| session.worker.status.load().dynamic_push_v2.available.len() == size);
+        let status = session.worker.status.load_full();
+        let available = &status.dynamic_push_v2.available;
+        let list = call(&session, "list_logging_profiles", &json!({}), "ui").unwrap();
+        for stage in STAGES {
+            let name = stage.push_name();
+            let pr = list["profiles"].as_array().unwrap().iter()
+                .find(|p| p["name"] == name).unwrap();
+            let rates = pr["push"].as_object().unwrap();
+            let params = pr["params"].as_array().unwrap();
+            for param in params {
+                let n = param.as_str().unwrap();
+                assert!(!n.starts_with("A2TB Knock "));
+                assert_eq!(rates.contains_key(n), available.iter().any(|(a, _)| a == n));
+            }
+            assert_eq!(rates["Engine Speed"], 100);
+            assert_eq!(rates["Engine Load (4-Byte)*"], 100);
+            assert_eq!(rates.values().filter(|v| **v == 100).count(), rates.len().min(12));
+            assert!(rates.values().all(|v| *v == 20 || *v == 100));
+            let applied = call(&session, "apply_logging_profile", pr, "ui").unwrap();
+            assert_eq!(applied["push"], rates.len());
+            until(|| {
+                let st = session.worker.status.load();
+                let selected = &st.dynamic_push_v2.selected;
+                selected.len() == rates.len() && selected.iter().all(|(n, hz)| rates[n] == *hz)
+            });
+        }
+    }
+}
+
+#[test]
 fn compatible_beacon_without_matching_definitions_keeps_push_hidden() {
     let defs = rt_core::loggerdef::LoggerDef::load_from_bytes(
         "test.xml",
@@ -535,7 +578,7 @@ fn app_is_settled(ctx: &Context, app: &mut RtApp) -> bool {
 }
 
 #[test]
-fn profiles_keep_push_rates_and_poll_them_without_push() {
+fn profiles_keep_push_rates_but_hide_without_push() {
     let root = std::env::temp_dir().join(format!("rt-push-profile-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (session, ctx, mut app) = push_mock();
@@ -570,21 +613,45 @@ fn profiles_keep_push_rates_and_poll_them_without_push() {
         texts(&out, "Push 100 Hz · 1").next().is_some() && texts(&out, "Poll · 1").next().is_some()
     });
 
-    // On an ECU without Push the same channels are polled, and saving there
-    // keeps the rates for later.
+    // Hide built-in and personal Push choices without deleting the rates.
     session.disconnect().unwrap();
     until(|| !session.worker.status.load().connected);
-    let _beacons = attach_beacon_mock(&session);
-    app.load_profile_for_test("Pull");
-    until(|| {
-        let out = frame(&ctx, &mut app, vec![]);
-        texts(&out, "Poll · 2").next().is_some()
-            && texts(&out, "Push channels in this profile are polled instead.")
-                .next()
-                .is_some()
-    });
-    assert!(app.save_profile_for_test("Pull"));
+    let beacons = attach_beacon_mock(&session);
+    let out = frame(&ctx, &mut app, vec![]);
+    let picker = texts(&out, "(none)").next().unwrap();
+    let menu = click(&ctx, &mut app, picker);
+    assert!(texts(&menu, "Built-in tuning profiles · Poll").next().is_some());
+    assert!(texts(&menu, "Built-in tuning profiles · Push").next().is_none());
+    assert!(texts(&menu, "Pull").next().is_none());
     assert_eq!(store().get_profile("Pull").unwrap().push, saved.push);
+    click(&ctx, &mut app, picker);
+    beacons.send(wire::CAPABILITY).unwrap();
+    until(|| session.worker.status.load().push_available());
+    let out = frame(&ctx, &mut app, vec![]);
+    let picker = texts(&out, "(none)").next().unwrap();
+    let menu = click(&ctx, &mut app, picker);
+    assert!(texts(&menu, "Built-in tuning profiles · Push").next().is_some());
+    assert!(texts(&menu, "Pull").next().is_some());
+
+    // Selecting a built-in Push profile applies Push rates; disconnecting hides it again.
+    let push_stage = rt_core::assist::STAGES[0].push_name();
+    let item = texts(&menu, &push_stage).next().unwrap();
+    click(&ctx, &mut app, item);
+    until(|| {
+        session
+            .worker
+            .status
+            .load()
+            .dynamic_push_v2
+            .selected
+            .iter()
+            .any(|(n, hz)| n == "RPM" && *hz == 100)
+    });
+    session.disconnect().unwrap();
+    until(|| !session.worker.status.load().connected);
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(texts(&out, &push_stage).next().is_none());
+    assert!(texts(&out, "(none)").next().is_some());
     std::fs::remove_dir_all(root).unwrap();
 }
 

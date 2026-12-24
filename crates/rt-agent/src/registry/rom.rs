@@ -181,7 +181,17 @@ pub(super) fn save_rom(s: &Session, args: &Value) -> Result<Value, String> {
         return Err("nothing edited to save".into());
     }
     rs.doc.save_as(&path).map_err(|e| e.to_string())?;
-    Ok(json!({"saved": path.display().to_string(), "edited_cells": rs.doc.edited.len()}))
+    let edited = rs.doc.edited.len();
+    let rom_id = rs.store.roms[rs.rom_def_idx].id_string.clone();
+    drop(g);
+    let mut saved = json!({"saved": path.display().to_string(), "edited_cells": edited});
+    // The save itself worked, so a copy that fails is only reported.
+    match s.keep_saved_rom(&path, rom_id.as_deref().unwrap_or_default()) {
+        Ok(None) => {}
+        Ok(Some(copy)) => saved["vehicle_copy"] = json!(copy.display().to_string()),
+        Err(e) => saved["vehicle_copy_error"] = json!(e),
+    }
+    Ok(saved)
 }
 
 pub(super) fn edit_map_axis(s: &Session, args: &Value) -> Result<Value, String> {

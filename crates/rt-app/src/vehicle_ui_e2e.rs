@@ -92,9 +92,7 @@ fn vehicles_switch_views_and_edit_in_place() {
         assert!(label(&out, text).is_some(), "{text}");
     }
 
-    // Rename from the row's menu.
-    click(&ctx, &mut app, "…");
-    click(&ctx, &mut app, "Rename and edit notes");
+    click(&ctx, &mut app, "Notes");
     app.mgr_edit.as_mut().unwrap().label = "Stock read".into();
     click(&ctx, &mut app, "Save");
     assert_eq!(store.list_tunes(&a.id).unwrap()[0].label, "Stock read");
@@ -162,5 +160,83 @@ fn new_vehicle_takes_the_connected_ecu_and_lists_its_log() {
     assert_eq!(store.list_logs(&v.id).unwrap()[0].note, "Third gear");
     click(&ctx, &mut app, "View");
     assert!(app.tab == Tab::Telemetry);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn files_that_belong_to_the_vehicle_end_up_in_its_folder() {
+    let (root, store, mut app, ctx) = setup("folder");
+    app.session.connect("mock").unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !app.session.worker.status.load().connected {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut v = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
+    v.ecu_id = app.session.worker.status.load().ecu_id.clone();
+    v.rom_id = "TEST0001".into();
+    let v = store.update_vehicle(v).unwrap();
+    let folder = root.join("vehicles").join(&v.id);
+    // An ECU backup that no list mentions is shown, and takes notes.
+    std::fs::write(folder.join("roms/ecu.ecu-flash.bin"), b"backup").unwrap();
+    click(&ctx, &mut app, "2008 Subaru Legacy");
+    app.mgr_list.refresh();
+    click(&ctx, &mut app, "Notes");
+    app.mgr_edit.as_mut().unwrap().notes = "Before the new injectors\nRuns well".into();
+    click(&ctx, &mut app, "Save");
+    let tunes = store.list_tunes(&v.id).unwrap();
+    assert_eq!(tunes[0].notes, "Before the new injectors\nRuns well");
+    let out = frame(&ctx, &mut app, vec![]);
+    let shown = |text: &str| {
+        out.shapes.iter().any(|s| match &s.shape {
+            Shape::Text(t) => t.galley.job.text.contains(text),
+            _ => false,
+        })
+    };
+    assert!(shown("Before the new injectors Runs well"));
+    assert!(shown("Open vehicle folder"));
+
+    // A ROM saved somewhere else leaves a copy.
+    let rom = source(&root, "mine.bin", b"TEST0001\x0a\x0b");
+    let defs = source(
+        &root,
+        "defs.xml",
+        br#"<rom><romid><xmlid>test</xmlid><internalidaddress>0</internalidaddress><internalidstring>TEST0001</internalidstring></romid><scaling name="raw" toexpr="x" frexpr="x" storagetype="uint8" endian="big"/><table name="Boost" type="1D" address="8" scaling="raw"/></rom>"#,
+    );
+    let call = |app: &RtApp, tool: &str, args: serde_json::Value| {
+        rt_agent::registry::call(&app.session, tool, &args, "ui").unwrap()
+    };
+    let paths = serde_json::json!({"rom_path": rom, "defs_path": defs});
+    call(&app, "open_rom", paths);
+    let edit = serde_json::json!({"name": "Boost", "x": 0, "y": 0, "value": 20});
+    call(&app, "edit_map_cell", edit);
+    let elsewhere = root.join("stage 1.bin");
+    app.save_rom_now(Some(elsewhere.display().to_string()));
+    assert!(app.editor_note.contains("copy"), "{}", app.editor_note);
+    let tunes = store.list_tunes(&v.id).unwrap();
+    assert_eq!((tunes.len(), &*tunes[1].label), (2, "stage 1"));
+    let copy = std::fs::read(store.tune_path(&v.id, &tunes[1])).unwrap();
+    assert_eq!(copy, std::fs::read(&elsewhere).unwrap());
+
+    // So does an SD card setup.
+    let card = root.join("logcfg-card.txt");
+    app.session.save_logcfg(&card, "type=iso15765").unwrap();
+    let copy = std::fs::read_to_string(folder.join("logcfg.txt")).unwrap();
+    assert_eq!(copy, "type=iso15765");
+
+    // A recording that the window did not start is filed all the same.
+    let take = root.join("take.csv");
+    app.session.record(true, || Ok(take.clone())).unwrap();
+    frame(&ctx, &mut app, vec![]);
+    app.session.finish_recording();
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(store.list_logs(&v.id).unwrap().len(), 1, "{}", app.rec_note);
+    assert!(!take.exists());
+
+    // Closing the app during a recording files it too.
+    app.session.record(true, || Ok(take.clone())).unwrap();
+    frame(&ctx, &mut app, vec![]);
+    eframe::App::on_exit(&mut app);
+    assert_eq!(store.list_logs(&v.id).unwrap().len(), 2, "{}", app.rec_note);
     std::fs::remove_dir_all(root).unwrap();
 }

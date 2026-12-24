@@ -395,8 +395,9 @@ impl RtApp {
                     .set_title("Save logcfg.txt to OpenPort 2.0 microSD root")
                     .save_file()
             {
-                self.logcfg.note = match std::fs::write(&p, text) {
-                    Ok(_) => format!("saved {}", p.display()),
+                self.logcfg.note = match self.session.save_logcfg(&p, text) {
+                    Ok(copy) if copy.is_empty() => format!("saved {}", p.display()),
+                    Ok(copy) => format!("saved {}. {copy}", p.display()),
                     Err(e) => format!("save failed: {e}"),
                 };
             }

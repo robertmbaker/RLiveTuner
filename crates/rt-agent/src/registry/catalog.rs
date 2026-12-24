@@ -369,7 +369,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "apply_logging_profile",
-            desc: "select a logging profile by exact name. Built-in tuning stages use Poll and report unavailable channels.",
+            desc: "select a logging profile by exact name. Built-in Poll stages clear Push. Push variants require a compatible connected ECU and prioritize 100 Hz over 20 Hz.",
             action: true,
             schema: json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
         },

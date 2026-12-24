@@ -46,15 +46,26 @@ fn builtins_are_available_without_a_store_and_personal_profiles_stay_separate() 
     }
     std::fs::remove_file(&path).unwrap();
     for tool in ["save_logging_profile", "delete_logging_profile"] {
-        let err = call(
-            &s,
-            tool,
-            &json!({"name":STAGES[0].name,"params":["RPM"]}),
-            "ui",
-        )
-        .unwrap_err();
-        assert!(err.contains("read-only"));
+        for name in [STAGES[0].name.to_owned(), STAGES[0].push_name()] {
+            let err = call(
+                &s,
+                tool,
+                &json!({"name":name,"params":["RPM"]}),
+                "ui",
+            )
+            .unwrap_err();
+            assert!(err.contains("read-only"));
+        }
     }
+    // Push built-in profiles are hidden and refused when no Push ECU is connected.
+    let err = call(
+        &s,
+        "apply_logging_profile",
+        &json!({"name": STAGES[0].push_name()}),
+        "ui",
+    )
+    .unwrap_err();
+    assert!(err.contains("Push ECU"));
     call(
         &s,
         "save_logging_profile",
@@ -65,6 +76,43 @@ fn builtins_are_available_without_a_store_and_personal_profiles_stay_separate() 
     let out = call(&s, "list_logging_profiles", &json!({}), "agent").unwrap();
     assert_eq!(out["profiles"].as_array().unwrap().len(), STAGES.len() + 1);
     assert_eq!(out["profiles"][0]["name"], "My profile");
+
+    // Once a Push-enabled ECU connects, Push counterparts appear and apply cleanly;
+    // applying a Poll stage clears Push again.
+    s.connect("mock").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !s.worker.status.load().push_available() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(s.worker.status.load().push_available());
+    let with_push = call(&s, "list_logging_profiles", &json!({}), "agent").unwrap();
+    assert_eq!(
+        with_push["profiles"].as_array().unwrap().len(),
+        STAGES.len() * 2 + 1
+    );
+    let applied_push = call(
+        &s,
+        "apply_logging_profile",
+        &json!({"name": STAGES[0].push_name()}),
+        "ui",
+    )
+    .unwrap();
+    assert!(applied_push["push"].as_u64().unwrap() > 0);
+    assert_eq!(
+        applied_push["push_100_hz"].as_u64().unwrap(),
+        applied_push["push"].as_u64().unwrap().min(12)
+    );
+    let applied_poll = call(
+        &s,
+        "apply_logging_profile",
+        &json!({"name": STAGES[0].name}),
+        "ui",
+    )
+    .unwrap();
+    assert_eq!(applied_poll["push"], 0);
+    assert!(s.worker.status.load().dynamic_push_v2.selected.is_empty());
+    s.disconnect().unwrap();
+
     call(
         &s,
         "delete_logging_profile",

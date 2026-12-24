@@ -78,9 +78,10 @@ pub(super) fn build(s: &Session, name: &str, args: &Value) -> Result<Value, Stri
     let out = generate_logcfg(&def, &opts);
     if name == "save_logcfg" {
         let path = req_str(args, "path")?;
-        std::fs::write(path, &out.text).map_err(|e| format!("write {path}: {e}"))?;
+        let copy = s.save_logcfg(Path::new(path), &out.text)?;
         Ok(json!({
             "saved": path,
+            "vehicle_copy": copy,
             "param_count": out.param_count,
             "max_params": OP2_MAX_PARAMS,
             "warnings": out.warnings,

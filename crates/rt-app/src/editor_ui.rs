@@ -133,7 +133,16 @@ impl RtApp {
             None => json!({}),
         };
         match registry::call(&self.session, "save_rom", &args, "ui") {
-            Ok(v) => self.editor_note = format!("saved {}", v["saved"].as_str().unwrap_or("?")),
+            Ok(v) => {
+                self.editor_note = format!("saved {}", v["saved"].as_str().unwrap_or("?"));
+                if v["vehicle_copy"].is_string() {
+                    self.editor_note
+                        .push_str(". A copy is with the open vehicle, under Tunes");
+                } else if let Some(e) = v["vehicle_copy_error"].as_str() {
+                    self.editor_note
+                        .push_str(&format!(". No copy kept with the open vehicle: {e}"));
+                }
+            }
             Err(e) => self.editor_note = format!("save failed: {e}"),
         }
     }

@@ -328,3 +328,76 @@ fn similar_profile_names_cannot_replace_each_other() {
     assert!(store.list_profiles().is_empty());
     let _ = fs::remove_dir_all(store.root());
 }
+
+#[test]
+fn every_rom_in_the_folder_is_listed_and_can_carry_notes() {
+    let store = tmp_store("index");
+    let mut v = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
+    v.rom_id = "A2TB000N".into();
+    let v = store.update_vehicle(v).unwrap();
+    let roms = store.root().join("vehicles").join(&v.id).join("roms");
+    let backup = roms.join("52125A5007-20261216-222309.ecu-flash.bin");
+    let tuned = roms.join("52125A5007-20261216-222309.ecu-flash.tuned-1.bin");
+    fs::write(&backup, b"stock").unwrap();
+    fs::write(&tuned, b"tuned").unwrap();
+    fs::write(roms.join("by-hand-tuned.ecu-flash.bin"), b"tuned").unwrap(); // same bytes, own notes
+    fs::write(roms.join(".rlivetuner-flash-1-0.part"), b"half").unwrap();
+    fs::write(roms.join("readme.txt"), b"text").unwrap();
+
+    store.index_tunes(&v.id).unwrap();
+    let tunes = store.list_tunes(&v.id).unwrap();
+    let found: Vec<_> = tunes.iter().map(|t| (&*t.label, &*t.origin)).collect();
+    assert_eq!(
+        found,
+        [
+            ("52125A5007-20261216-222309.ecu-flash", "read"),
+            ("52125A5007-20261216-222309.ecu-flash.tuned-1", "save"),
+            ("by-hand-tuned.ecu-flash", "file"),
+        ]
+    );
+
+    // Notes survive another scan and the app writing the file again.
+    let mut noted = tunes[1].clone();
+    noted.notes = "Less timing at 3000 rpm\nTry again when cold".into();
+    store.update_tune(&v.id, noted.clone()).unwrap();
+    fs::write(&tuned, b"tuned more").unwrap();
+    assert!(store.rom_written(&tuned, "save", "A2TB000N").unwrap());
+    store.index_tunes(&v.id).unwrap();
+    let tunes = store.list_tunes(&v.id).unwrap();
+    assert_eq!(tunes.len(), 3);
+    assert_eq!((&tunes[1].id, &tunes[1].notes), (&noted.id, &noted.notes));
+    assert_eq!(tunes[1].rom_id, "A2TB000N");
+    assert_eq!(
+        (tunes[1].sha256.clone(), tunes[1].size),
+        Store::hash_file(&tuned)
+    );
+
+    // Filing an image that is already here makes no second copy.
+    let filed = store
+        .add_tune(&v.id, &backup, "Read from ECU", "", "read", "A2TB000N")
+        .unwrap();
+    assert_eq!((&filed.id, &*filed.label), (&tunes[0].id, "Read from ECU"));
+    assert_eq!(store.list_tunes(&v.id).unwrap().len(), 3);
+
+    // A flashed image is kept once, wherever its file was.
+    let outside = store.root().join("friend.bin");
+    let kept = store.keep_flashed(&v.id, &outside, b"theirs").unwrap();
+    let kept = kept.unwrap();
+    assert_eq!((&*kept.label, &*kept.origin), ("friend", "flash"));
+    assert_eq!(fs::read(store.tune_path(&v.id, &kept)).unwrap(), b"theirs");
+    let again = store.keep_flashed(&v.id, &outside, b"theirs").unwrap();
+    assert!(again.is_none());
+
+    // Deleting is final: the next scan finds nothing to bring back.
+    store.delete_tune(&v.id, &noted.id).unwrap();
+    store.index_tunes(&v.id).unwrap();
+    assert!(!tuned.exists());
+    assert_eq!(store.list_tunes(&v.id).unwrap().len(), 3);
+
+    // A damaged list is reported, not replaced.
+    let list = roms.with_file_name("tunes.json");
+    fs::write(&list, "[{").unwrap();
+    assert!(store.index_tunes(&v.id).is_err());
+    assert_eq!(fs::read_to_string(&list).unwrap(), "[{");
+    fs::remove_dir_all(store.root()).unwrap();
+}

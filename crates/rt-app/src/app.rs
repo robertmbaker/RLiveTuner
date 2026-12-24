@@ -249,7 +249,13 @@ impl RtApp {
         );
         // manager store: config.json manager.root > default_root(); the
         // last opened vehicle remains selected on the Vehicles tab.
-        let cfg = rt_agent::hub::config();
+        // Unit tests must never open the developer's own vehicle archive.
+        let cfg = if cfg!(test) {
+            let root = format!("rlt-test-archive-{}", std::process::id());
+            Some(json!({"manager": {"root": std::env::temp_dir().join(root)}}))
+        } else {
+            rt_agent::hub::config()
+        };
         let mgr_root = cfg
             .as_ref()
             .and_then(|c| c["manager"]["root"].as_str().map(String::from))
@@ -716,21 +722,25 @@ impl RtApp {
         }
         // a stopped take is picked up by poll_files
         if !rec {
-            let connection_epoch = self.session.worker.status.load().connection_epoch;
-            let owner =
-                self.mgr_store
-                    .as_ref()
-                    .zip(self.mgr_vehicle.as_ref())
-                    .map(|(store, vid)| RecordingOwner {
-                        root: store.root().to_owned(),
-                        vehicle: vid.clone(),
-                        connection_epoch,
-                    });
-            let path = self.session.csv_path();
-            self.live_rec = Some((path.clone(), owner));
-            self.rec_shown = Some(path);
-            self.rec_note.clear();
+            self.own_recording(self.session.csv_path());
         }
+    }
+
+    /// The take now being written to `path` belongs to the open vehicle.
+    fn own_recording(&mut self, path: PathBuf) {
+        let connection_epoch = self.session.worker.status.load().connection_epoch;
+        let owner = self
+            .mgr_store
+            .as_ref()
+            .zip(self.mgr_vehicle.as_ref())
+            .map(|(store, vid)| RecordingOwner {
+                root: store.root().to_owned(),
+                vehicle: vid.clone(),
+                connection_epoch,
+            });
+        self.live_rec = Some((path.clone(), owner));
+        self.rec_shown = Some(path);
+        self.rec_note.clear();
     }
 }
 
@@ -855,6 +865,16 @@ impl RtApp {
 
     /// Collect finished recordings and background log parses.
     fn poll_files(&mut self) {
+        // A take that an agent started belongs to the open vehicle too.
+        if self.session.recording() {
+            let path = self.session.csv_path();
+            if self.live_rec.as_ref().is_none_or(|(p, _)| *p != path)
+                && self.pending_rec_file.is_none()
+            {
+                self.pending_rec_file = self.live_rec.take();
+                self.own_recording(path);
+            }
+        }
         // The take ended: stopped here or by an agent, or its file failed.
         if self.pending_rec_file.is_none()
             && self
@@ -983,6 +1003,10 @@ impl eframe::App for RtApp {
         self.save_defs_if_changed();
         // Background work may still hold the session, so do not rely on its drop.
         self.session.finish_recording();
+        // The file is complete now, so it can go to its vehicle: once for a
+        // take that was still waiting, once for this one.
+        self.poll_files();
+        self.poll_files();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use rt_comms::mock_flash::{BACKUP_BUDGET, FlashProfile};
 use rt_comms::ssm_can::denso_backup::{BackupProfile, BackupProgress, PHYSICAL_BACKUP_BUDGET};
 use rt_comms::worker::WorkerCommand;
+use rt_core::tunestore::Store;
 use serde_json::{Value, json};
 
 use crate::args::flash_target;
@@ -161,6 +162,12 @@ pub(crate) fn execute_physical(s: &Session, args: &Value) -> Result<Value, Strin
             "Backup saved, but could not file {}: {e}",
             dest.display()
         ));
+    }
+    // The file is in place either way; the Vehicles tab lists it if this fails.
+    let filed = archive.as_deref().unwrap_or(&path);
+    let store = Store::open_existing(s.store_root.lock().unwrap().as_path());
+    if let Err(e) = store.and_then(|store| store.rom_written(filed, "read", "")) {
+        log::warn!("backup not listed under its vehicle: {e}");
     }
     // Experimental reads must never replace a verified recovery image.
     if profile.spec().writable {

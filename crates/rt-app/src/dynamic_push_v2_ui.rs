@@ -61,8 +61,7 @@ impl Source {
 }
 
 pub(crate) fn available(status: &WorkerStatus) -> bool {
-    let push = &status.dynamic_push_v2;
-    status.connected && push.capable && !push.catalog_mismatch && !push.available.is_empty()
+    status.push_available()
 }
 
 /// The applied Push source of a channel, if any.

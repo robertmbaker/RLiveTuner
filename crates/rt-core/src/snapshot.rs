@@ -194,6 +194,13 @@ pub struct BackupRecord {
     pub unix_ms: u64,
 }
 
+impl WorkerStatus {
+    pub fn push_available(&self) -> bool {
+        let push = &self.dynamic_push_v2;
+        self.connected && push.capable && !push.catalog_mismatch && !push.available.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct DynamicPushV2Status {
     pub capable: bool,

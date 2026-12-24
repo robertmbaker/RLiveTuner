@@ -17,21 +17,28 @@ use crate::theme;
 impl RtApp {
     pub(super) fn profile(&self) -> Option<&LogProfile> {
         let name = self.prof_pick.as_ref()?;
-        if Stage::named(name).is_some() {
+        if Stage::builtin(name).is_some() {
             return None;
         }
         self.profiles.iter().find(|p| p.name == *name)
     }
 
     pub(super) fn profile_strip(&mut self, ui: &mut Ui) {
+        let can_push = available(&self.session.worker.status.load());
         if let Some(s) = self.mgr_store.as_ref() {
             self.profiles = s.list_profiles();
         }
-        if self.prof_pick.is_some()
-            && self.profile().is_none()
-            && self.prof_pick.as_deref().and_then(Stage::named).is_none()
+        if !can_push {
+            self.profiles.retain(|p| p.push.as_ref().is_none_or(|rates| rates.is_empty()));
+        }
+        if self.prof_pick.as_deref().is_some_and(|name| {
+            Stage::named(name).is_none() && !(can_push && Stage::push_named(name).is_some())
+        }) && self.profile().is_none()
         {
-            self.prof_pick = None; // deleted elsewhere
+            self.prof_pick = None;
+            self.prof_note.clear();
+            self.prof_msg.clear();
+            self.prof_rx = None;
         }
         if let Some(result) = self.prof_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.prof_rx = None;
@@ -41,7 +48,7 @@ impl RtApp {
             };
         }
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| self.profile_controls(ui));
+        ui.horizontal_wrapped(|ui| self.profile_controls(ui, can_push));
         if !self.prof_msg.is_empty() {
             let bad = self.prof_msg.contains("failed");
             ui.colored_label(if bad { theme::BAD } else { theme::MUTED }, &self.prof_msg);
@@ -49,25 +56,36 @@ impl RtApp {
         ui.add_space(4.0);
     }
 
-    fn profile_controls(&mut self, ui: &mut Ui) {
+    fn profile_controls(&mut self, ui: &mut Ui, can_push: bool) {
         ui.label("Profile");
         let mut pick = self.prof_pick.clone();
         egui::ComboBox::from_id_salt("prof_pick")
-            .width(215.0)
+            .width(270.0)
+            .height(540.0)
             .selected_text(pick.as_deref().unwrap_or("(none)"))
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut pick, None, "(none)");
+                if !self.profiles.is_empty() {
+                    ui.separator();
+                    ui.weak("Saved profiles");
+                    for p in &self.profiles {
+                        ui.selectable_value(&mut pick, Some(p.name.clone()), &p.name);
+                    }
+                }
+                if can_push {
+                    ui.separator();
+                    ui.weak("Built-in tuning profiles · Push");
+                    for stage in STAGES {
+                        let name = stage.push_name();
+                        ui.selectable_value(&mut pick, Some(name.clone()), name)
+                            .on_hover_text(stage.notes);
+                    }
+                }
+                ui.separator();
                 ui.weak("Built-in tuning profiles · Poll");
                 for stage in STAGES {
                     ui.selectable_value(&mut pick, Some(stage.name.to_owned()), stage.name)
                         .on_hover_text(stage.notes);
-                }
-                if !self.profiles.is_empty() {
-                    ui.separator();
-                    ui.weak("Saved profiles");
-                }
-                for p in &self.profiles {
-                    ui.selectable_value(&mut pick, Some(p.name.clone()), &p.name);
                 }
             });
         if pick != self.prof_pick {
@@ -95,7 +113,7 @@ impl RtApp {
             return;
         };
         let args = json!({"name": name});
-        if let Some(stage) = Stage::named(&name) {
+        if let Some(stage) = Stage::builtin(&name) {
             self.prof_note = stage.notes.into();
             self.assist.stage = stage.key;
         } else if let Some(profile) = self.profile() {
@@ -133,7 +151,7 @@ impl RtApp {
     }
 
     fn try_save_profile(&mut self, name: &str) -> Result<LogProfile, String> {
-        if Stage::named(name).is_some() {
+        if Stage::builtin(name).is_some() {
             return Err("Built-in profile. Save a copy with a new name.".into());
         }
         let store = self
@@ -185,7 +203,7 @@ impl RtApp {
         );
         let name = self.prof_name.trim().to_owned();
         // Names that differ only in case or punctuation share a file.
-        let taken = Stage::named(&name).is_some()
+        let taken = Stage::builtin(&name).is_some()
             || !name.is_empty()
                 && self
                     .mgr_store
@@ -319,6 +337,12 @@ fn loaded_text(v: &Value) -> String {
         v["enabled"]
     );
     let missing = v["unknown_to_current_ecu"].as_array().map_or(0, Vec::len);
+    if v["push"].as_u64().unwrap_or_default() > 0 {
+        text.push_str(&format!(
+            " · {} at 100 Hz · {} at 20 Hz",
+            v["push_100_hz"], v["push_20_hz"]
+        ));
+    }
     if missing > 0 {
         text.push_str(&format!(". {missing} not available on this ECU"));
         if let Some(items) = v["unknown_to_current_ecu"].as_array() {

@@ -431,10 +431,6 @@ impl RtApp {
             "This ECU supports polling only. Push needs modified firmware."
         };
         ui.add(egui::Label::new(note).wrap());
-        let saved = self.profile().and_then(|p| p.push.as_ref());
-        if status.connected && saved.is_some_and(|p| !p.is_empty()) {
-            ui.weak("Push channels in this profile are polled instead.");
-        }
     }
 
     // ---------------- Live and Setup ----------------

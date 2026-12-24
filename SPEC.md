@@ -585,19 +585,38 @@ human-editable JSON, no database (rt-core `tunestore`):
                    mods[]/notes + ids
     tunes.json     ROM revision records
     logs.json      log records
-    roms/          one copy per revision (<rev-id><ext>)
+    roms/          revisions (<rev-id><ext>), ECU backups, tuned images
     logs/          one copy per log file
+    dtc-reports/   flash-write-evidence/   diagnostic and write reports
+    wideband.json  wideband-analysis.json  marker-trigger.json   settings
+    logcfg.txt     last SD card setup saved with the vehicle open
 ```
+
+**One folder per vehicle.** Copying that directory exports the vehicle
+(**Open vehicle folder**). While a vehicle is open: `save_rom` to a path
+outside the store leaves a copy (ROM ID gate applies), `flash_ecu_image`
+keeps the source image after a completed write, `save_logcfg` keeps a
+copy, and recordings started by an agent or ended by closing the app are
+filed like any other. A failed copy is reported and never fails the
+operation. Takes refused by the identity gates stay in `sessions/`. Reads
+with no vehicle open go to `unfiled/`.
+
+**Every image in `roms/` has a record**, so each can carry notes. The
+Vehicles tab adds missing records once a second (`Store::index_tunes`) and
+never changes existing ones. Such a record has no `rom_id` unless the
+Editor's definitions supplied it, and origin `file` unless the writer or an
+exact app-made name establishes `read` or `save`.
 
 Tunes: **Import file…** (file dialog), **Read ECU and save** (full ROM
 backup, opened and filed) or **Save open ROM here** (writes the Editor's current ROM — edits included —
 through `save_rom` into a staging file, then files it). Every revision
-carries label, notes, origin (`import`/`save`/`read`), size, source path and a
-**sha256**; identical bytes are refused as a duplicate of an existing
+carries label, notes, origin (`import`/`save`/`read`/`flash`/`file`), size, source path and a
+**sha256**; importing identical bytes is refused as a duplicate of an existing
 revision, so a filed revision is always provable against what was
 flashed. Rows: **Open** (loads the stored copy, jumps to the Editor
-tab), **Compare** (with the tune before it) and a **…** menu: rename and
-edit notes, show file, delete (second click confirms).
+tab), **Compare** (with the tune before it), **Notes** (name and multi-line
+notes, edited in the row) and a **…** menu: show file, delete (second click
+confirms).
 
 Logs: finished recordings are filed automatically when the ECU matches;
 **Import log…** adds others. Copies are stored under `logs/`. Rows: **View**
@@ -619,8 +638,8 @@ ROM. First-filing bootstrap: when a vehicle has no `rom_id` yet and an
 identified ROM is filed (import or archive), that file's calibration
 id is **adopted into the vehicle definition** (mirrors ecu_id
 auto-adoption on first connect); the success note says so. Once set,
-mismatches are refused. Nothing unidentified lands in a
-vehicle dir: filing a ROM revision requires the file's internal id
+mismatches are refused. ECU backups and images written to the ECU are kept
+on the ECU match alone. Otherwise filing a ROM revision requires the file's internal id
 (`DefStore::rom_id_of`) to **match** the vehicle's `rom_id`, and filing
 a log requires the ECU identified on the bus at filing time to
 **match** the vehicle's `ecu_id`. Each stored revision/log records the

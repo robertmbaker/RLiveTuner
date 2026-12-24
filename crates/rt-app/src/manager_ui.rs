@@ -158,7 +158,10 @@ impl RtApp {
             return "Choose a storage folder first".into();
         };
         let (sha, _) = Store::hash_file(src);
-        if let Some(same) = store.find_tune_by_sha(vid, &sha) {
+        // A file that is already in the vehicle's folder only gets its details.
+        if store.rom_name(vid, src).is_none()
+            && let Some(same) = store.find_tune_by_sha(vid, &sha)
+        {
             return format!(
                 "Not added. The same ROM is already here as '{}'",
                 same.label

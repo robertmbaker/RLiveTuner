@@ -53,32 +53,42 @@ Matching uses the entire 17-character VIN. Saved entries ignore surrounding spac
 
 ## Save a revision
 
-Under **Tunes**, use **Import file…** for an existing file. To keep changes from Editor, use **Save open ROM here**. With a supported ECU connected, **Read ECU and save** backs up its ROM, opens it and lists it here. **Write ROM file…** writes a full ROM file to the ECU after a [review](tuning.md#4-review-and-write). Supply a meaningful name and notes, for example `Baseline before sensor replacement`. The archive stores a copy, origin, size and SHA-256 digest. Identical files are rejected as duplicates.
+Under **Tunes**, use **Import file…** for an existing file. To keep changes from Editor, use **Save open ROM here**. With a supported ECU connected, **Read ECU and save** backs up its ROM, opens it and lists it here. **Write ROM file…** writes a full ROM file to the ECU after a [review](tuning.md#4-review-and-write). The archive stores a copy, origin, size and SHA-256 digest. Importing a file that is already listed adds nothing.
+
+**Tunes** lists every ROM file in the vehicle's `roms` folder: imports, ECU backups, numbered tuning revisions, RAM captures and files you copy there yourself. **Found in folder** marks a file whose origin is unknown. Use **Notes** on any row to name the tune and write what changed or how it ran, for example `Baseline before sensor replacement`. Notes can have several lines and stay in the vehicle's folder.
+
+With a vehicle open, a ROM saved from Editor to another folder leaves a copy under **Tunes** if its ROM ID matches. So does a ROM file from elsewhere once it is written to this vehicle's ECU.
 
 ![Three tunes listed newest first with Open and Compare buttons. The original read is last and has nothing to compare with.](images/vehicles-revisions.png)
 
-Choose **Compare** to see what changed since the tune before it. Use **Open** to load a stored copy into Editor. The **…** menu holds **Rename and edit notes**, **Show file** and **Delete**. Use **Save as** for changes to a stored copy so the original stays intact. A numbered file produced by the tuning workflow is separate from a filed revision. Import it if you want it listed under the vehicle.
+Choose **Compare** to see what changed since the tune before it. Use **Open** to load a stored copy into Editor. The **…** menu holds **Show file** and **Delete**, which removes the file as well. Use **Save as** for changes to a stored copy so the original stays intact.
 
 ## Find recordings and reports
 
-A completed recording is filed automatically when the open vehicle and connected ECU match. Wait for the **filed to vehicle** message before disconnecting. If filing fails, follow the path in the message.
+A completed recording is filed automatically when the open vehicle and connected ECU match. This includes recordings started by the copilot or still running when you close the app. Wait for the **filed to vehicle** message before disconnecting. If filing fails, follow the path in the message.
 
 ![Logs tab showing two recordings with their notes and View and Compare buttons.](images/vehicles-logs.png)
 
 To file an existing recording, use **Logs → Import log…** with the matching ECU connected. **View** opens a recording in Telemetry. **Compare** opens a log comparison. **Open folder** shows the archived files. Diagnostic history is available from **Diagnostics** even when disconnected.
+
+## Export a vehicle
+
+Choose **Open vehicle folder** at the top of the vehicle page and copy or zip that folder. It holds the vehicle record, all listed tunes and logs with their notes, diagnostic and write reports, wideband and marker settings, and the last SD card `logcfg.txt` saved with the vehicle open. Notes are in `tunes.json` and `logs.json`.
+
+Recordings that could not be filed and ROMs read with no vehicle open are not in that folder. Gauge limits, graph layouts and logging profiles are shared by all vehicles.
 
 ## Back up the archive
 
 | Location | Contents |
 | --- | --- |
 | `%USERPROFILE%\Documents\RLiveTuner\Manager` | Default store, saved profiles and gauge limits |
-| `<root>\vehicles\<id>` | Vehicle record, tune and log indexes, archived copies and diagnostic reports |
-| `<root>\vehicles\<id>\roms` | Timestamped ECU backups, numbered tuning and RAM captures, and indexed ROM revisions |
+| `<root>\vehicles\<id>` | Everything about one vehicle: record, tune and log lists with notes, archived copies, reports and settings |
+| `<root>\vehicles\<id>\roms` | All ROM files listed under **Tunes** |
 | `<root>\vehicles\<id>\flash-write-evidence` | Write, restore and dry-run reports |
 | `<root>\unfiled` | Default ROM and write-report folders when no vehicle is open |
 | `%APPDATA%\RLiveTuner\sessions` | Temporary and unfiled recordings |
 | `%APPDATA%\RLiveTuner` | Application configuration, logs and audit records |
 
-Use **Vehicles → Tunes → Open folder** to see all files, including raw backups. The list shows only tunes saved, imported or read here with a matching ROM ID. A vehicle switch during a recording keeps that take with the original vehicle if the connection and identity still match.
+A vehicle switch during a recording keeps that take with the original vehicle if the connection and identity still match.
 
 Back up the entire store and any separately saved ROMs with the app closed. Deleting a vehicle or revision can remove archived files. Check the target before confirming deletion. Remove owner details, VINs and personal paths from files you intend to share.

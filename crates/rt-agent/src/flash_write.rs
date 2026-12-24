@@ -398,7 +398,10 @@ pub(crate) fn execute(s: &Session, args: &Value) -> Result<Value, String> {
             "image sha256 does not match the caller's declaration (file is {sha}); refusing to write"
         ));
     }
-    run_write(
+    // Pinned for the same reason as the evidence folder.
+    let vehicle = s.open_vehicle(&s.worker.status.load())?;
+    let source = (!dry_run).then(|| image.clone());
+    let mut report = run_write(
         s,
         profile,
         expected_ecu_id,
@@ -409,7 +412,21 @@ pub(crate) fn execute(s: &Session, args: &Value) -> Result<Value, String> {
         fix_checksum_arg(fields),
         &sha,
         backup_note,
-    )
+    )?;
+    // The tune now in the ECU belongs with the car, wherever it came from.
+    if let Some(((store, v), image)) = vehicle.zip(source) {
+        match store.keep_flashed(&v.id, path, &image) {
+            Ok(None) => {}
+            Ok(Some(rev)) => {
+                report["vehicle_copy"] = json!(store.tune_path(&v.id, &rev).display().to_string());
+            }
+            Err(e) => {
+                log::warn!("written ROM not kept with its vehicle: {e}");
+                report["vehicle_copy_error"] = json!(e.to_string());
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// Write back the backup taken on THIS connection (recovery drill and

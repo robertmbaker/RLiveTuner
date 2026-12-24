@@ -223,27 +223,36 @@ fn include_wideband(s: &Session, columns: &[(String, String)], profile: &mut ass
 }
 
 pub(super) fn list_logging_profiles(s: &Session) -> Result<Value, String> {
+    let status = s.worker.status.load();
     let store = s.store().ok();
     let mut profiles: Vec<Value> = store
         .as_ref()
         .map(|s| s.list_profiles())
         .unwrap_or_default()
         .into_iter()
-        .map(|pr| json!({"name": pr.name, "notes": pr.notes, "params": pr.params}))
+        .filter(|pr| status.push_available() || pr.push.as_ref().is_none_or(|p| p.is_empty()))
+        .map(|pr| json!({"name": pr.name, "notes": pr.notes, "params": pr.params, "push": pr.push}))
         .collect();
     let columns = s.column_list();
-    profiles.extend(assist::profiles(&columns).into_iter().map(|mut pr| {
+    let mut push_profiles = Vec::new();
+    for mut pr in assist::profiles(&columns) {
         include_wideband(s, &columns, &mut pr);
-        json!({"name":pr.name,"stage":pr.stage,"built_in":true,"notes":pr.notes,
-            "params":pr.params,"unavailable":pr.missing})
-    }));
+        profiles.push(json!({"name":pr.name,"stage":pr.stage,"built_in":true,"notes":pr.notes,
+            "params":pr.params,"unavailable":pr.missing}));
+        if status.push_available() {
+            let (pr, rates) = pr.into_push(&status.dynamic_push_v2.available);
+            push_profiles.push(json!({"name":pr.name,"stage":pr.stage,"built_in":true,"notes":pr.notes,
+                "params":pr.params,"unavailable":pr.missing,"push":rates}));
+        }
+    }
+    profiles.extend(push_profiles);
     Ok(json!({"profiles": profiles, "root": store.as_ref().map(|s|s.root().display().to_string())}))
 }
 
 pub(super) fn save_logging_profile(s: &Session, args: &Value) -> Result<Value, String> {
     let store = s.store()?;
     let name = args["name"].as_str().unwrap_or("");
-    if Stage::named(name).is_some() {
+    if Stage::builtin(name).is_some() {
         return Err(
             "Built-in tuning profiles are read-only. Save a copy under another name.".into(),
         );
@@ -273,19 +282,30 @@ pub(super) fn save_logging_profile(s: &Session, args: &Value) -> Result<Value, S
 pub(super) fn apply_logging_profile(s: &Session, args: &Value) -> Result<Value, String> {
     let name = req_str(args, "name")?;
     let columns = s.column_list();
-    let (pr, unknown) = if let Some(stage) = Stage::named(name) {
+    let status = s.worker.status.load();
+    let push = &status.dynamic_push_v2;
+    let can_push = status.push_available();
+    let (pr, unknown) = if let Some(stage) = Stage::builtin(name) {
         let mut p = stage.profile(&Layout::new(&columns), &columns);
         include_wideband(s, &columns, &mut p);
+        let (p, rates) = if Stage::push_named(name).is_some() {
+            if !can_push {
+                return Err("Connect a compatible Push ECU to use this profile.".into());
+            }
+            p.into_push(&push.available)
+        } else {
+            // Poll stages clear a previous Push selection.
+            (p, Default::default())
+        };
         if p.params.is_empty() {
             return Err("No compatible channels for this profile".into());
         }
-        // A deliberate empty Push selection makes the evidence simultaneous.
         (
             LogProfile {
                 name: p.name,
                 notes: p.notes.into(),
                 params: p.params,
-                push: Some(Default::default()),
+                push: Some(rates),
                 created: 0,
             },
             p.missing.into_iter().map(String::from).collect::<Vec<_>>(),
@@ -304,13 +324,11 @@ pub(super) fn apply_logging_profile(s: &Session, args: &Value) -> Result<Value, 
         (pr, unknown)
     };
     // Push first: selecting params keeps every applied Push channel enabled.
-    let push = &s.worker.status.load().dynamic_push_v2;
-    let can_push = push.capable && !push.catalog_mismatch;
     let rates = pr.push.clone().unwrap_or_default();
     let (pushed, polled): (Vec<_>, Vec<_>) = rates
         .into_iter()
         .partition(|(n, _)| can_push && push.available.iter().any(|(a, _)| a == n));
-    if (can_push || !push.selected.is_empty() && Stage::named(name).is_some()) && pr.push.is_some()
+    if (can_push || !push.selected.is_empty() && Stage::builtin(name).is_some()) && pr.push.is_some()
     {
         s.configure_dynamic_push_v2(pushed.clone())?;
     }
@@ -322,12 +340,14 @@ pub(super) fn apply_logging_profile(s: &Session, args: &Value) -> Result<Value, 
         "enabled": pr.params.iter().filter(|n|columns.iter().any(|(c,_)|c==*n)).count(),
         "unknown_to_current_ecu": unknown,
         "push": pushed.len(),
+        "push_100_hz": pushed.iter().filter(|(_, hz)| *hz == 100).count(),
+        "push_20_hz": pushed.iter().filter(|(_, hz)| *hz == 20).count(),
         "push_polled_instead": polled.len(),
     }))
 }
 
 pub(super) fn delete_logging_profile(s: &Session, args: &Value) -> Result<Value, String> {
-    if Stage::named(req_str(args, "name")?).is_some() {
+    if Stage::builtin(req_str(args, "name")?).is_some() {
         return Err("Built-in tuning profiles are read-only".into());
     }
     let store = s.store()?;

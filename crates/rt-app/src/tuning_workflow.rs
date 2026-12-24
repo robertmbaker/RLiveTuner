@@ -450,15 +450,17 @@ impl RtApp {
         if now.ecu_id != st.ecu_id || self.workflow.mode(&self.session, &now) != Some(live) {
             return Err("ECU or ROM changed during preparation.".into());
         }
-        let (source, image) = {
+        let (source, image, rom_id) = {
             let guard = self.session.rom.lock().unwrap();
-            let doc = &guard.as_ref().ok_or("Open a ROM first.")?.doc;
+            let rs = guard.as_ref().ok_or("Open a ROM first.")?;
+            let doc = &rs.doc;
             if review && (doc.origin != 0 || doc.image.len() != 1024 * 1024) {
                 return Err("A complete 1 MiB image starting at address zero is required.".into());
             }
             (
                 doc.path.clone().ok_or("ROM needs a source path.")?,
                 doc.image.clone(),
+                rs.store.roms[rs.rom_def_idx].id_string.clone(),
             )
         };
         let rom_path = Some(source.clone());
@@ -467,6 +469,11 @@ impl RtApp {
             None => source,
         };
         let path = save_revision(&source, &image)?;
+        // The revision is saved either way; Vehicles lists it if this fails.
+        let rom_id = rom_id.unwrap_or_default();
+        if let Err(e) = self.session.keep_saved_rom(&path, &rom_id) {
+            log::warn!("revision not listed under its vehicle: {e}");
+        }
         // Unless another ROM was opened meanwhile, its edits are in a file now.
         if let Some(rs) = self.session.rom.lock().unwrap().as_mut()
             && rs.doc.path == rom_path

@@ -50,6 +50,10 @@ impl VehicleList {
                 .list_vehicles()
                 .into_iter()
                 .map(|v| {
+                    // Backups, tuned images and files copied in by hand
+                    if let Err(e) = store.index_tunes(&v.id) {
+                        log::debug!("tunes of {} not indexed: {e}", v.id);
+                    }
                     let tunes = store.list_tunes(&v.id).map_or(0, |t| t.len());
                     let logs = store.list_logs(&v.id).map_or(0, |l| l.len());
                     (v, tunes, logs)
@@ -88,6 +92,11 @@ pub(super) fn vehicle_name(v: &Vehicle) -> String {
         .to_string()
 }
 
+/// Notes can have several lines; a row has room for one.
+fn one_line(notes: &str) -> String {
+    notes.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
@@ -107,6 +116,13 @@ fn show_file(path: &Path) {
     if let Some(dir) = path.parent() {
         open_folder(dir);
     }
+}
+
+/// The same file, whichever way its folder is written.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || a.file_name() == b.file_name()
+            && matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn open_folder(dir: &Path) {
@@ -481,11 +497,26 @@ impl RtApp {
                 self.mgr_note = format!("ECU ID {} added to this vehicle", v.ecu_id);
             }
         }
-        ui.label(
-            RichText::new(&self.mgr_vehicle_name)
-                .size(19.0)
-                .color(Color32::WHITE),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&self.mgr_vehicle_name)
+                    .size(19.0)
+                    .color(Color32::WHITE),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .button("Open vehicle folder")
+                    .on_hover_text(
+                        "Tunes, logs, notes, reports and settings of this vehicle. \
+                         Copy this folder to back it up or share it.",
+                    )
+                    .clicked()
+                    && let Some(store) = &self.mgr_store
+                {
+                    open_folder(&store.root().join("vehicles").join(&v.id));
+                }
+            });
+        });
         let matched = ecu_match(&status, &v);
         match matched {
             _ if conflict => {
@@ -641,7 +672,8 @@ impl RtApp {
                         let is_open = self
                             .mgr_store
                             .as_ref()
-                            .is_some_and(|s| open_path == Some(s.tune_path(&v.id, t)));
+                            .zip(open_path.as_ref())
+                            .is_some_and(|(s, open)| same_file(open, &s.tune_path(&v.id, t)));
                         self.tune_row(ui, &v.id, t, tunes.get(i + 1), is_open);
                     }
                 }
@@ -660,11 +692,13 @@ impl RtApp {
             "import" => "Imported",
             "save" => "Edited",
             "read" => "Read from ECU",
+            "flash" => "Written to ECU",
+            "file" => "Found in folder",
             other => other,
         };
         let mut details = format!("{} · {origin} · {}", fmt_time(t.created), fmt_size(t.size));
         if !t.notes.is_empty() {
-            details.push_str(&format!(" · {}", t.notes));
+            details.push_str(&format!(" · {}", one_line(&t.notes)));
         }
         let hover = format!(
             "From {}\nROM ID {}\nSHA-256 {}",
@@ -679,14 +713,6 @@ impl RtApp {
                     return;
                 };
                 theme::sticky_menu(ui, "…", |ui| {
-                    if ui.button("Rename and edit notes").clicked() {
-                        self.mgr_edit = Some(RowEdit {
-                            id: t.id.clone(),
-                            label: t.label.clone(),
-                            notes: t.notes.clone(),
-                        });
-                        ui.close();
-                    }
                     if ui.button("Show file").clicked() {
                         show_file(&path);
                         ui.close();
@@ -703,6 +729,17 @@ impl RtApp {
                         ui.close();
                     }
                 });
+                if ui
+                    .button("Notes")
+                    .on_hover_text("Name this tune and write notes about it")
+                    .clicked()
+                {
+                    self.mgr_edit = Some(RowEdit {
+                        id: t.id.clone(),
+                        label: t.label.clone(),
+                        notes: t.notes.clone(),
+                    });
+                }
                 if ui
                     .add_enabled(prior.is_some(), Button::new("Compare"))
                     .on_hover_text("Show what changed since the tune before this one")
@@ -731,13 +768,13 @@ impl RtApp {
         let mut save = false;
         let mut cancel = false;
         if let Some(edit) = &mut self.mgr_edit {
-            ui.horizontal_wrapped(|ui| {
-                if with_label {
-                    let label = egui::TextEdit::singleline(&mut edit.label).hint_text("Name");
-                    theme::text_field(ui, label.desired_width(180.0));
-                }
-                let notes = egui::TextEdit::singleline(&mut edit.notes).hint_text("Notes");
-                theme::text_field(ui, notes.desired_width(260.0));
+            if with_label {
+                let label = egui::TextEdit::singleline(&mut edit.label).hint_text("Name");
+                theme::text_field(ui, label.desired_width(f32::INFINITY));
+            }
+            let notes = egui::TextEdit::multiline(&mut edit.notes).hint_text("Notes");
+            theme::text_field(ui, notes.desired_rows(3).desired_width(f32::INFINITY));
+            ui.horizontal(|ui| {
                 save = ui.add(theme::primary_button("Save")).clicked();
                 cancel = ui.button("Cancel").clicked();
             });
@@ -804,7 +841,7 @@ impl RtApp {
             .map_or_else(|| l.file.clone(), |s| s.to_string_lossy().to_string());
         let mut details = format!("{} · {}", fmt_time(l.created), fmt_size(l.size));
         if !l.note.is_empty() {
-            details.push_str(&format!(" · {}", l.note));
+            details.push_str(&format!(" · {}", one_line(&l.note)));
         }
         let hover = format!(
             "From {}\nFiled under ECU {}",

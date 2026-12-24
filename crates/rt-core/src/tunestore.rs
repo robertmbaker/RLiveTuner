@@ -9,9 +9,13 @@
 //!     tunes.json        ROM revision records
 //!     logs.json         log records
 //!     dtc-reports/     completed active-code scans (one JSON per scan)
-//!     roms/             one copy per revision (name = <rev-id><ext>)
+//!     roms/             revisions (<rev-id><ext>), ECU backups, tuned images
 //!     logs/             one copy per log file
 //! ```
+//!
+//! Everything about a car stays under its directory, so copying that one
+//! directory exports it. `index_tunes` gives every image in `roms/` a
+//! record, so each one can carry a name and notes.
 //!
 //! Metadata stays human-editable JSON; ROM/log bytes are content-hashed
 //! (sha256) so a revision can always be proven identical to what was
@@ -21,13 +25,15 @@
 //! is identified on the bus and `rom_id` from the calibration token a
 //! ROM image declares (defs `id_string`). ROM revisions are filed only
 //! when the file's id matches the vehicle's `rom_id`; log files only
-//! when the connected ECU's id matches the vehicle's `ecu_id`. Nothing
-//! unidentified lands in a vehicle directory.
+//! when the connected ECU's id matches the vehicle's `ecu_id`. Images read
+//! from or written to that ECU are kept on the strength of the ECU match;
+//! their record has no `rom_id` until definitions identify them.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -73,7 +79,8 @@ pub struct TuneRev {
     pub sha256: String,
     pub size: u64,
     pub created: i64,
-    /// where it came from: "import", "save" (edited in-app), "flash"…
+    /// where it came from: "import", "save" (edited in-app), "read" (from
+    /// the ECU), "flash" (written to the ECU) or "file" (found in roms/)
     pub origin: String,
     /// calibration id the file declared when it was filed (gate proof)
     #[serde(default)]
@@ -171,6 +178,50 @@ pub enum DtcSource {
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Held while a tune list is read, changed and written back: the window and
+/// the tool threads both do that.
+static TUNE_LISTS: Mutex<()> = Mutex::new(());
+
+/// File types that count as a ROM image in `roms/`.
+const ROM_TYPES: [&str; 4] = ["bin", "hex", "smw", "sgen"];
+
+fn is_rom_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|e| ROM_TYPES.iter().any(|t| e.eq_ignore_ascii_case(t)))
+}
+
+/// The name a ROM file has in the list until the user gives it another.
+fn file_label(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or(path.as_os_str());
+    stem.to_string_lossy().into_owned()
+}
+
+/// Where a file came from, if it has exactly a name that the app gives:
+/// `<ecu id>-<date>-<time>.ecu-flash.bin` for a read, `….tuned-<n>.bin` for a
+/// tuning revision. Any other name proves nothing.
+fn origin_of(name: &str) -> &'static str {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(stem) = name.strip_suffix(".ecu-flash.bin") {
+        let parts: Vec<_> = stem.split('-').collect();
+        if let [ecu, date, time] = parts[..]
+            && ecu.bytes().all(|b| b.is_ascii_hexdigit())
+            && (date.len(), time.len()) == (8, 6)
+            && digits(date)
+            && digits(time)
+        {
+            return "read";
+        }
+    } else if let Some((_, n)) = name
+        .strip_suffix(".bin")
+        .and_then(|stem| stem.rsplit_once(".tuned-"))
+        && digits(n)
+    {
+        return "save";
+    }
+    "file"
+}
+
 fn now_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -254,6 +305,14 @@ fn stage_copy(dir: &Path, id: &str, src: &Path) -> Result<(String, String, u64)>
     fs::copy(src, &dst)?;
     let (sha, size) = sha256_of(&dst)?;
     Ok((name, sha, size))
+}
+
+/// Whether `rev` is the file `name` in `roms/`. File names ignore case on
+/// Windows.
+fn is_file(rev: &TuneRev, name: &str) -> bool {
+    rev.file
+        .strip_prefix("roms/")
+        .is_some_and(|f| f.eq_ignore_ascii_case(name))
 }
 
 pub struct Store {
@@ -540,44 +599,220 @@ impl Store {
                 v.rom_id
             )));
         }
+        if let Some(name) = self.rom_name(vid, src) {
+            return self.identify_listed(vid, &name, label, notes, rom_id);
+        }
+        self.edit_tunes(vid, |all| {
+            let id = new_id();
+            let (name, sha, size) = stage_copy(&self.vdir(vid).join("roms"), &id, src)?;
+            let rev = TuneRev {
+                id,
+                label: label.trim().to_string(),
+                notes: notes.trim().to_string(),
+                file: format!("roms/{name}"),
+                sha256: sha,
+                size,
+                created: now_epoch(),
+                origin: origin.to_string(),
+                rom_id: rom_id.to_string(),
+                source_path: src.display().to_string(),
+            };
+            all.push(rev.clone());
+            Ok(rev)
+        })
+    }
+
+    /// Read, change and write back a vehicle's tune list.
+    fn edit_tunes<T>(
+        &self,
+        vid: &str,
+        change: impl FnOnce(&mut Vec<TuneRev>) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = TUNE_LISTS.lock().unwrap_or_else(PoisonError::into_inner);
         let mut all = self.list_tunes(vid)?;
-        let id = new_id();
-        let (name, sha, size) = stage_copy(&self.vdir(vid).join("roms"), &id, src)?;
-        let rev = TuneRev {
-            id,
-            label: label.trim().to_string(),
-            notes: notes.trim().to_string(),
-            file: format!("roms/{name}"),
-            sha256: sha,
-            size,
-            created: now_epoch(),
-            origin: origin.to_string(),
-            rom_id: rom_id.to_string(),
-            source_path: src.display().to_string(),
+        let before = all.clone();
+        let out = change(&mut all)?;
+        if all != before {
+            write_json(&self.tune_file(vid), &all)?;
+        }
+        Ok(out)
+    }
+
+    /// The name of `path` if it lies in the vehicle's `roms/`.
+    pub fn rom_name(&self, vid: &str, path: &Path) -> Option<String> {
+        let (owner, name) = self.stored_rom(path)?;
+        (owner == vid).then_some(name)
+    }
+
+    /// The vehicle and name of a file that lies in some vehicle's `roms/`.
+    fn stored_rom(&self, path: &Path) -> Option<(String, String)> {
+        let path = std::path::absolute(path).ok()?;
+        let dir = fs::canonicalize(path.parent()?).ok()?;
+        let vehicles = fs::canonicalize(self.vdir("")).ok()?;
+        let inside = dir.strip_prefix(vehicles).ok()?;
+        let vid = inside.parent()?.to_str()?;
+        let own = inside.ends_with("roms") && Path::new(vid).components().count() == 1;
+        own.then(|| (vid.to_owned(), entry_name(&path)))
+    }
+
+    /// True for any file inside a vehicle's folder.
+    pub fn holds(&self, path: &Path) -> bool {
+        let dir = std::path::absolute(path)
+            .ok()
+            .and_then(|p| fs::canonicalize(p.parent()?).ok());
+        dir.zip(fs::canonicalize(self.vdir("")).ok())
+            .is_some_and(|(dir, vehicles)| dir.starts_with(vehicles))
+    }
+
+    /// Give every ROM image in `roms/` that has no record one, so it is
+    /// listed and can carry notes. Existing records and the files themselves
+    /// are never changed.
+    pub fn index_tunes(&self, vid: &str) -> Result<()> {
+        let dir = self.vdir(vid).join("roms");
+        if !dir.try_exists()? {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_rom_name(&name) && entry.file_type()?.is_file() {
+                names.push(name);
+            }
+        }
+        let unlisted = |all: &[TuneRev], name: &str| !all.iter().any(|t| is_file(t, name));
+        let listed = self.list_tunes(vid)?;
+        names.retain(|name| unlisted(&listed, name));
+        if names.is_empty() {
+            return Ok(());
+        }
+        names.sort();
+        self.edit_tunes(vid, |all| {
+            for name in names {
+                let path = dir.join(&name);
+                // A file that cannot be read now gets its record next time.
+                if unlisted(all, &name)
+                    && let Ok((sha256, size)) = sha256_of(&path)
+                {
+                    let written = fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    let written = written.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                    all.push(TuneRev {
+                        id: new_id(),
+                        label: file_label(&path),
+                        notes: String::new(),
+                        file: format!("roms/{name}"),
+                        sha256,
+                        size,
+                        created: written.map_or_else(now_epoch, |d| d.as_secs() as i64),
+                        origin: origin_of(&name).into(),
+                        rom_id: String::new(),
+                        source_path: path.display().to_string(),
+                    });
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Record what the definitions say about an image that already lies in
+    /// `roms/`. A name or note the user gave it is kept.
+    fn identify_listed(
+        &self,
+        vid: &str,
+        name: &str,
+        label: &str,
+        notes: &str,
+        rom_id: &str,
+    ) -> Result<TuneRev> {
+        self.index_tunes(vid)?;
+        self.edit_tunes(vid, |all| {
+            let rev = all
+                .iter_mut()
+                .find(|t| is_file(t, name))
+                .ok_or_else(|| Error::Config(format!("cannot read {name}")))?;
+            if rev.label == file_label(Path::new(name)) && !label.trim().is_empty() {
+                rev.label = label.trim().into();
+            }
+            if rev.notes.is_empty() {
+                rev.notes = notes.trim().into();
+            }
+            rev.rom_id = rom_id.into();
+            Ok(rev.clone())
+        })
+    }
+
+    /// The app wrote `path`. If it lies in a vehicle's `roms/`, list it there,
+    /// or bring its record's hash and origin up to date. False for any other
+    /// file.
+    pub fn rom_written(&self, path: &Path, origin: &str, rom_id: &str) -> Result<bool> {
+        let Some((vid, name)) = self.stored_rom(path) else {
+            return Ok(false);
         };
-        all.push(rev.clone());
-        write_json(&self.tune_file(vid), &all)?;
-        Ok(rev)
+        self.index_tunes(&vid)?;
+        self.edit_tunes(&vid, |all| {
+            if let Some(rev) = all.iter_mut().find(|t| is_file(t, &name)) {
+                (rev.sha256, rev.size) = sha256_of(path)?;
+                rev.origin = origin.into();
+                if !rom_id.is_empty() {
+                    rev.rom_id = rom_id.into();
+                }
+            }
+            Ok(true)
+        })
+    }
+
+    /// Keep the image written to this vehicle's ECU, unless the same bytes
+    /// are here already. Returns the new record.
+    pub fn keep_flashed(&self, vid: &str, src: &Path, image: &[u8]) -> Result<Option<TuneRev>> {
+        self.saved_vehicle(vid)?;
+        self.index_tunes(vid)?;
+        let sha256 = crate::sha256_hex(image);
+        self.edit_tunes(vid, |all| {
+            if all.iter().any(|t| t.sha256 == sha256) {
+                return Ok(None);
+            }
+            let id = new_id();
+            let file = format!("roms/{id}.bin");
+            fs::create_dir_all(self.vdir(vid).join("roms"))?;
+            fs::write(self.vdir(vid).join(&file), image)?;
+            let rev = TuneRev {
+                id,
+                label: file_label(src),
+                notes: String::new(),
+                file,
+                sha256,
+                size: image.len() as u64,
+                created: now_epoch(),
+                origin: "flash".into(),
+                rom_id: String::new(),
+                source_path: src.display().to_string(),
+            };
+            all.push(rev.clone());
+            Ok(Some(rev))
+        })
     }
 
     /// persists caller's label/notes edits
     pub fn update_tune(&self, vid: &str, rev: TuneRev) -> Result<()> {
-        let mut all = self.list_tunes(vid)?;
-        if let Some(slot) = all.iter_mut().find(|t| t.id == rev.id) {
-            *slot = rev;
-            write_json(&self.tune_file(vid), &all)
-        } else {
-            Err(Error::Config(format!("unknown tune rev in {vid}")))
-        }
+        self.edit_tunes(vid, |all| {
+            let slot = all
+                .iter_mut()
+                .find(|t| t.id == rev.id)
+                .ok_or_else(|| Error::Config(format!("unknown tune rev in {vid}")))?;
+            slot.label = rev.label;
+            slot.notes = rev.notes;
+            Ok(())
+        })
     }
 
     pub fn delete_tune(&self, vid: &str, rev_id: &str) -> Result<()> {
-        let mut all = self.list_tunes(vid)?;
-        let Some(index) = all.iter().position(|item| item.id == rev_id) else {
+        let removed = self.edit_tunes(vid, |all| {
+            let index = all.iter().position(|item| item.id == rev_id);
+            Ok(index.map(|i| all.remove(i)))
+        })?;
+        let Some(removed) = removed else {
             return Ok(());
         };
-        let removed = all.remove(index);
-        write_json(&self.tune_file(vid), &all)?;
         if let Err(e) = fs::remove_file(self.vdir(vid).join(removed.file))
             && e.kind() != std::io::ErrorKind::NotFound
         {
