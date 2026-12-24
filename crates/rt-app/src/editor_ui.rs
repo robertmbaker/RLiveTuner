@@ -9,7 +9,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 
 use rt_agent::hub::RomState;
-use rt_agent::registry;
+use rt_agent::registry::{self, RomCheck};
 use rt_core::maps::{RomDoc, TableDef};
 use rt_core::snapshot::{RamTableStatus, RamTuneSnapshot};
 
@@ -22,6 +22,9 @@ pub(super) enum EcuRamSync {
     /// (or the loaded ROM has no verifiable internal ID): no RAM-tuning
     /// checks were performed.
     RomMismatch,
+    /// The IDs match, but the ECU's checksum is that of another revision: no
+    /// RAM tuning. The open ROM can still be written to the ECU.
+    OtherRevision,
     /// Connected ECU matches the open ROM, but dynamic RAM tuning was not verified.
     Unsupported,
     /// Connected ECU matches the open ROM and dynamic RAM tuning is enabled.
@@ -44,6 +47,7 @@ pub(super) fn enumerate_ecu_ramtune(s: &Session) -> Option<EcuRamSync> {
     };
     match value["status"].as_str()? {
         "rom_mismatch" => Some(EcuRamSync::RomMismatch),
+        "revision_mismatch" => Some(EcuRamSync::OtherRevision),
         "unsupported" => Some(EcuRamSync::Unsupported),
         "ready" => Some(EcuRamSync::Ready {
             in_ram: value["in_ram"].as_u64()? as usize,
@@ -214,6 +218,9 @@ impl RtApp {
                             EcuRamSync::RomMismatch => {
                                 map.insert("ramtune_status".into(), json!("mismatch"));
                             }
+                            EcuRamSync::OtherRevision => {
+                                map.insert("ramtune_status".into(), json!("other_revision"));
+                            }
                             EcuRamSync::Unsupported => {
                                 map.insert("ramtune_status".into(), json!("unsupported"));
                             }
@@ -320,6 +327,7 @@ impl RtApp {
                 ui.spinner();
             }
         });
+        self.rom_check_row(ui);
         ram_window_summary(ui, &rt, st.connected, directory_verified, requires_refresh);
         if observed && let Some(message) = &rt.last_error {
             ui.colored_label(theme::WARN, message);
@@ -339,6 +347,57 @@ impl RtApp {
             egui::CollapsingHeader::new("RAM table tree")
                 .show(ui, |ui| self.ram_table_tree(ui, &rt, directory_verified));
         }
+    }
+
+    /// Whether the ECU holds the open ROM, and what to do if it does not.
+    fn rom_check_row(&mut self, ui: &mut Ui) {
+        let Some(check) = registry::ecu_rom_check(&self.session) else {
+            return;
+        };
+        let (color, text) = match check {
+            RomCheck::Checksum(sum) => (
+                theme::MUTED,
+                format!("ROM check passed: same calibration ID and checksum ({sum:08X})"),
+            ),
+            RomCheck::IdOnly => (
+                theme::MUTED,
+                "ROM check: same calibration ID. No checksum is known for this ROM, so an edited revision cannot be told apart"
+                    .into(),
+            ),
+            RomCheck::Accepted(sum) => (
+                theme::WARN,
+                format!("The ECU has another revision of this ROM (checksum {sum:08X}). You chose to use this one anyway"),
+            ),
+            RomCheck::OtherRevision { ecu, rom } => (
+                theme::WARN,
+                format!(
+                    "The ECU has another revision of this ROM: checksum {ecu:08X}, not {rom:08X}. RAM tuning is off. Open the ROM that is in the ECU, or write this one to it"
+                ),
+            ),
+        };
+        ui.colored_label(color, text);
+        if let RomCheck::OtherRevision { ecu, .. } = check {
+            let idle = !self.rom_loading && self.ram_sync_rx.is_none();
+            if ui
+                .add_enabled(idle, egui::Button::new("Use this ROM anyway"))
+                .on_hover_text(
+                    "Only if both files are the same firmware build with different map values, for example a tune that you saved but did not write. In another build the tables can be at other addresses",
+                )
+                .clicked()
+            {
+                self.accept_ecu_revision(ecu);
+            }
+        }
+    }
+
+    /// Tune the ECU's RAM from the open ROM although their checksums differ,
+    /// until that ROM is closed.
+    fn accept_ecu_revision(&mut self, checksum: u32) {
+        if let Some(rs) = self.session.rom.lock().unwrap().as_mut() {
+            log::warn!("user accepted the open ROM for an ECU with checksum {checksum:08X}");
+            rs.doc.accept_checksum(checksum);
+        }
+        self.start_ram_sync();
     }
 
     /// Every table in the ECU's RAM window, by what the ECU does with it.
@@ -802,6 +861,9 @@ fn rom_opened_note(v: &Value) -> String {
             } else {
                 note.push_str(" · ECU RAM tuning ready");
             }
+        }
+        Some("other_revision") => {
+            note.push_str(" · the ECU has another revision of this ROM (RAM tuning off)");
         }
         Some("unsupported") => note.push_str(" · ECU RAM-tune profile not verified"),
         Some("mismatch") => {

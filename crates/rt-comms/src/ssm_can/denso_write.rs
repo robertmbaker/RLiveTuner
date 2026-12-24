@@ -39,6 +39,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use rt_core::error::{Error, Result};
+pub use rt_core::rom_identity::{
+    A2TB_CHECKSUM_MAGIC, A2TB_CHECKSUM_STORE, A2TB_CHECKSUM_SUM_END, A2TB_CHECKSUM_SUM_START,
+    a2tb_quad_checksum,
+};
 
 use super::SsmCan;
 use super::denso_backup::{BackupProfile, BackupProgress, DensoSpec, KERN_MAGIC, hex_head};
@@ -753,42 +757,6 @@ impl SsmCan {
         }
         Ok(u32::from_be_bytes([r[5], r[6], r[7], r[8]]))
     }
-}
-
-/// A2TB000N quad checksum rule (verified against the accepted bench
-/// backup `a2tb000n-bench-20261203d.ecu-flash.bin` and MerpMod build
-/// output): the u32 BE at 0xFFB88 must equal
-/// `0x5AA5A55A − sum32BE(bytes 0x2000..=0xFFAF7)`.
-pub const A2TB_CHECKSUM_STORE: usize = 0x000F_FB88;
-pub const A2TB_CHECKSUM_SUM_START: usize = 0x2000;
-pub const A2TB_CHECKSUM_SUM_END: usize = 0x000F_FAF8; // exclusive
-pub const A2TB_CHECKSUM_MAGIC: u32 = 0x5AA5_A55A;
-
-/// Returns (ok, stored, required). A write of an image whose quad
-/// checksum does not close is refused (SPEC §14.3): the ECU application
-/// itself rejects a bad-checksum cal, so writing one would brick the
-/// running map until reflash.
-pub fn a2tb_quad_checksum(image: &[u8]) -> Option<(bool, u32, u32)> {
-    if image.len() < A2TB_CHECKSUM_STORE + 4 || image.len() < A2TB_CHECKSUM_SUM_END {
-        return None;
-    }
-    let mut sum = 0u32;
-    for a in (A2TB_CHECKSUM_SUM_START..A2TB_CHECKSUM_SUM_END).step_by(4) {
-        sum = sum.wrapping_add(u32::from_be_bytes([
-            image[a],
-            image[a + 1],
-            image[a + 2],
-            image[a + 3],
-        ]));
-    }
-    let required = A2TB_CHECKSUM_MAGIC.wrapping_sub(sum);
-    let stored = u32::from_be_bytes([
-        image[A2TB_CHECKSUM_STORE],
-        image[A2TB_CHECKSUM_STORE + 1],
-        image[A2TB_CHECKSUM_STORE + 2],
-        image[A2TB_CHECKSUM_STORE + 3],
-    ]);
-    Some((stored == required, stored, required))
 }
 
 /// Checksum correction for edited ROMs: recompute and patch the quad

@@ -33,6 +33,11 @@ fn hash_addr(addr: u32) -> u64 {
     h
 }
 
+use rt_core::rom_identity::A2TB_CHECKSUM_STORE;
+
+/// The simulated ROM's checksum. No real revision is known to have it.
+pub const SIM_ROM_CHECKSUM: u32 = 0x51A0_51A0;
+
 use rt_core::defs::{
     // builtin param-set addresses the drive cycle drives (rt_core::defs)
     E_AF_BASE,
@@ -135,6 +140,7 @@ impl EcuSim {
             ramtune: vec![0u8; (RAMTUNE_END - RAMTUNE_START) as usize],
             rom_bytes: (0x2000..)
                 .zip(*b"A2TBAM16")
+                .chain((A2TB_CHECKSUM_STORE as u32..).zip(SIM_ROM_CHECKSUM.to_be_bytes()))
                 .chain((0x93F4C..).zip(0xEFB00u32.to_be_bytes()))
                 .chain((0xEFBF8..).zip(RAMTUNE_START.to_be_bytes()))
                 .chain((0xEFBFC..).zip(RAMTUNE_END.to_be_bytes()))

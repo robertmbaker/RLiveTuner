@@ -474,10 +474,7 @@ fn worsening_trim_or_wrong_mode_rolls_back_and_busy_commands_cannot_write() {
         on: false
     }));
     let (reply, rx) = std::sync::mpsc::channel();
-    r.w.command(WorkerCommand::RamTunePullSnapshot {
-        rom_id: None,
-        reply,
-    });
+    r.w.command(WorkerCommand::RamTunePullSnapshot { rom: None, reply });
     assert!(rx.recv().unwrap().is_err());
     r.inject(0xff764c, 1.07);
     for _ in 0..22 {

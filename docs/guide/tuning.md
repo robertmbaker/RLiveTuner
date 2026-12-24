@@ -56,6 +56,17 @@ For experimental monitored MAF and VE trials, read the [Tune Assist limits and r
 
 **Live tuning** requires compatible modified MerpMod firmware and a verified RAM window. The patch catalog reports each feature separately. An advertised stream or another verified patch cannot establish live tuning support.
 
+The Editor also checks that the ECU holds the ROM you opened. Look for the result under **ECU patch catalog & RAM window**:
+
+| Result | Meaning |
+| --- | --- |
+| **ROM check passed** | The calibration ID and checksum match. RAM tuning is allowed. |
+| **ROM check: same calibration ID** | No checksum is known for this kind of ROM, so only the ID was compared. Make sure yourself that you opened the right revision. |
+| **The ECU has another revision of this ROM** | The ID matches but the checksum does not. RAM tuning is off. Open the ROM that is in the ECU, or write the open one to it. |
+| **Connected ECU ROM does not match** | The ECU runs a different calibration. RAM tuning is off. |
+
+**Use this ROM anyway** turns RAM tuning on for another revision until you close the ROM. Use it only if both files are the same firmware build with different map values, for example a tune that you saved but did not write. In another build the tables can be at other addresses, and a RAM edit can change something else. The simulator has its own checksum, so a full ROM image needs this button there.
+
 ![Live tuning toolbar with the power-loss warning and Capture RAM and review write button.](images/tuning-live.png)
 
 **Power loss or a key cycle can erase RAM edits.** Finish live tuning, capture the tables and write the resulting ROM before ending the session. If writing is unavailable, preserve the file and treat the ECU calibration as unconfirmed.

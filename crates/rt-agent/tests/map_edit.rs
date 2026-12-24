@@ -2,7 +2,9 @@
 //! fixtures): ROM and RAM targets must produce the same values.
 
 use rt_agent::{hub::Session, registry};
+use rt_comms::ecusim::SIM_ROM_CHECKSUM;
 use rt_comms::worker::WorkerCommand;
+use rt_core::rom_identity::flashed_checksum;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -444,6 +446,106 @@ fn live_tune_commands_ask_for_a_state_instead_of_flipping_it() {
     }
     f.call("ramtune_enable", name()).unwrap();
     assert!(state().2.unwrap().contains("no RAM slot"));
+}
+
+/// Make the fixture's ROM a full image that an ECU holds with `checksum`.
+fn full_image(f: &Fixture, checksum: u32) -> Vec<u8> {
+    let mut image = fs::read(f.dir.join("a.bin")).unwrap();
+    image.resize(0x10_0000, 0);
+    let mut put = |at: usize, v: u32| image[at..at + 4].copy_from_slice(&v.to_be_bytes());
+    put(0xFFB80, 0x2000);
+    put(0xFFB84, 0xF_FAF7);
+    put(0x8000, 0);
+    let without = flashed_checksum(&image).unwrap();
+    image[0x8000..0x8004].copy_from_slice(&without.wrapping_sub(checksum).to_be_bytes());
+    assert_eq!(flashed_checksum(&image), Some(checksum));
+    image
+}
+
+#[test]
+fn ram_tuning_needs_the_revision_that_is_in_the_ecu() {
+    let f = Fixture::new("revision");
+    let open = |name: &str, checksum: u32| {
+        let rom = f.dir.join(name);
+        fs::write(&rom, full_image(&f, checksum)).unwrap();
+        let args =
+            json!({"rom_path": rom, "defs_path": f.dir.join("a.xml"), "discard_unsaved": true});
+        f.call("open_rom", args).unwrap();
+    };
+    let last_error = || {
+        let (reply, recv) = std::sync::mpsc::channel();
+        f.s.command(WorkerCommand::RamTuneBarrier { reply });
+        let rt = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        rt.last_error.clone().unwrap_or_default()
+    };
+    let set = || json!({"op":"set","cells":[[0,0]],"value":70});
+    let sync = || f.call("ramtune_sync", json!({})).unwrap();
+
+    open("ecu.bin", SIM_ROM_CHECKSUM);
+    f.load_ram();
+    let found = sync();
+    assert_eq!(
+        (&found["status"], &found["rom_check"]),
+        (&json!("ready"), &json!("checksum"))
+    );
+    f.edit("ram", set()).unwrap();
+
+    // The same calibration ID with other values.
+    open("other.bin", 0x1234);
+    let found = sync();
+    assert_eq!(found["status"], "revision_mismatch");
+    assert_eq!(found["ecu_checksum"], format!("{SIM_ROM_CHECKSUM:08X}"));
+    assert_eq!(found["rom_checksum"], "00001234");
+    assert!(f.edit("ram", set()).unwrap_err().contains("no RAM copies"));
+    for tool in ["ramtune_load_table", "ramtune_enable", "ramtune_release"] {
+        f.call(tool, json!({"name":"T"})).unwrap();
+        assert!(last_error().contains("another revision"), "{tool}");
+    }
+    for tool in ["commit_live_tune_to_rom", "copy_ram_table_to_rom"] {
+        for pull in [true, false] {
+            assert!(f.call(tool, json!({"name":"T","pull":pull})).is_err());
+        }
+    }
+    assert_eq!(f.rom_raw(), CELLS);
+
+    // Only the user can say that the difference does not matter.
+    let accept = |checksum| {
+        let mut rom = f.s.rom.lock().unwrap();
+        rom.as_mut().unwrap().doc.accept_checksum(checksum);
+    };
+    accept(1);
+    assert_eq!(sync()["status"], "revision_mismatch");
+    accept(SIM_ROM_CHECKSUM);
+    assert_eq!(sync()["rom_check"], "accepted_by_user");
+    f.call("copy_ram_table_to_rom", json!({"name":"T"}))
+        .unwrap();
+    assert_eq!(f.rom_raw()[0], 140);
+
+    // It lasts until the ROM is opened again.
+    open("other.bin", 0x1234);
+    assert_eq!(sync()["status"], "revision_mismatch");
+}
+
+#[test]
+fn editing_and_saving_the_ecus_rom_keeps_it_usable_for_ram_tuning() {
+    let f = Fixture::new("saved-revision");
+    let rom = f.dir.join("ecu.bin");
+    fs::write(&rom, full_image(&f, SIM_ROM_CHECKSUM)).unwrap();
+    let args = json!({"rom_path": rom, "defs_path": f.dir.join("a.xml")});
+    f.call("open_rom", args).unwrap();
+    f.load_ram();
+    let check = || f.call("ramtune_sync", json!({})).unwrap()["rom_check"].clone();
+    f.edit("rom", json!({"op":"set","cells":[[0,0]],"value":70}))
+        .unwrap();
+    assert_eq!(check(), "checksum");
+    let saved = f.dir.join("tuned.bin");
+    f.call("save_rom", json!({"path": saved})).unwrap();
+    assert_eq!(check(), "checksum");
+    // Opened later, the saved tune is not what the ECU holds.
+    let args = json!({"rom_path": saved, "defs_path": f.dir.join("a.xml")});
+    f.call("open_rom", args).unwrap();
+    let found = f.call("ramtune_sync", json!({})).unwrap();
+    assert_eq!(found["status"], "revision_mismatch");
 }
 
 #[test]

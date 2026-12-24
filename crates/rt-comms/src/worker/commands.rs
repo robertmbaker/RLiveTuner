@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rt_core::error::{Error, Result};
+use rt_core::rom_identity::{A2TB_CHECKSUM_STORE, RomIdentity};
 use rt_core::security::KEYMAT_A2TB000N_CAN;
 use rt_core::snapshot::RamTuneSnapshot;
 use rt_core::tunestore::StoredScan;
@@ -30,6 +31,29 @@ use crate::ssm_can::denso_write::{FlashWriteReport, WriteProgress, a2tb_quad_che
 use crate::ssm_can::{Endpoint, SsmCan};
 
 const FINISH_WRITE_FIRST: &str = "A flash write did not finish. Retry it or restore the backup first, and do not power-cycle the ECU";
+
+/// Read the ECU's internal ID, and its checksum if `rom` has one to compare
+/// with, in one A8 request. `None` if the ID is not that of `rom`.
+fn read_rom_identity(client: &mut SsmCan, rom: &RomIdentity) -> Result<Option<Option<u32>>> {
+    let (addr, id) = &rom.id;
+    if rom.checksums.is_empty() {
+        let found = client.read_consecutive(*addr, id.len())?;
+        return Ok((found == *id).then_some(None));
+    }
+    let store = A2TB_CHECKSUM_STORE as u32;
+    let addrs: Vec<u32> = (*addr..).take(id.len()).chain(store..store + 4).collect();
+    let bytes = client.read_addresses(&addrs)?;
+    let (found, checksum) = bytes.split_at(id.len());
+    let checksum = checksum.iter().fold(0, |sum, b| sum << 8 | u32::from(*b));
+    Ok((found == &id[..]).then_some(Some(checksum)))
+}
+
+/// Remember what the ECU runs. A checksum that was not read stays as known.
+fn note_rom(rt: &mut RamTuneSnapshot, rom: &RomIdentity, checksum: Option<u32>) {
+    let same = rt.rom_id.as_ref() == Some(&rom.id);
+    rt.rom_checksum = checksum.or(rt.rom_checksum.filter(|_| same));
+    rt.rom_id = Some(rom.id.clone());
+}
 
 impl Worker {
     pub(super) fn command(&mut self, cmd: WorkerCommand) {
@@ -175,14 +199,11 @@ impl Worker {
                 let _ = reply.send(self.read_ram_block(address, length, expected_ecu_id, deadline));
             }
             WorkerCommand::RamTuneInit => self.ramtune(RtOp::Init),
-            WorkerCommand::RamTuneProbe {
-                expected_rom_id,
-                reply,
-            } => {
-                let _ = reply.send(self.probe_ramtune(expected_rom_id));
+            WorkerCommand::RamTuneProbe { rom, reply } => {
+                let _ = reply.send(self.probe_ramtune(rom));
             }
-            WorkerCommand::RamTunePullSnapshot { rom_id, reply } => {
-                let _ = reply.send(self.pull_ramtune(rom_id));
+            WorkerCommand::RamTunePullSnapshot { rom, reply } => {
+                let _ = reply.send(self.pull_ramtune(rom.as_ref()));
             }
             WorkerCommand::RamTuneBarrier { reply } => {
                 self.publish_ramtune();
@@ -196,8 +217,8 @@ impl Worker {
             } => {
                 let _ = reply.send(self.adopt_ramtune(connection_epoch, pull_seq, tables));
             }
-            WorkerCommand::RamTuneForRom { rom_id, commands } => {
-                if self.ecu_runs(rom_id) {
+            WorkerCommand::RamTuneForRom { rom, commands } => {
+                if self.ecu_runs(&rom) {
                     commands.into_iter().for_each(|cmd| self.command(cmd));
                 }
             }
@@ -295,26 +316,29 @@ impl Worker {
         log::info!("adapter connected: {label}");
     }
 
-    /// Whether the ECU runs the ROM with this internal ID. If not, `rt` says
-    /// so, and nothing may be written to its RAM or copied from it.
-    fn ecu_runs(&mut self, (addr, id): (u32, Vec<u8>)) -> bool {
+    /// Whether the ECU runs this ROM. If not, `rt` says so, and nothing may
+    /// be written to its RAM or copied from it.
+    fn ecu_runs(&mut self, rom: &RomIdentity) -> bool {
         if !self.link_for_ramtune() {
             self.publish_ramtune();
             return false;
         }
         let error = match self.client.as_mut().filter(|_| self.st.connected) {
             None => "no adapter connected".into(),
-            Some(client) => match client.read_consecutive(addr, id.len()) {
-                Ok(found) if found == id => {
-                    self.rt.rom_id = Some((addr, id));
-                    return true;
+            Some(client) => match read_rom_identity(client, rom) {
+                Ok(Some(checksum)) => {
+                    note_rom(&mut self.rt, rom, checksum);
+                    if rom.accepts(checksum) {
+                        return true;
+                    }
+                    "The ECU has another revision of the open ROM: the calibration ID is the same, the checksum is not. Nothing was changed.".into()
                 }
-                Ok(_) => {
+                Ok(None) => {
                     // What another ROM proved stays true.
-                    self.rt.rom_id.take_if(|known| *known == (addr, id));
+                    self.rt.rom_id.take_if(|known| *known == rom.id);
                     "The ECU does not run the open ROM. Nothing was changed.".into()
                 }
-                Err(e) => format!("Nothing was changed. Cannot check the ECU's ROM ID: {e}"),
+                Err(e) => format!("Nothing was changed. Cannot check the ECU's ROM: {e}"),
             },
         };
         log::warn!("ramtune: {error}");
@@ -325,24 +349,23 @@ impl Worker {
         false
     }
 
-    fn probe_ramtune(
-        &mut self,
-        expected_rom_id: Option<(u32, Vec<u8>)>,
-    ) -> Result<Option<RamTuneSnapshot>> {
+    fn probe_ramtune(&mut self, rom: Option<RomIdentity>) -> Result<Option<RamTuneSnapshot>> {
         let Some(client) = self.client.as_mut().filter(|_| self.st.connected) else {
             return Ok(None);
         };
-        if let Some((id_addr, expected)) = &expected_rom_id
-            && client.read_consecutive(*id_addr, expected.len())? != *expected
-        {
-            // Connected ECU ROM does not match the open ROM:
-            // clear any stale RAM-tune state and skip all RAM-tune checks.
-            self.forget_ramtune();
-            return Ok(None);
+        let mut found = None;
+        if let Some(rom) = &rom {
+            found = read_rom_identity(client, rom)?;
+            if found.is_none() {
+                // Connected ECU ROM does not match the open ROM:
+                // clear any stale RAM-tune state and skip all RAM-tune checks.
+                self.forget_ramtune();
+                return Ok(None);
+            }
         }
         self.ramtune(RtOp::Probe);
-        if expected_rom_id.is_some() {
-            self.rt.rom_id = expected_rom_id;
+        if let (Some(rom), Some(checksum)) = (&rom, found) {
+            note_rom(&mut self.rt, rom, checksum);
         }
         self.publish_ramtune();
         match self.rt.last_error.clone() {
@@ -351,9 +374,9 @@ impl Worker {
         }
     }
 
-    fn pull_ramtune(&mut self, rom_id: Option<(u32, Vec<u8>)>) -> Result<RamTuneSnapshot> {
+    fn pull_ramtune(&mut self, rom: Option<&RomIdentity>) -> Result<RamTuneSnapshot> {
         let before = self.rt.pull_seq;
-        if rom_id.is_none_or(|id| self.ecu_runs(id)) {
+        if rom.is_none_or(|rom| self.ecu_runs(rom)) {
             self.ramtune(RtOp::Init);
             self.publish_ramtune();
         }

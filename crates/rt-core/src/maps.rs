@@ -17,6 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::fsutil::write_atomic;
+use crate::rom_identity::flashed_checksum;
 use crate::{Error, Result};
 
 // ---------------------------------------------------------------------------
@@ -152,6 +153,10 @@ pub struct RomDoc {
     rom_only: HashSet<u32>,
     /// the image as it was last read from or written to a file
     saved: Vec<u8>,
+    /// ECU checksums of the revisions in files: as opened, then as saved
+    revisions: Vec<u32>,
+    /// another ECU checksum the user has accepted for this ROM
+    accepted: Option<u32>,
 }
 
 impl RomDoc {
@@ -174,16 +179,20 @@ impl RomDoc {
         // pristine copy for revert_table; load is the single choke point so
         // no caller can forget after_load() and silently break revert
         let orig = image.clone();
-        Ok(RomDoc {
+        let mut doc = RomDoc {
             path: Some(path.to_path_buf()),
             origin,
             style,
-            saved: image.clone(),
+            saved: Vec::new(),
             image,
             orig,
             edited: HashSet::new(),
             rom_only: HashSet::new(),
-        })
+            revisions: Vec::new(),
+            accepted: None,
+        };
+        doc.mark_saved(doc.image.clone());
+        Ok(doc)
     }
 
     /// re-snapshot the pristine baseline (call after bank-window rebasing)
@@ -199,7 +208,38 @@ impl RomDoc {
 
     /// `image` is now in a file.
     pub fn mark_saved(&mut self, image: Vec<u8>) {
+        if self.origin == 0
+            && let Some(checksum) = flashed_checksum(&image)
+        {
+            self.revisions.retain(|known| *known != checksum);
+            self.revisions.push(checksum);
+        }
         self.saved = image;
+    }
+
+    /// The checksum an ECU holds once the latest saved revision is in it.
+    pub fn checksum(&self) -> Option<u32> {
+        self.revisions.last().copied()
+    }
+
+    /// Checksums of the ECUs this ROM belongs to. Empty if it has no known
+    /// checksum.
+    pub fn ecu_checksums(&self) -> Vec<u32> {
+        self.revisions
+            .iter()
+            .copied()
+            .chain(self.accepted)
+            .collect()
+    }
+
+    /// Whether an ECU with this checksum only counts because the user said so.
+    pub fn accepted_by_user(&self, checksum: u32) -> bool {
+        self.accepted == Some(checksum) && !self.revisions.contains(&checksum)
+    }
+
+    /// The user wants to use this ROM with an ECU that holds another revision.
+    pub fn accept_checksum(&mut self, checksum: u32) {
+        self.accepted = Some(checksum);
     }
 
     /// The file that held these changes is gone.
@@ -217,7 +257,7 @@ impl RomDoc {
         } else {
             write_atomic(path, &self.image)?;
         }
-        self.saved.clone_from(&self.image);
+        self.mark_saved(self.image.clone());
         Ok(())
     }
 
@@ -2239,6 +2279,8 @@ mod tests {
             edited: HashSet::new(),
             rom_only: HashSet::new(),
             saved: Vec::new(),
+            revisions: Vec::new(),
+            accepted: None,
         };
         let text = String::from_utf8(doc.to_ihex()).unwrap();
         let (origin, img, style) = parse_ihex(&text).unwrap();
@@ -2421,6 +2463,8 @@ mod tests {
             edited: HashSet::new(),
             rom_only: HashSet::new(),
             saved: Vec::new(),
+            revisions: Vec::new(),
+            accepted: None,
         };
         doc.image[0x2000..0x2008].copy_from_slice(b"MAINXBIN");
         for (i, v) in [100u8, 110, 120, 130].iter().enumerate() {

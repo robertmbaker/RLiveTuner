@@ -209,7 +209,8 @@ fn build_review(
     let rs = rom
         .as_ref()
         .ok_or("Open the matching calibration in Editor")?;
-    let ram = s.worker.ramtune.load_full();
+    let ram = crate::registry::ram_of_open_rom(s, rs)
+        .ok_or("The ECU is not known to run the open ROM. Refresh the RAM tables in the Editor")?;
     if window.epoch != ram.connection_epoch {
         return Err("ECU changed. Refresh RAM and log again.".into());
     }

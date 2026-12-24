@@ -393,7 +393,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "ramtune_sync",
-            desc: "verify the connected ECU's ROM matches the open ROM; if it matches, probe dynamic RAM tuning and register/adopt every table already in ECU RAM",
+            desc: "verify the connected ECU's ROM matches the open ROM by internal ID and, where the ROM has a known one, checksum (status revision_mismatch: same ID, other checksum); if it matches, probe dynamic RAM tuning and register/adopt every table already in ECU RAM",
             action: true,
             schema: json!({"type":"object","properties":{}}),
         },

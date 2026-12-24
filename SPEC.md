@@ -329,6 +329,17 @@ ID, B7 dispatch pointer and the writer's two linked window bounds. Supported
 profiles are A2TBAM16 `[0xFFB124, 0xFFBF90)` and A2UIAM16
 `[0xFFB974, 0xFFBD00)`. Unknown or default-off images do not fall back to an
 A2TB window. The profile check is repeated before a B7 push.
+Before RAM commands, RAM-to-ROM copies and Tune Assist proposals, the ECU must
+also be known to run the open ROM. One A8 request reads the internal ID and the
+OEM checksum at `0xFFB88`. The checksum is compared with the value computed
+from the open image as it was opened or saved in this session, not the value
+stored in the file: edited files keep an old one until a write corrects it.
+The same ID with another checksum is another revision and is refused; only the
+user can accept it, in the Editor, until the ROM is closed. Images without the
+record `00002000 000FFAF7` at `0xFFB80`, or not loaded at address 0, are
+matched by ID alone, and the Editor says so. The checksum is a 32-bit sum over
+`0x2000..=0xFFAF7`: it tells revisions apart but proves no byte-for-byte match.
+`ramtune_disable` needs no match, since going back to ROM is safe on any ECU.
 Initial, refresh, and recovery pulls all request at most 56 addresses per
 A8 transaction. On CAN/OpenPort the legacy 82-address request can time out
 without returning a short reply to adapt to.
@@ -358,8 +369,8 @@ pushes and other profiles keep per-write verification. A failed push
 requires a fresh window pull before another edit or activation; the pull
 replaces the unverified staged state rather than replaying it. The
 Editor tab shows live-tune state per table (loaded-to-RAM spinner,
-in-RAM/running indicators, `ramtune_status` ready/unsupported/mismatch
-per connected ECU). Its ECU patch catalog & RAM window panel shows the
+in-RAM/running indicators, `ramtune_status`
+ready/unsupported/other_revision/mismatch per connected ECU). Its ECU patch catalog & RAM window panel shows the
 allocated/active/pending table tree and verified remaining space. An
 unknown extent or uncertain write makes remaining space unknown, not
 zero. Select an adopted table to use the existing table-scoped controls.
@@ -404,7 +415,8 @@ Start was on).
 **Additional registry tools** — beyond the tools named above, the
 registry also carries: logging-profile tools (`list_logging_params`,
 `list/save/apply/delete_logging_profile`), `edit_map_axis` (edit one X/Y
-breakpoint), `ramtune_sync` (verify open ROM vs ECU flash, then probe +
+breakpoint), `ramtune_sync` (compare the ECU's ROM ID and checksum with the
+open ROM, status `revision_mismatch` if only the checksum differs, then probe +
 adopt every table already in ECU RAM), `read_csv_log` (OpenPort-shaped
 CSV: duration, per-column min/max/mean, windowed downsampled rows), the
 vehicle-store tools (`list_vehicles`, `get_vehicle`, `create_vehicle`,
@@ -432,7 +444,8 @@ per-session). Every action-tool execution appends an audit record
    cycle and reconnect to the same ECU before live discovery.
 2. Match the ROM to the connected ECU. An identity mismatch or failed
    probe blocks guided write preparation. A matching ECU without a verified
-   RAM window uses standard reflash editing.
+   RAM window, or with another revision of the same calibration ID (§6), uses
+   standard reflash editing.
 3. For live tuning, finish RAM work and stop logging. Pull the current
    window, reject pending or unmapped tables and copy allocated cell blocks
    into the editor image. Keep ROM-side edits outside those blocks. Warn

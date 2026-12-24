@@ -83,6 +83,9 @@ pub struct RamTuneSnapshot {
     /// The internal ID (24-bit address and bytes) this ECU was last found to
     /// hold. The tables are only meaningful for a ROM that has the same.
     pub rom_id: Option<(u32, Vec<u8>)>,
+    /// The ROM checksum read from this ECU along with `rom_id`, if it was
+    /// asked for. It differs between revisions that share an ID.
+    pub rom_checksum: Option<u32>,
 }
 
 impl RamTuneSnapshot {

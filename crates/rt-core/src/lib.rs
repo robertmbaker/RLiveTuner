@@ -14,6 +14,7 @@ pub mod maps;
 pub mod marker;
 pub mod params;
 pub mod patch_catalog;
+pub mod rom_identity;
 pub mod security;
 pub mod snapshot;
 pub mod ssm;

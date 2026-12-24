@@ -831,6 +831,10 @@ impl RtApp {
                         EcuRamSync::Unsupported => {
                             "ECU connected · ECU RAM-tune profile not verified".into()
                         }
+                        EcuRamSync::OtherRevision => {
+                            "ECU connected · the ECU has another revision of this ROM (RAM tuning off)"
+                                .into()
+                        }
                         EcuRamSync::RomMismatch => {
                             "ECU connected · connected ECU ROM does not match (RAM tuning skipped)"
                                 .into()

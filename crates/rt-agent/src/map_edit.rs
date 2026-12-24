@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 
 use crate::args::req_str;
 use crate::hub::Session;
-use crate::registry::{allocated_table, ecu_cell_addr, find_table, open_rom_id, ram_of_open_rom};
+use crate::registry::{
+    allocated_table, ecu_cell_addr, find_table, open_rom_identity, ram_of_open_rom,
+};
 
 #[derive(Clone)]
 enum Edit {
@@ -293,7 +295,7 @@ fn edit_ram(
     sel: &Selection,
     scale: usize,
 ) -> Result<Value, String> {
-    let (t, ecu_addr, rom_bytes, rom_id, rt) = {
+    let (t, ecu_addr, rom_bytes, rom, rt) = {
         let g = s.rom.lock().unwrap();
         let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
         let tables = &rs.store.roms[rs.rom_def_idx].tables;
@@ -303,10 +305,10 @@ fn edit_ram(
         }
         let (ecu_addr, len) = ecu_cell_addr(rs, t)?;
         let rom_bytes = t.addr.and_then(|a| rs.doc.get(a, len)).map(|b| b.to_vec());
-        let rom_id = open_rom_id(rs)?;
+        let rom = open_rom_identity(rs)?;
         let rt = ram_of_open_rom(s, rs)
             .ok_or("no RAM copies of the open ROM's tables (ramtune_load_table first)")?;
-        (t.clone(), ecu_addr, rom_bytes, rom_id, rt)
+        (t.clone(), ecu_addr, rom_bytes, rom, rt)
     };
     let tname = t.name.trim().to_string();
     let scale = scale.min(t.scalings.len().saturating_sub(1));
@@ -347,7 +349,7 @@ fn edit_ram(
         }),
     };
     s.command(WorkerCommand::RamTuneForRom {
-        rom_id,
+        rom,
         commands: vec![command],
     });
     Ok(json!({"op": op, "target": "ram", "table": tname,

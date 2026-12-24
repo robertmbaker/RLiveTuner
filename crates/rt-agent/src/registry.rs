@@ -20,8 +20,8 @@ mod rom;
 mod vehicles;
 
 pub use catalog::{ToolDef, tools};
-pub(crate) use ramtune::{allocated_table, open_rom_id};
-pub use ramtune::{ram_of_open_rom, rom_edits_at_risk};
+pub use ramtune::{RomCheck, ecu_rom_check, ram_of_open_rom, rom_edits_at_risk};
+pub(crate) use ramtune::{allocated_table, open_rom_identity};
 pub(crate) use rom::{ecu_cell_addr, find_table};
 
 /// Tools that NEVER run without an explicit human confirmation, even

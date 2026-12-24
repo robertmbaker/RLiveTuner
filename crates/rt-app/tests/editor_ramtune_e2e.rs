@@ -469,3 +469,77 @@ fn disconnect_reconnect_revalidates_matching_rom_and_skips_mismatched_rom() {
     assert!(!session_ref.worker.ramtune.load().probed);
     assert!(!session_ref.worker.ramtune.load().supported);
 }
+
+#[test]
+fn another_revision_of_the_ecus_rom_can_be_written_but_not_ram_tuned_until_accepted() {
+    use egui::{Event, Modifiers, PointerButton};
+    let (rom, defs) = make_test_rom_and_defs("A2TBAM16", "revision");
+    let mut image = std::fs::read(&rom).unwrap();
+    image.resize(0x10_0000, 0);
+    image[0xFFB80..0xFFB84].copy_from_slice(&0x2000u32.to_be_bytes());
+    image[0xFFB84..0xFFB88].copy_from_slice(&0xF_FAF7u32.to_be_bytes());
+    std::fs::write(&rom, image).unwrap();
+
+    let session = Session::start(30, None);
+    session.connect("mock").expect("connect mock");
+    let t0 = Instant::now();
+    while !session.worker.status.load().connected {
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut app = RtApp::new(session, "mock", "editor", "");
+    app.rom_path_text = rom.display().to_string();
+    app.defs_path_text = defs.display().to_string();
+    app.open_rom_now();
+
+    let ctx = Context::default();
+    let frame = |app: &mut RtApp, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_max(
+                egui::Pos2::ZERO,
+                egui::pos2(1360.0, 890.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.draw_frame(ui));
+        out.textures_delta.clear();
+        out
+    };
+    let wait = |app: &mut RtApp, text: &str| {
+        let t0 = Instant::now();
+        loop {
+            let out = frame(app, vec![]);
+            if has_text(&out, text) {
+                return out;
+            }
+            let seen: Vec<_> = texts(&out).into_iter().map(|(t, _)| t).collect();
+            assert!(t0.elapsed() < Duration::from_secs(10), "{text}: {seen:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let out = wait(
+        &mut app,
+        "has another revision of this ROM (RAM tuning off)",
+    );
+    assert!(has_text(&out, "RAM tuning is off"));
+    let out = wait(&mut app, "Use this ROM anyway");
+    let (_, button) = texts(&out)
+        .into_iter()
+        .find(|(t, _)| t == "Use this ROM anyway")
+        .unwrap();
+    let pos = button.center();
+    frame(&mut app, vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        let click = Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut app, vec![click]);
+    }
+    let out = wait(&mut app, "ECU RAM tuning ready");
+    assert!(has_text(&out, "You chose to use this one anyway"));
+    assert!(!has_text(&out, "Use this ROM anyway"));
+}

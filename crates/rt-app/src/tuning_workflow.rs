@@ -51,7 +51,7 @@ impl Workflow {
         self.record(
             match result["ramtune_status"].as_str() {
                 Some("ready") => Some(true),
-                Some("unsupported") => Some(false),
+                Some("unsupported" | "other_revision") => Some(false),
                 _ => None,
             },
             session,
@@ -62,7 +62,7 @@ impl Workflow {
         self.record(
             match sync {
                 EcuRamSync::Ready { .. } => Some(true),
-                EcuRamSync::Unsupported => Some(false),
+                EcuRamSync::Unsupported | EcuRamSync::OtherRevision => Some(false),
                 _ => None,
             },
             session,

@@ -29,6 +29,7 @@ use crossbeam_channel::{Sender, bounded};
 use rt_core::error::{Error, Result};
 use rt_core::gauges::Dashboard;
 use rt_core::loggerdef::LoggerDef;
+use rt_core::rom_identity::RomIdentity;
 use rt_core::snapshot::{ParamSnapshot, RamTuneSnapshot, SampleFrame, WorkerStatus};
 use rt_core::translator::Translator;
 use rt_core::tunestore::StoredScan;
@@ -162,19 +163,20 @@ pub enum WorkerCommand {
     RamTuneInit,
     /// Probe whether the connected ECU has MerpMod dynamic RAM tuning
     /// enabled and pull its current directory/window if so.
-    /// When `expected_rom_id` is `Some((ecu_addr, bytes))`, first reads
-    /// `bytes.len()` bytes from the ECU at `ecu_addr`; if they do not match,
-    /// invalidates any stale RAM-tune state, skips all RAM-tuning checks,
-    /// and replies `Ok(None)`. Unlike RamTunePullSnapshot, an unsupported
-    /// firmware or unconnected bus leaves `last_error` clear.
+    /// With a `rom`, first reads its internal ID and checksum from the ECU.
+    /// Another ID invalidates any stale RAM-tune state, skips all RAM-tuning
+    /// checks and replies `Ok(None)`. Another revision is still read: use
+    /// [`RomIdentity::runs_on`] before taking the tables for the ROM's own.
+    /// Unlike RamTunePullSnapshot, an unsupported firmware or unconnected bus
+    /// leaves `last_error` clear.
     RamTuneProbe {
-        expected_rom_id: Option<(u32, Vec<u8>)>,
+        rom: Option<RomIdentity>,
         reply: std::sync::mpsc::Sender<Result<Option<RamTuneSnapshot>>>,
     },
     /// Pull and return the result of this specific request to the caller. With
-    /// a `rom_id`, only from an ECU that holds this internal ID.
+    /// a `rom`, only from an ECU that runs it.
     RamTunePullSnapshot {
-        rom_id: Option<(u32, Vec<u8>)>,
+        rom: Option<RomIdentity>,
         reply: std::sync::mpsc::Sender<Result<RamTuneSnapshot>>,
     },
     /// FIFO barrier: publish and return the current RAM-tune snapshot once
@@ -189,11 +191,11 @@ pub enum WorkerCommand {
         tables: Vec<(String, u32, Vec<u8>)>,
         reply: std::sync::mpsc::Sender<Result<RamTuneSnapshot>>,
     },
-    /// Run these RAM-tune commands only if the ECU holds the given internal
-    /// ID (24-bit ECU address and bytes). Table addresses come from the open
-    /// ROM: on an ECU that runs another ROM they point at something else.
+    /// Run these RAM-tune commands only if the ECU runs the given ROM. Table
+    /// addresses and values come from the open ROM: on an ECU that runs
+    /// another one they can mean something else.
     RamTuneForRom {
-        rom_id: (u32, Vec<u8>),
+        rom: RomIdentity,
         commands: Vec<WorkerCommand>,
     },
     /// register a ROM table's current bytes with the live-tune engine
@@ -480,6 +482,14 @@ mod tests {
     use rt_core::security::KEYMAT_A2TB000N_CAN;
     use std::collections::BTreeMap;
     use std::time::Duration;
+
+    /// A ROM known by its ID only.
+    fn by_id(id: &[u8]) -> RomIdentity {
+        RomIdentity {
+            id: (0x2000, id.to_vec()),
+            checksums: vec![],
+        }
+    }
 
     #[test]
     fn clearing_the_link_forgets_every_ecu_specific_field() {
@@ -1479,10 +1489,7 @@ mod tests {
         let pull = || {
             let (reply, recv) = std::sync::mpsc::channel();
             handle
-                .send(WorkerCommand::RamTunePullSnapshot {
-                    rom_id: None,
-                    reply,
-                })
+                .send(WorkerCommand::RamTunePullSnapshot { rom: None, reply })
                 .unwrap();
             recv.recv_timeout(Duration::from_secs(20)).unwrap()
         };
@@ -1523,7 +1530,7 @@ mod tests {
             None,
             Default::default(),
         );
-        let run = |id: &[u8]| {
+        let run = |id: &[u8], checksums: &[u32]| {
             let rom_addr = 0x3000;
             let commands = vec![
                 WorkerCommand::RamTuneRegister {
@@ -1534,9 +1541,12 @@ mod tests {
                 WorkerCommand::RamTuneAllocate { rom_addr, on: true },
                 WorkerCommand::RamTuneActivate { rom_addr, on: true },
             ];
-            let rom_id = (0x2000, id.to_vec());
+            let rom = RomIdentity {
+                id: (0x2000, id.to_vec()),
+                checksums: checksums.to_vec(),
+            };
             handle
-                .send(WorkerCommand::RamTuneForRom { rom_id, commands })
+                .send(WorkerCommand::RamTuneForRom { rom, commands })
                 .unwrap();
             let (reply, recv) = std::sync::mpsc::channel();
             handle
@@ -1544,7 +1554,7 @@ mod tests {
                 .unwrap();
             recv.recv_timeout(Duration::from_secs(20)).unwrap()
         };
-        let other = run(b"A2UIAM16");
+        let other = run(b"A2UIAM16", &[]);
         assert!(other.tables.is_empty());
         assert!(
             other
@@ -1552,11 +1562,16 @@ mod tests {
                 .unwrap()
                 .contains("does not run the open ROM")
         );
-        let same = run(b"A2TBAM16");
+        // the same calibration ID, but the ROM was changed since
+        let revised = run(b"A2TBAM16", &[1]);
+        assert!(revised.tables.is_empty());
+        assert_eq!(revised.rom_checksum, Some(crate::ecusim::SIM_ROM_CHECKSUM));
+        assert!(revised.last_error.unwrap().contains("another revision"));
+        let same = run(b"A2TBAM16", &[1, crate::ecusim::SIM_ROM_CHECKSUM]);
         assert_eq!(same.last_error, None);
         assert!(same.tables.len() == 1 && same.tables[0].active);
         // the check comes before every command, not only the first
-        let other = run(b"A2UIAM16");
+        let other = run(b"A2UIAM16", &[]);
         assert!(
             other
                 .last_error
@@ -1564,6 +1579,9 @@ mod tests {
                 .contains("does not run the open ROM")
         );
         assert_eq!(other.tables, same.tables);
+        let revised = run(b"A2TBAM16", &[1]);
+        assert!(revised.last_error.unwrap().contains("another revision"));
+        assert_eq!(revised.tables, same.tables);
         handle.shutdown();
     }
 
@@ -2404,7 +2422,7 @@ mod tests {
         let (reply, recv) = std::sync::mpsc::channel();
         handle
             .send(WorkerCommand::RamTuneProbe {
-                expected_rom_id: Some((0x2000, b"STOCKROM".to_vec())),
+                rom: Some(by_id(b"STOCKROM")),
                 reply,
             })
             .unwrap();
@@ -2484,7 +2502,7 @@ mod tests {
         let (reply, recv) = std::sync::mpsc::channel();
         handle
             .send(WorkerCommand::RamTuneProbe {
-                expected_rom_id: Some((0x2000, b"OTHERROM".to_vec())),
+                rom: Some(by_id(b"OTHERROM")),
                 reply,
             })
             .unwrap();
@@ -2503,7 +2521,7 @@ mod tests {
         let (reply, recv) = std::sync::mpsc::channel();
         handle
             .send(WorkerCommand::RamTuneProbe {
-                expected_rom_id: Some((0x2000, b"A2TBAM16".to_vec())),
+                rom: Some(by_id(b"A2TBAM16")),
                 reply,
             })
             .unwrap();
