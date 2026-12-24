@@ -36,7 +36,12 @@ const KNOCK_CATALOG: &str = concat!(
 );
 
 impl CatalogId {
-    const ALL: [Self; 4] = [Self::A2Tb000n, Self::A2Tb000nKnock, Self::A2Ui001L, Self::Az1G202G];
+    const ALL: [Self; 4] = [
+        Self::A2Tb000n,
+        Self::A2Tb000nKnock,
+        Self::A2Ui001L,
+        Self::Az1G202G,
+    ];
 
     pub fn key(self) -> [u8; 4] {
         match self {
@@ -60,9 +65,7 @@ impl CatalogId {
     }
     /// The ECU idle beacon names its catalog by key; unknown keys match none.
     pub fn known(data: &[u8]) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|c| data == &c.capability())
+        Self::ALL.into_iter().find(|c| data == c.capability())
     }
 }
 
@@ -264,7 +267,9 @@ pub enum SharedDataKind {
     V1Idle,
     V1Sample,
     /// The ECU announced push v2; `None` means its catalog key is unknown.
-    V2Idle { catalog: Option<CatalogId> },
+    V2Idle {
+        catalog: Option<CatalogId>,
+    },
     V2Candidate(SampleMetadata),
     InvalidLength,
     OutsideV2Index,
@@ -412,7 +417,6 @@ impl Receiver {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,7 +425,10 @@ mod tests {
     /// firmware and host would silently disagree about which ECU this is.
     #[test]
     fn catalog_keys_match_embedded_tsv_crc32() {
-        assert_eq!(fingerprint_binary(KNOCK_CATALOG.as_bytes()), u32::from_be_bytes(KNOCK_KEY));
+        assert_eq!(
+            fingerprint_binary(KNOCK_CATALOG.as_bytes()),
+            u32::from_be_bytes(KNOCK_KEY)
+        );
         assert_eq!(
             fingerprint_binary(CATALOG.as_bytes()),
             u32::from_be_bytes(KEY)
@@ -436,7 +443,10 @@ mod tests {
     fn known_capability_identifies_each_target() {
         assert_eq!(CatalogId::known(&CAPABILITY), Some(CatalogId::A2Tb000n));
         let sti = CatalogId::Az1G202G;
-        assert_eq!(fingerprint_binary(STI_CATALOG.as_bytes()), u32::from_be_bytes(STI_KEY));
+        assert_eq!(
+            fingerprint_binary(STI_CATALOG.as_bytes()),
+            u32::from_be_bytes(STI_KEY)
+        );
         assert_eq!(CatalogId::known(&sti.capability()), Some(sti));
         let layout = Layout::new(1 << 62, 0).unwrap();
         assert_eq!(layout.request_in(sti, 1, 0)[4..], STI_KEY);
@@ -451,7 +461,10 @@ mod tests {
 
     #[test]
     fn control_frames_echo_the_active_catalog_key() {
-        assert_eq!(control(BEGIN, 41), control_in(CatalogId::A2Tb000n, BEGIN, 41));
+        assert_eq!(
+            control(BEGIN, 41),
+            control_in(CatalogId::A2Tb000n, BEGIN, 41)
+        );
         assert_eq!(
             control_in(CatalogId::A2Ui001L, BEGIN, 41),
             [0xD6, 41, 0, 0, 0xF8, 0x76, 0x74, 0x9E]
@@ -472,11 +485,15 @@ mod tests {
     fn classify_v2_idle_beacons_carry_the_catalog() {
         assert_eq!(
             classify_shared_data(&CAPABILITY),
-            SharedDataKind::V2Idle { catalog: Some(CatalogId::A2Tb000n) }
+            SharedDataKind::V2Idle {
+                catalog: Some(CatalogId::A2Tb000n)
+            }
         );
         assert_eq!(
             classify_shared_data(&CatalogId::A2Ui001L.capability()),
-            SharedDataKind::V2Idle { catalog: Some(CatalogId::A2Ui001L) }
+            SharedDataKind::V2Idle {
+                catalog: Some(CatalogId::A2Ui001L)
+            }
         );
         // Unsupported compact capability: recognized shape, unknown catalog.
         assert_eq!(

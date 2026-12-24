@@ -178,9 +178,9 @@ pub enum DtcSource {
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Held while a tune list is read, changed and written back: the window and
-/// the tool threads both do that.
-static TUNE_LISTS: Mutex<()> = Mutex::new(());
+/// Held while a tune or log list is read, changed and written back: the
+/// window and the tool threads both do that.
+static LISTS: Mutex<()> = Mutex::new(());
 
 /// File types that count as a ROM image in `roms/`.
 const ROM_TYPES: [&str; 4] = ["bin", "hex", "smw", "sgen"];
@@ -264,6 +264,13 @@ fn slug(text: &str) -> String {
     }
 }
 
+/// Whether `name` is one plain file or folder name, with no path around it.
+fn is_plain_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(std::path::Component::Normal(only)) if only == name)
+        && parts.next().is_none()
+}
+
 fn entry_name(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     name.to_string_lossy().into_owned()
@@ -292,6 +299,68 @@ fn write_json<T: Serialize>(path: &Path, v: &T) -> Result<()> {
     Ok(crate::fsutil::write_json_atomic(path, v)?)
 }
 
+/// Read a list, change it and write it back.
+fn edit_list<R, T>(path: &Path, change: impl FnOnce(&mut Vec<R>) -> Result<T>) -> Result<T>
+where
+    R: Clone + PartialEq + Serialize + serde::de::DeserializeOwned,
+{
+    let _guard = LISTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut all = read_list(path)?;
+    let before = all.clone();
+    let out = change(&mut all)?;
+    if all != before {
+        write_json(path, &all)?;
+    }
+    Ok(out)
+}
+
+/// Delete a record and its file, or neither. `take` removes the record from
+/// the list and names its file. The file is set aside first: one that another
+/// program holds open keeps its record, and a list that cannot be written
+/// gets the file back.
+fn delete_listed<R>(
+    list: &Path,
+    take: impl FnOnce(&mut Vec<R>) -> Result<Option<PathBuf>>,
+) -> Result<()>
+where
+    R: Clone + PartialEq + Serialize + serde::de::DeserializeOwned,
+{
+    let mut moved = None;
+    let listed = edit_list(list, |all| {
+        if let Some(file) = take(all)? {
+            // Windows renames such a file but does not delete it.
+            if fs::metadata(&file).is_ok_and(|m| m.permissions().readonly()) {
+                let file = file.display();
+                return Err(Error::Config(format!("{file} is read-only")));
+            }
+            let aside = file.with_file_name(format!(".{}.deleted", new_id()));
+            match fs::rename(&file, &aside) {
+                Ok(()) => moved = Some((file, aside)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    });
+    if let Some((file, aside)) = moved {
+        match &listed {
+            Ok(()) => fs::remove_file(aside)?,
+            Err(_) => fs::rename(aside, file)?,
+        }
+    }
+    listed
+}
+
+/// Remove the copy made for a record that could not be listed.
+fn discard_unlisted<T>(listed: Result<T>, copy: Option<PathBuf>) -> Result<T> {
+    if listed.is_err()
+        && let Some(copy) = copy
+    {
+        let _ = fs::remove_file(copy);
+    }
+    listed
+}
+
 /// copy src into the store and hash it; returns (stored name relative to
 /// `dir`, sha256, size). The stored name is `<id><ext-of-src>`.
 fn stage_copy(dir: &Path, id: &str, src: &Path) -> Result<(String, String, u64)> {
@@ -302,9 +371,34 @@ fn stage_copy(dir: &Path, id: &str, src: &Path) -> Result<(String, String, u64)>
         .unwrap_or_default();
     let name = format!("{id}{ext}");
     let dst = dir.join(&name);
-    fs::copy(src, &dst)?;
-    let (sha, size) = sha256_of(&dst)?;
-    Ok((name, sha, size))
+    let copied = fs::copy(src, &dst).map_err(Error::from);
+    match copied.and_then(|_| sha256_of(&dst)) {
+        Ok((sha, size)) => Ok((name, sha, size)),
+        Err(e) => {
+            let _ = fs::remove_file(&dst);
+            Err(e)
+        }
+    }
+}
+
+/// A record for the file `name` in `dir`, which is a vehicle's `roms/`.
+fn record_of(dir: &Path, name: &str) -> Result<TuneRev> {
+    let path = dir.join(name);
+    let (sha256, size) = sha256_of(&path)?;
+    let written = fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let written = written.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    Ok(TuneRev {
+        id: new_id(),
+        label: file_label(&path),
+        notes: String::new(),
+        file: format!("roms/{name}"),
+        sha256,
+        size,
+        created: written.map_or_else(now_epoch, |d| d.as_secs() as i64),
+        origin: origin_of(name).into(),
+        rom_id: String::new(),
+        source_path: path.display().to_string(),
+    })
 }
 
 /// Whether `rev` is the file `name` in `roms/`. File names ignore case on
@@ -355,8 +449,8 @@ impl Store {
     }
 
     /// sha256 + size of any file (used to spot revisions already filed)
-    pub fn hash_file(path: &Path) -> (String, u64) {
-        sha256_of(path).unwrap_or_else(|_| ("0".repeat(64), 0))
+    pub fn hash_file(path: &Path) -> Result<(String, u64)> {
+        sha256_of(path)
     }
 
     fn vdir(&self, vid: &str) -> PathBuf {
@@ -370,10 +464,7 @@ impl Store {
         let mut out = Vec::new();
         if let Ok(rd) = fs::read_dir(&dir) {
             for e in rd.flatten() {
-                let p = e.path().join("vehicle.json");
-                if let Ok(v) = read_json::<Vehicle>(&p) {
-                    out.push(v);
-                }
+                out.extend(self.get_vehicle(&e.file_name().to_string_lossy()));
             }
         }
         out.sort_by(|a, b| {
@@ -387,16 +478,19 @@ impl Store {
     }
 
     pub fn get_vehicle(&self, vid: &str) -> Option<Vehicle> {
-        read_json::<Vehicle>(&self.vdir(vid).join("vehicle.json")).ok()
+        if !is_plain_name(vid) {
+            return None;
+        }
+        let mut v = read_json::<Vehicle>(&self.vdir(vid).join("vehicle.json")).ok()?;
+        // A copied folder still holds the id of the vehicle it was copied
+        // from. The folder says which one this is.
+        if !v.id.eq_ignore_ascii_case(vid) {
+            v.id = vid.into();
+        }
+        Some(v)
     }
 
     pub fn saved_vehicle(&self, vid: &str) -> Result<Vehicle> {
-        let mut parts = Path::new(vid).components();
-        if !matches!(parts.next(), Some(std::path::Component::Normal(name)) if name == vid)
-            || parts.next().is_some()
-        {
-            return Err(Error::Config("unknown vehicle".into()));
-        }
         self.get_vehicle(vid)
             .filter(|v| v.id == vid)
             .ok_or_else(|| Error::Config("unknown vehicle".into()))
@@ -439,7 +533,7 @@ impl Store {
             return Err(Error::Config("report not found".into()));
         }
         let name = format!("{id}.json");
-        if Path::new(&name).components().count() != 1 {
+        if !is_plain_name(&name) {
             return Err(Error::Config("invalid report id".into()));
         }
         Ok(fs::remove_file(
@@ -549,6 +643,9 @@ impl Store {
     }
 
     pub fn delete_vehicle(&self, vid: &str) -> Result<()> {
+        if !is_plain_name(vid) {
+            return Err(Error::Config("unknown vehicle".into()));
+        }
         let dir = self.vdir(vid);
         if dir.exists() {
             fs::remove_dir_all(dir)?;
@@ -564,6 +661,39 @@ impl Store {
 
     pub fn list_tunes(&self, vid: &str) -> Result<Vec<TuneRev>> {
         read_list(&self.tune_file(vid))
+    }
+
+    /// `add_tune`, but the first identified ROM of a vehicle without a ROM ID
+    /// gives it its own. Also returns whether it did.
+    pub fn add_first_tune(
+        &self,
+        vid: &str,
+        src: &Path,
+        label: &str,
+        origin: &str,
+        rom_id: &str,
+    ) -> Result<(TuneRev, bool)> {
+        let adopted = self.adopt_rom_id(vid, rom_id)?;
+        let filed = self.add_tune(vid, src, label, "", origin, rom_id);
+        if filed.is_err() && adopted {
+            // no ROM, no ID
+            let mut vehicle = self.saved_vehicle(vid)?;
+            vehicle.rom_id.clear();
+            self.update_vehicle(vehicle)?;
+        }
+        filed.map(|rev| (rev, adopted))
+    }
+
+    /// Give a vehicle that has no ROM ID this one. True if it was taken.
+    fn adopt_rom_id(&self, vid: &str, rom_id: &str) -> Result<bool> {
+        let rom_id = rom_id.trim();
+        let mut vehicle = self.saved_vehicle(vid)?;
+        if rom_id.is_empty() || !vehicle.rom_id.trim().is_empty() {
+            return Ok(false);
+        }
+        vehicle.rom_id = rom_id.to_ascii_uppercase();
+        self.update_vehicle(vehicle)?;
+        Ok(true)
     }
 
     /// copies src under <vehicle>/roms/ and records it. `rom_id` is the
@@ -593,18 +723,21 @@ impl Store {
                 "ROM image identifies as no known calibration (no defs block matches its internal id)".into(),
             ));
         }
-        if rom_id != v.rom_id {
+        if !rom_id.eq_ignore_ascii_case(v.rom_id.trim()) {
             return Err(Error::Config(format!(
                 "ROM ID mismatch: file identifies as {rom_id}, this vehicle is {}",
                 v.rom_id
             )));
         }
         if let Some(name) = self.rom_name(vid, src) {
-            return self.identify_listed(vid, &name, label, notes, rom_id);
+            return self.identify_listed(vid, &name, label, notes, origin, rom_id);
         }
-        self.edit_tunes(vid, |all| {
+        let mut copy = None;
+        let filed = self.edit_tunes(vid, |all| {
             let id = new_id();
-            let (name, sha, size) = stage_copy(&self.vdir(vid).join("roms"), &id, src)?;
+            let dir = self.vdir(vid).join("roms");
+            let (name, sha, size) = stage_copy(&dir, &id, src)?;
+            copy = Some(dir.join(&name));
             let rev = TuneRev {
                 id,
                 label: label.trim().to_string(),
@@ -619,7 +752,8 @@ impl Store {
             };
             all.push(rev.clone());
             Ok(rev)
-        })
+        });
+        discard_unlisted(filed, copy)
     }
 
     /// Read, change and write back a vehicle's tune list.
@@ -628,14 +762,26 @@ impl Store {
         vid: &str,
         change: impl FnOnce(&mut Vec<TuneRev>) -> Result<T>,
     ) -> Result<T> {
-        let _guard = TUNE_LISTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut all = self.list_tunes(vid)?;
-        let before = all.clone();
-        let out = change(&mut all)?;
-        if all != before {
-            write_json(&self.tune_file(vid), &all)?;
-        }
-        Ok(out)
+        edit_list(&self.tune_file(vid), change)
+    }
+
+    /// The file a record names, which must lie directly in the vehicle's
+    /// `folder`. The lists can be edited by hand, so a delete checks.
+    fn listed_file(&self, vid: &str, folder: &str, file: &str) -> Result<PathBuf> {
+        file.strip_prefix(folder)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|name| is_plain_name(name))
+            .map(|name| self.vdir(vid).join(folder).join(name))
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "the list names a file outside the vehicle's {folder} folder: {file}"
+                ))
+            })
+    }
+
+    /// Whether the record's file is still there with the bytes it records.
+    fn is_current(&self, vid: &str, rev: &TuneRev) -> bool {
+        sha256_of(&self.tune_path(vid, rev)).is_ok_and(|(sha, _)| sha == rev.sha256)
     }
 
     /// The name of `path` if it lies in the vehicle's `roms/`.
@@ -689,25 +835,9 @@ impl Store {
         names.sort();
         self.edit_tunes(vid, |all| {
             for name in names {
-                let path = dir.join(&name);
                 // A file that cannot be read now gets its record next time.
-                if unlisted(all, &name)
-                    && let Ok((sha256, size)) = sha256_of(&path)
-                {
-                    let written = fs::metadata(&path).and_then(|m| m.modified()).ok();
-                    let written = written.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-                    all.push(TuneRev {
-                        id: new_id(),
-                        label: file_label(&path),
-                        notes: String::new(),
-                        file: format!("roms/{name}"),
-                        sha256,
-                        size,
-                        created: written.map_or_else(now_epoch, |d| d.as_secs() as i64),
-                        origin: origin_of(&name).into(),
-                        rom_id: String::new(),
-                        source_path: path.display().to_string(),
-                    });
+                if unlisted(all, &name) {
+                    all.extend(record_of(&dir, &name));
                 }
             }
             Ok(())
@@ -715,17 +845,21 @@ impl Store {
     }
 
     /// Record what the definitions say about an image that already lies in
-    /// `roms/`. A name or note the user gave it is kept.
+    /// `roms/`. A name or note the user gave it is kept. If the file was
+    /// replaced since, the record describes the new one.
     fn identify_listed(
         &self,
         vid: &str,
         name: &str,
         label: &str,
         notes: &str,
+        origin: &str,
         rom_id: &str,
     ) -> Result<TuneRev> {
         self.index_tunes(vid)?;
         self.edit_tunes(vid, |all| {
+            let path = self.vdir(vid).join("roms").join(name);
+            let (sha256, size) = sha256_of(&path)?;
             let rev = all
                 .iter_mut()
                 .find(|t| is_file(t, name))
@@ -736,26 +870,36 @@ impl Store {
             if rev.notes.is_empty() {
                 rev.notes = notes.trim().into();
             }
+            if rev.sha256 != sha256 {
+                (rev.sha256, rev.size, rev.origin) = (sha256, size, origin.into());
+                rev.source_path = path.display().to_string();
+            }
             rev.rom_id = rom_id.into();
             Ok(rev.clone())
         })
     }
 
     /// The app wrote `path`. If it lies in a vehicle's `roms/`, list it there,
-    /// or bring its record's hash and origin up to date. False for any other
-    /// file.
+    /// whatever its file type, or bring its record up to date. False for any
+    /// other file.
     pub fn rom_written(&self, path: &Path, origin: &str, rom_id: &str) -> Result<bool> {
         let Some((vid, name)) = self.stored_rom(path) else {
             return Ok(false);
         };
         self.index_tunes(&vid)?;
         self.edit_tunes(&vid, |all| {
-            if let Some(rev) = all.iter_mut().find(|t| is_file(t, &name)) {
-                (rev.sha256, rev.size) = sha256_of(path)?;
-                rev.origin = origin.into();
-                if !rom_id.is_empty() {
-                    rev.rom_id = rom_id.into();
+            let mut now = record_of(&self.vdir(&vid).join("roms"), &name)?;
+            now.origin = origin.into();
+            now.rom_id = rom_id.into();
+            match all.iter_mut().find(|t| is_file(t, &name)) {
+                Some(rev) => {
+                    // An id proven for the same bytes still holds.
+                    if !rom_id.is_empty() || rev.sha256 != now.sha256 {
+                        rev.rom_id = now.rom_id;
+                    }
+                    (rev.sha256, rev.size, rev.origin) = (now.sha256, now.size, now.origin);
                 }
+                None => all.push(now),
             }
             Ok(true)
         })
@@ -767,14 +911,19 @@ impl Store {
         self.saved_vehicle(vid)?;
         self.index_tunes(vid)?;
         let sha256 = crate::sha256_hex(image);
-        self.edit_tunes(vid, |all| {
-            if all.iter().any(|t| t.sha256 == sha256) {
+        let mut copy = None;
+        let kept = self.edit_tunes(vid, |all| {
+            if all
+                .iter()
+                .any(|t| t.sha256 == sha256 && self.is_current(vid, t))
+            {
                 return Ok(None);
             }
             let id = new_id();
             let file = format!("roms/{id}.bin");
             fs::create_dir_all(self.vdir(vid).join("roms"))?;
-            fs::write(self.vdir(vid).join(&file), image)?;
+            let path = copy.insert(self.vdir(vid).join(&file));
+            fs::write(path, image)?;
             let rev = TuneRev {
                 id,
                 label: file_label(src),
@@ -789,7 +938,8 @@ impl Store {
             };
             all.push(rev.clone());
             Ok(Some(rev))
-        })
+        });
+        discard_unlisted(kept, copy)
     }
 
     /// persists caller's label/notes edits
@@ -806,29 +956,26 @@ impl Store {
     }
 
     pub fn delete_tune(&self, vid: &str, rev_id: &str) -> Result<()> {
-        let removed = self.edit_tunes(vid, |all| {
-            let index = all.iter().position(|item| item.id == rev_id);
-            Ok(index.map(|i| all.remove(i)))
-        })?;
-        let Some(removed) = removed else {
-            return Ok(());
-        };
-        if let Err(e) = fs::remove_file(self.vdir(vid).join(removed.file))
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(e.into());
-        }
-        Ok(())
+        delete_listed(&self.tune_file(vid), |all: &mut Vec<TuneRev>| {
+            let Some(index) = all.iter().position(|item| item.id == rev_id) else {
+                return Ok(None);
+            };
+            let file = self.listed_file(vid, "roms", &all[index].file)?;
+            all.remove(index);
+            Ok(Some(file))
+        })
     }
 
     pub fn tune_path(&self, vid: &str, rev: &TuneRev) -> PathBuf {
         self.vdir(vid).join(&rev.file)
     }
 
-    /// rev whose copy is byte-identical to the file at `path`, if any
+    /// rev whose stored copy has the hash `sha` now, if any
     pub fn find_tune_by_sha(&self, vid: &str, sha: &str) -> Option<TuneRev> {
         let tunes = self.list_tunes(vid).ok()?;
-        tunes.into_iter().find(|t| t.sha256 == sha)
+        tunes
+            .into_iter()
+            .find(|t| t.sha256 == sha && self.is_current(vid, t))
     }
 
     // ---------------- logs ----------------
@@ -866,9 +1013,10 @@ impl Store {
                 v.ecu_id
             )));
         }
-        let mut all = self.list_logs(vid)?;
         let id = new_id();
-        let (name, sha, size) = stage_copy(&self.vdir(vid).join("logs"), &id, src)?;
+        let dir = self.vdir(vid).join("logs");
+        let (name, sha, size) = stage_copy(&dir, &id, src)?;
+        let copy = Some(dir.join(&name));
         let e = LogEntry {
             id,
             note: note.trim().to_string(),
@@ -879,33 +1027,34 @@ impl Store {
             source_path: src.display().to_string(),
             ecu_id: ecu_id.to_string(),
         };
-        all.push(e.clone());
-        write_json(&self.log_file(vid), &all)?;
-        Ok(e)
+        let filed = edit_list(&self.log_file(vid), |all| {
+            all.push(e.clone());
+            Ok(e)
+        });
+        discard_unlisted(filed, copy)
     }
 
+    /// persists caller's note edit
     pub fn update_log(&self, vid: &str, entry: LogEntry) -> Result<()> {
-        let mut all = self.list_logs(vid)?;
-        let Some(slot) = all.iter_mut().find(|l| l.id == entry.id) else {
-            return Err(Error::Config(format!("unknown log in {vid}")));
-        };
-        *slot = entry;
-        write_json(&self.log_file(vid), &all)
+        edit_list(&self.log_file(vid), |all: &mut Vec<LogEntry>| {
+            let slot = all
+                .iter_mut()
+                .find(|l| l.id == entry.id)
+                .ok_or_else(|| Error::Config(format!("unknown log in {vid}")))?;
+            slot.note = entry.note;
+            Ok(())
+        })
     }
 
     pub fn delete_log(&self, vid: &str, log_id: &str) -> Result<()> {
-        let mut all = self.list_logs(vid)?;
-        let Some(index) = all.iter().position(|item| item.id == log_id) else {
-            return Ok(());
-        };
-        let removed = all.remove(index);
-        write_json(&self.log_file(vid), &all)?;
-        if let Err(e) = fs::remove_file(self.vdir(vid).join(removed.file))
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(e.into());
-        }
-        Ok(())
+        delete_listed(&self.log_file(vid), |all: &mut Vec<LogEntry>| {
+            let Some(index) = all.iter().position(|item| item.id == log_id) else {
+                return Ok(None);
+            };
+            let file = self.listed_file(vid, "logs", &all[index].file)?;
+            all.remove(index);
+            Ok(Some(file))
+        })
     }
 
     pub fn log_path(&self, vid: &str, entry: &LogEntry) -> PathBuf {

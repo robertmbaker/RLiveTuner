@@ -324,9 +324,10 @@ impl SsmCan {
 
     // Both releases return the same identification string. Only reuse an
     // upload whose verified origin we observed on this client.
-    pub(super) fn resident_matches(&mut self, profile: BackupProfile, raw: bool) -> Result<bool> {
+    // Silence proves nothing: a kernel that missed one probe may answer the
+    // next, so its origin is kept until the application answers.
+    pub(crate) fn resident_matches(&mut self, profile: BackupProfile, raw: bool) -> Result<bool> {
         let Some(id) = self.denso_kernel_probe(raw) else {
-            self.resident_profile = None;
             return Ok(false);
         };
         if !verified_resident(self.resident_profile, profile, &id) {
@@ -338,7 +339,13 @@ impl SsmCan {
         Ok(true)
     }
 
-    pub(super) fn record_upload(&mut self, profile: BackupProfile, id: &str) -> Result<()> {
+    /// The verified flash kernel uploaded on this connection still runs, as
+    /// far as we know: the ECU's application has not answered since.
+    pub(crate) fn kernel_resident(&self) -> bool {
+        self.resident_profile.is_some()
+    }
+
+    pub(crate) fn record_upload(&mut self, profile: BackupProfile, id: &str) -> Result<()> {
         if !expected_kernel_id(id) {
             return Err(Error::BadResponse(format!(
                 "Unexpected SH7058 kernel identity: {id:?}"
@@ -544,8 +551,22 @@ impl SsmCan {
     // FC(30 00 00) for every kernel FF, and answer the kernel's own FC
     // for ours. Bench tool: crates/rt-comms/examples/kernel_probe.rs.
 
+    /// The next raw frame from the ECU, if one has arrived.
+    fn kern_next_frame(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if self.kern_rx.is_empty() {
+                self.kern_rx.extend(self.phy.take_raw());
+            }
+            let frame = self.kern_rx.pop_front()?;
+            if frame.id == rt_core::ssm::CAN_RESP_ECU && !frame.data.is_empty() {
+                return Some(frame.data);
+            }
+        }
+    }
+
     /// Send one kernel-phase SDU as manual ISO-TP on raw ids 0x7E0.
     pub(crate) fn kern_raw_send_sdu(&mut self, sdu: &[u8]) -> Result<()> {
+        self.kern_rx.clear(); // left over from the request before
         let req_id = rt_core::ssm::CAN_REQ_PHYSICAL_ECU;
         if sdu.len() <= 7 {
             let mut f = [0u8; 8];
@@ -562,10 +583,8 @@ impl SsmCan {
         // the kernel is the RX side: it must issue FC before our CFs
         let end = Instant::now() + Duration::from_millis(1500);
         loop {
-            if self.phy.take_raw().into_iter().any(|fr| {
-                fr.id == rt_core::ssm::CAN_RESP_ECU
-                    && fr.data.first().is_some_and(|b| b & 0xF0 == 0x30)
-            }) {
+            let frame = self.kern_next_frame();
+            if frame.as_ref().is_some_and(|f| f[0] & 0xF0 == 0x30) {
                 break;
             }
             if Instant::now() >= end {
@@ -573,7 +592,9 @@ impl SsmCan {
                     "kernel issued no flow control for our request".into(),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(2));
+            if frame.is_none() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
         let mut off = 6usize;
         let mut seq = 1u8;
@@ -597,39 +618,42 @@ impl SsmCan {
         let mut want = 0usize;
         let mut seq = 1u8;
         while Instant::now() < end {
-            for fr in self.phy.take_raw() {
-                if fr.id != rt_core::ssm::CAN_RESP_ECU || fr.data.is_empty() {
-                    continue;
-                }
-                let pci = fr.data[0] & 0xF0;
-                if pci == 0x00 && fr.data[0] & 0x0F != 0 {
-                    // single frame: [0xn ...n bytes]
-                    let n = (fr.data[0] & 0x0F) as usize;
-                    if fr.data.len() > n {
-                        return Some(fr.data[1..1 + n].to_vec());
+            // Frames after the one that completes the reply stay queued.
+            let Some(frame) = self.kern_next_frame() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            match (frame[0] >> 4, &mut sdu) {
+                // single frame: [0xn ...n bytes]
+                (0, _) => {
+                    let n = (frame[0] & 0x0F) as usize;
+                    if n != 0 && frame.len() > n {
+                        return Some(frame[1..1 + n].to_vec());
                     }
-                } else if pci == 0x10 {
-                    want = (((fr.data[0] & 0x0F) as usize) << 8) | fr.data[1] as usize;
-                    sdu = Some(fr.data[2..].to_vec());
+                }
+                (1, _) if frame.len() > 2 => {
+                    want = (((frame[0] & 0x0F) as usize) << 8) | frame[1] as usize;
+                    seq = 1;
+                    sdu = Some(frame[2..].to_vec());
                     let _ = self.phy.send_bl_frame(
                         rt_core::ssm::CAN_REQ_PHYSICAL_ECU,
                         &[0x30, 0x00, 0x00, 0, 0, 0, 0, 0],
                     );
-                } else if pci == 0x20 && sdu.is_some() {
-                    if fr.data[0] & 0x0F != seq & 0x0F {
+                }
+                (2, Some(body)) => {
+                    if frame[0] & 0x0F != seq {
                         log::warn!("kernel CF sequence error");
                         return None;
                     }
                     seq = (seq + 1) & 0x0F;
-                    sdu.as_mut().unwrap().extend_from_slice(&fr.data[1..]);
-                    if sdu.as_ref().unwrap().len() >= want {
-                        let mut s = sdu.take().unwrap();
-                        s.truncate(want);
-                        return Some(s);
+                    body.extend_from_slice(&frame[1..]);
+                    if body.len() >= want {
+                        body.truncate(want);
+                        return sdu;
                     }
                 }
+                _ => {}
             }
-            std::thread::sleep(Duration::from_millis(2));
         }
         None
     }
@@ -917,6 +941,8 @@ impl SsmCan {
         deadline: Instant,
         raw: bool,
     ) -> Result<()> {
+        // The application let us in, so no kernel runs until this one starts.
+        self.resident_profile = None;
         let spec = profile.spec();
         let start = spec.kernel_start;
 
@@ -1127,6 +1153,8 @@ mod crypt_tests {
         requests: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
         sid: u8,
         page: usize,
+        /// deliver all waiting frames in one read, as a busy adapter does
+        batch: bool,
     }
     impl RawKernel {
         fn queue(&mut self, frame: [u8; 8]) {
@@ -1152,7 +1180,8 @@ mod crypt_tests {
         }
         fn clear_buffers(&mut self) {}
         fn take_raw(&mut self) -> Vec<crate::phy::CanFrame> {
-            self.out.drain(..self.out.len().min(1)).collect() // one by one, as on a bus
+            let n = if self.batch { self.out.len() } else { 1 };
+            self.out.drain(..self.out.len().min(n)).collect()
         }
         fn send_bl_frame(&mut self, id: u32, f: &[u8; 8]) -> Result<()> {
             assert_eq!(id, rt_core::ssm::CAN_REQ_PHYSICAL_ECU);
@@ -1182,6 +1211,11 @@ mod crypt_tests {
             sdu.extend((0..self.page).map(|i| if i % 2 == 0 { req[7] } else { i as u8 }));
             self.requests.lock().unwrap().push(req);
             self.queue([0x02, 0x11, 0x22, 0, 0, 0, 0, 0]); // stray reply to skip
+            // a cut-off first frame is noise
+            self.out.push(crate::phy::CanFrame {
+                id: rt_core::ssm::CAN_RESP_ECU,
+                data: vec![0x10],
+            });
             let mut first = [
                 0x10 | (sdu.len() >> 8) as u8,
                 sdu.len() as u8,
@@ -1208,10 +1242,11 @@ mod crypt_tests {
         }
     }
 
-    fn raw_read(sid: u8, page: usize) -> (Result<Vec<u8>>, Vec<Vec<u8>>, u64) {
+    fn raw_read(sid: u8, page: usize, batch: bool) -> (Result<Vec<u8>>, Vec<Vec<u8>>, u64) {
         let kernel = RawKernel {
             sid,
             page,
+            batch,
             ..Default::default()
         };
         let requests = kernel.requests.clone();
@@ -1229,7 +1264,6 @@ mod crypt_tests {
 
     #[test]
     fn raw_read_asks_for_each_page_once_and_joins_them() {
-        let (image, requests, pages) = raw_read(0x43, 1024);
         let expected: Vec<u8> = (0..2560usize)
             .map(|i| {
                 if i % 2 == 0 {
@@ -1239,10 +1273,13 @@ mod crypt_tests {
                 }
             })
             .collect();
-        assert!(image.unwrap() == expected);
-        assert_eq!(pages, 3);
-        let request = |hi: u8| vec![0xBE, 0xEF, 0, 7, 3, 0, 0, hi, 0, 4, 0];
-        assert_eq!(requests, [request(0x10), request(0x14), request(0x18)]);
+        for batch in [false, true] {
+            let (image, requests, pages) = raw_read(0x43, 1024, batch);
+            assert!(image.unwrap() == expected, "batch {batch}");
+            assert_eq!(pages, 3);
+            let request = |hi: u8| vec![0xBE, 0xEF, 0, 7, 3, 0, 0, hi, 0, 4, 0];
+            assert_eq!(requests, [request(0x10), request(0x14), request(0x18)]);
+        }
     }
 
     #[test]
@@ -1251,7 +1288,7 @@ mod crypt_tests {
             (0x7F, 1024, "kernel error reply 0x7F"),
             (0x43, 1000, "1000 bytes"),
         ] {
-            let (image, requests, pages) = raw_read(sid, page);
+            let (image, requests, pages) = raw_read(sid, page, false);
             let error = image.unwrap_err().to_string();
             assert!(error.contains(text), "{error}");
             assert_eq!((requests.len(), pages), (1, 0));

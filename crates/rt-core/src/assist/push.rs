@@ -11,7 +11,9 @@ impl Stage {
 
     pub fn push_named(name: &str) -> Option<&'static Self> {
         let (prefix, stage) = name.trim().split_once(" · ")?;
-        prefix.eq_ignore_ascii_case("Push").then(|| Self::named(stage))?
+        prefix
+            .eq_ignore_ascii_case("Push")
+            .then(|| Self::named(stage))?
     }
 
     pub fn builtin(name: &str) -> Option<&'static Self> {
@@ -31,8 +33,15 @@ impl Profile {
             "sd" => &["MerpMod SD Airflow Blending"],
             "open_loop" => &["Merpmod Injector Duty Cycle", "Merpmod Fuel Pressure Delta"],
             "boost" => &["Primary Wastegate Duty Maximum* (4-byte)*"],
-            "knock" => &["Knock Sum*", "Ignition Base Timing*", "Knock Correction Advance (4-byte)*"],
-            "transient" => &["Tip-in Enrichment (Last Calculated)*", "Target Throttle Plate Position*"],
+            "knock" => &[
+                "Knock Sum*",
+                "Ignition Base Timing*",
+                "Knock Correction Advance (4-byte)*",
+            ],
+            "transient" => &[
+                "Tip-in Enrichment (Last Calculated)*",
+                "Target Throttle Plate Position*",
+            ],
             "verify" => &["Knock Sum*", "Boost Error*"],
             _ => &[],
         };
@@ -40,11 +49,6 @@ impl Profile {
             if eligible(extra) && !self.params.iter().any(|n| n == extra) {
                 self.params.push(extra.into());
             }
-        }
-        // The factory duty channel and MerpMod's calculated duty serve the
-        // same logging purpose. Keep the original Poll profile unchanged.
-        if self.stage == "open_loop" && eligible("Merpmod Injector Duty Cycle") {
-            self.params.retain(|n| n != "Injector Duty Cycle");
         }
         // Only promote signals already selected for this stage. Keep slower
         // state (coolant, IAM, learned trims, blend) behind transient inputs.
@@ -60,7 +64,9 @@ impl Profile {
             _ => &[Front, Short, Absolute],
         };
         let matches_signal = |s: &super::Signal, name: &str| {
-            s.names().iter().any(|alias| alias.eq_ignore_ascii_case(name))
+            s.names()
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(name))
         };
         let mut ranked: Vec<_> = self.params.iter().filter(|n| eligible(n)).collect();
         ranked.sort_by_key(|name| {
@@ -91,7 +97,9 @@ impl Profile {
                 (7, 0)
             }
         });
-        let rates = ranked.into_iter().enumerate()
+        let rates = ranked
+            .into_iter()
+            .enumerate()
             .map(|(i, n)| (n.clone(), if i < MAX_FAST as usize { 100 } else { 20 }))
             .collect();
         (self, rates)

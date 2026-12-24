@@ -560,6 +560,12 @@ fn failed_load_to_ram_stays_on_the_rom() {
     app.track_ram_loading(0x3000, 0, rx);
     tx.send(rt_core::snapshot::RamTuneSnapshot {
         last_error: Some("window full".into()),
+        // Another ROM's table can be at the same address.
+        tables: vec![rt_core::snapshot::RamTableStatus {
+            rom_addr: 0x3000,
+            allocated: true,
+            ..Default::default()
+        }],
         ..Default::default()
     })
     .unwrap();
@@ -795,7 +801,6 @@ fn a_failed_recording_is_reported_without_pressing_stop() {
     let (mut app, root) = fixture("rec-fail");
     // a folder cannot be opened as the CSV file
     app.session.record(true, || Ok(root.clone())).unwrap();
-    app.live_rec = Some((root.clone(), None));
     let t0 = std::time::Instant::now();
     while app.rec_note.is_empty() {
         assert!(t0.elapsed().as_secs() < 5, "failure not shown");
@@ -807,6 +812,7 @@ fn a_failed_recording_is_reported_without_pressing_stop() {
         "{}",
         app.rec_note
     );
+    app.poll_files();
     assert!(!app.session.recording() && app.live_rec.is_none());
     std::fs::remove_dir_all(root).unwrap();
 }

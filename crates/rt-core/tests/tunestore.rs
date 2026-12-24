@@ -258,6 +258,7 @@ fn a_damaged_list_is_never_replaced() {
         fs::write(&path, &half).unwrap();
     }
     let kept = files();
+    assert_eq!(kept, (1, 1), "nothing is left aside after a refused delete");
     assert!(store.list_tunes(&v.id).is_err() && store.list_logs(&v.id).is_err());
     assert!(
         store
@@ -369,7 +370,7 @@ fn every_rom_in_the_folder_is_listed_and_can_carry_notes() {
     assert_eq!(tunes[1].rom_id, "A2TB000N");
     assert_eq!(
         (tunes[1].sha256.clone(), tunes[1].size),
-        Store::hash_file(&tuned)
+        Store::hash_file(&tuned).unwrap()
     );
 
     // Filing an image that is already here makes no second copy.
@@ -378,6 +379,17 @@ fn every_rom_in_the_folder_is_listed_and_can_carry_notes() {
         .unwrap();
     assert_eq!((&filed.id, &*filed.label), (&tunes[0].id, "Read from ECU"));
     assert_eq!(store.list_tunes(&v.id).unwrap().len(), 3);
+
+    // Unless the file was replaced: then the record is about the new one.
+    fs::write(&backup, b"another stock").unwrap();
+    let filed = store
+        .add_tune(&v.id, &backup, "", "", "file", "A2TB000N")
+        .unwrap();
+    assert_eq!((&filed.id, &*filed.origin), (&tunes[0].id, "file"));
+    assert_eq!(
+        (filed.sha256, filed.size),
+        Store::hash_file(&backup).unwrap()
+    );
 
     // A flashed image is kept once, wherever its file was.
     let outside = store.root().join("friend.bin");
@@ -394,10 +406,164 @@ fn every_rom_in_the_folder_is_listed_and_can_carry_notes() {
     assert!(!tuned.exists());
     assert_eq!(store.list_tunes(&v.id).unwrap().len(), 3);
 
+    // A record whose file was replaced or removed is not a copy of the image.
+    let path = store.tune_path(&v.id, &kept);
+    fs::write(&path, b"replaced by hand").unwrap();
+    assert!(store.find_tune_by_sha(&v.id, &kept.sha256).is_none());
+    let again = store.keep_flashed(&v.id, &outside, b"theirs").unwrap();
+    let again = again.unwrap();
+    assert_eq!(fs::read(store.tune_path(&v.id, &again)).unwrap(), b"theirs");
+    fs::remove_file(store.tune_path(&v.id, &again)).unwrap();
+    assert!(
+        store
+            .keep_flashed(&v.id, &outside, b"theirs")
+            .unwrap()
+            .is_some()
+    );
+
+    // The app lists what it wrote there, whatever its type. New bytes lose the
+    // id that was proven for the old ones.
+    let odd = roms.join("export.rom");
+    fs::write(&odd, b"one").unwrap();
+    assert!(store.rom_written(&odd, "save", "A2TB000N").unwrap());
+    let listed = || {
+        let all = store.list_tunes(&v.id).unwrap();
+        all.into_iter().find(|t| t.file == "roms/export.rom")
+    };
+    assert_eq!(listed().unwrap().rom_id, "A2TB000N");
+    store.rom_written(&odd, "save", "").unwrap();
+    assert_eq!(listed().unwrap().rom_id, "A2TB000N");
+    fs::write(&odd, b"two").unwrap();
+    store.rom_written(&odd, "save", "").unwrap();
+    assert_eq!(listed().unwrap().rom_id, "");
+
     // A damaged list is reported, not replaced.
     let list = roms.with_file_name("tunes.json");
     fs::write(&list, "[{").unwrap();
     assert!(store.index_tunes(&v.id).is_err());
     assert_eq!(fs::read_to_string(&list).unwrap(), "[{");
+    fs::remove_dir_all(store.root()).unwrap();
+}
+
+/// A vehicle that accepts ROMs and logs, and its folder.
+fn identified(store: &Store) -> (rt_core::tunestore::Vehicle, std::path::PathBuf) {
+    let mut v = store.create_vehicle("Subaru", "Legacy", "2008").unwrap();
+    v.rom_id = "A2TB000N".into();
+    v.ecu_id = "52125A5007".into();
+    let v = store.update_vehicle(v).unwrap();
+    let dir = store.root().join("vehicles").join(&v.id);
+    (v, dir)
+}
+
+#[test]
+fn a_record_cannot_delete_a_file_outside_its_folder() {
+    let store = tmp_store("outside");
+    let (v, dir) = identified(&store);
+    let src = store.root().join("keep.bin");
+    fs::write(&src, b"x").unwrap();
+    let tune = store
+        .add_tune(&v.id, &src, "one", "", "import", "A2TB000N")
+        .unwrap();
+    let log = store.add_log(&v.id, &src, "one", "52125A5007").unwrap();
+    for file in ["../../../keep.bin", "../../keep.bin", "", "vehicle.json"] {
+        for (list, folder) in [("tunes.json", "roms/"), ("logs.json", "logs/")] {
+            let path = dir.join(list);
+            let mut all: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            all[0]["file"] = match file {
+                "vehicle.json" => file.into(),
+                _ => format!("{folder}{file}").into(),
+            };
+            fs::write(&path, all.to_string()).unwrap();
+        }
+        assert!(store.delete_tune(&v.id, &tune.id).is_err(), "{file}");
+        assert!(store.delete_log(&v.id, &log.id).is_err(), "{file}");
+    }
+    assert!(src.exists() && dir.join("vehicle.json").exists());
+    for id in ["", ".", "..", "../vehicles"] {
+        assert!(store.delete_vehicle(id).is_err(), "{id}");
+        assert!(store.get_vehicle(id).is_none(), "{id}");
+    }
+    assert!(dir.join("roms").exists());
+    fs::remove_dir_all(store.root()).unwrap();
+}
+
+#[test]
+fn a_copied_vehicle_folder_is_its_own_vehicle() {
+    let store = tmp_store("copied");
+    let (v, dir) = identified(&store);
+    let copy = dir.with_file_name("legacy-copy");
+    fs::create_dir_all(copy.join("roms")).unwrap();
+    fs::copy(dir.join("vehicle.json"), copy.join("vehicle.json")).unwrap();
+    let mut ids: Vec<_> = store.list_vehicles().into_iter().map(|v| v.id).collect();
+    ids.sort();
+    assert_eq!(ids, [v.id.as_str(), "legacy-copy"]);
+    let mut second = store.saved_vehicle("legacy-copy").unwrap();
+    second.notes = "second car".into();
+    store.update_vehicle(second).unwrap();
+    assert_eq!(store.get_vehicle(&v.id).unwrap().notes, "");
+    store.delete_vehicle("legacy-copy").unwrap();
+    assert!(dir.join("vehicle.json").exists() && !copy.exists());
+    fs::remove_dir_all(store.root()).unwrap();
+}
+
+#[test]
+fn logs_filed_at_the_same_time_are_all_listed() {
+    let store = tmp_store("log-race");
+    let (v, _) = identified(&store);
+    let src = store.root().join("log.csv");
+    fs::write(&src, b"rpm\n1000\n").unwrap();
+    std::thread::scope(|threads| {
+        for _ in 0..4 {
+            threads.spawn(|| {
+                for _ in 0..8 {
+                    store.add_log(&v.id, &src, "", "52125A5007").unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(store.list_logs(&v.id).unwrap().len(), 32);
+    fs::remove_dir_all(store.root()).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_in_use_keeps_its_record() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let store = tmp_store("in-use");
+    let (v, _) = identified(&store);
+    let src = store.root().join("src.bin");
+    fs::write(&src, b"x").unwrap();
+    let tune = store
+        .add_tune(&v.id, &src, "mine", "my notes", "import", "A2TB000N")
+        .unwrap();
+    let mut read = fs::OpenOptions::new();
+    let held = read
+        .read(true)
+        .share_mode(1)
+        .open(store.tune_path(&v.id, &tune));
+    let held = held.unwrap();
+    assert!(store.delete_tune(&v.id, &tune.id).is_err());
+    store.index_tunes(&v.id).unwrap();
+    assert_eq!(
+        store.list_tunes(&v.id).unwrap(),
+        std::slice::from_ref(&tune)
+    );
+    drop(held);
+    // Windows would rename a read-only file and then not delete it.
+    let read_only = |on| {
+        let path = store.tune_path(&v.id, &tune);
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(on);
+        fs::set_permissions(path, permissions).unwrap();
+    };
+    read_only(true);
+    let error = store.delete_tune(&v.id, &tune.id).unwrap_err().to_string();
+    assert!(error.contains("read-only"), "{error}");
+    assert_eq!(store.list_tunes(&v.id).unwrap().len(), 1);
+    assert!(store.tune_path(&v.id, &tune).exists());
+    read_only(false);
+    store.delete_tune(&v.id, &tune.id).unwrap();
+    assert!(store.list_tunes(&v.id).unwrap().is_empty());
     fs::remove_dir_all(store.root()).unwrap();
 }

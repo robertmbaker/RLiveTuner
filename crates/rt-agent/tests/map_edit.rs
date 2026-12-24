@@ -447,6 +447,39 @@ fn live_tune_commands_ask_for_a_state_instead_of_flipping_it() {
 }
 
 #[test]
+fn another_roms_ram_tables_are_not_taken_for_those_of_the_open_rom() {
+    let f = Fixture::new("other-ram");
+    f.load_ram();
+    let set = || json!({"op":"set","cells":[[0,0]],"value":70});
+    let known = || {
+        let rom = f.s.rom.lock().unwrap();
+        registry::ram_of_open_rom(&f.s, rom.as_ref().unwrap()).is_some()
+    };
+    assert!(known());
+    // The same table at the same address of a ROM the ECU does not run.
+    let (rom, defs) = (f.dir.join("b.bin"), f.dir.join("b.xml"));
+    let mut image = fs::read(f.dir.join("a.bin")).unwrap();
+    image[0x2000..0x2008].copy_from_slice(b"A2UIAM16");
+    fs::write(&rom, image).unwrap();
+    let xml = fs::read_to_string(f.dir.join("a.xml")).unwrap();
+    fs::write(&defs, xml.replace("A2TBAM16", "A2UIAM16")).unwrap();
+    f.call("open_rom", json!({"rom_path": rom, "defs_path": defs}))
+        .unwrap();
+    assert!(!known());
+    assert!(f.edit("ram", set()).unwrap_err().contains("no RAM copies"));
+    f.call("ramtune_release", json!({"name":"T"})).unwrap();
+    assert_eq!(f.ram_raw(), CELLS, "the ECU keeps its table");
+    assert!(!known());
+    // Back on its own ROM the table is there again.
+    let (rom, defs) = (f.dir.join("a.bin"), f.dir.join("a.xml"));
+    f.call("open_rom", json!({"rom_path": rom, "defs_path": defs}))
+        .unwrap();
+    assert!(known());
+    f.edit("ram", set()).unwrap();
+    assert_eq!(f.ram_raw()[0], 140);
+}
+
+#[test]
 fn a_partial_table_name_is_refused_with_suggestions() {
     let f = Fixture::new("names");
     {
@@ -495,4 +528,72 @@ fn invalid_conversions_leave_the_entire_selection_unchanged() {
         .is_err()
     );
     assert_eq!(f.rom_raw(), CELLS);
+}
+
+/// The table address comes from the open ROM. On an ECU that runs another ROM
+/// it points at something else.
+#[test]
+fn ram_tools_refuse_an_ecu_that_runs_another_rom() {
+    let f = Fixture::new("other-rom");
+    f.load_ram();
+    f.call("ramtune_enable", json!({"name":"T"})).unwrap();
+    assert_eq!(f.ram_raw(), CELLS);
+    let state = |f: &Fixture| {
+        let (reply, recv) = std::sync::mpsc::channel();
+        f.s.command(WorkerCommand::RamTuneBarrier { reply });
+        recv.recv_timeout(Duration::from_secs(5)).unwrap()
+    };
+    let before = state(&f);
+    assert_eq!(before.last_error, None);
+
+    let (rom, defs) = (f.dir.join("b.bin"), f.dir.join("b.xml"));
+    let mut image = fs::read(f.dir.join("a.bin")).unwrap();
+    image[0x2000..0x2008].copy_from_slice(b"OTHERROM");
+    fs::write(&rom, image).unwrap();
+    let text = fs::read_to_string(f.dir.join("a.xml")).unwrap();
+    fs::write(&defs, text.replace("A2TBAM16", "OTHERROM")).unwrap();
+    f.call("open_rom", json!({"rom_path": rom, "defs_path": defs}))
+        .unwrap();
+    for tool in ["ramtune_load_table", "ramtune_enable"] {
+        f.call(tool, json!({"name":"T"})).unwrap();
+        let now = state(&f);
+        assert!(
+            now.last_error
+                .unwrap()
+                .contains("does not run the open ROM")
+        );
+        assert_eq!(now.tables, before.tables, "{tool}");
+    }
+    let step = json!({"op":"increment_raw","cells":[[0,0]]});
+    assert!(f.edit("ram", step).is_err());
+    assert_eq!(f.ram_raw(), CELLS);
+    // Nor do the RAM values belong in this ROM, freshly read or not.
+    for tool in ["copy_ram_table_to_rom", "commit_live_tune_to_rom"] {
+        for pull in [true, false] {
+            let args = json!({"name":"T","pull":pull,"replace_rom_edits":true});
+            assert!(f.call(tool, args).is_err(), "{tool} {pull}");
+        }
+    }
+    assert!(
+        f.call("save_rom", json!({})).is_err(),
+        "the ROM is unchanged"
+    );
+    // The label of the definition is not enough: the image itself must be
+    // the ROM the ECU runs.
+    f.call(
+        "open_rom",
+        json!({"rom_path": rom, "defs_path": f.dir.join("a.xml")}),
+    )
+    .unwrap();
+    for tool in ["ramtune_load_table", "ramtune_enable"] {
+        let error = f.call(tool, json!({"name":"T"})).unwrap_err();
+        assert!(error.contains("does not hold the internal ID"), "{error}");
+    }
+    let step = json!({"op":"increment_raw","cells":[[0,0]]});
+    assert!(f.edit("ram", step).is_err());
+    assert_eq!(f.ram_raw(), CELLS);
+    // Going back to ROM is always possible.
+    f.call("ramtune_disable", json!({"name":"T"})).unwrap();
+    let now = state(&f);
+    assert!(now.last_error.is_none() && !now.tables[0].active);
 }

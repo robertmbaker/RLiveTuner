@@ -20,8 +20,8 @@ mod rom;
 mod vehicles;
 
 pub use catalog::{ToolDef, tools};
-pub(crate) use ramtune::allocated_table;
-pub use ramtune::rom_edits_at_risk;
+pub(crate) use ramtune::{allocated_table, open_rom_id};
+pub use ramtune::{ram_of_open_rom, rom_edits_at_risk};
 pub(crate) use rom::{ecu_cell_addr, find_table};
 
 /// Tools that NEVER run without an explicit human confirmation, even
@@ -191,7 +191,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
     }
     let st = s.worker.status.load_full();
     match name {
-        "analyze_tune" => Ok(json!(tune_assist::analyze(s, args)?)),
+        "analyze_tune" => Ok(json!(tune_assist::analyze(s, &s.follow_moved_takes(args))?)),
         "tune_assist_status" if args.as_object().is_some_and(|a| a.is_empty()) => {
             Ok(tune_assist::status(s))
         }
@@ -215,6 +215,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             "connection_epoch": st.connection_epoch,
             "mock_flash_profile": (st.connected && st.mock_flash_backup).then_some(rt_comms::mock_flash::FlashProfile::NAME),
             "ecu_backup_profile": st.denso_backup,
+            "write_unfinished": st.write_unfinished,
             "stored_diagnostics": if !st.connected { "disconnected" } else if st.simulated_diagnostics { "mock" } else if st.obd_candidate { "obd_experimental" } else { "unsupported" },
             "poll_errors": st.write_errors, "poll_timeouts": st.poll_timeouts,
             "last_poll_error": st.last_poll_error, "poll_addresses": st.poll_addresses,
@@ -225,7 +226,7 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         "log_stats" => Ok(json!({
             "total_samples": st.total_samples, "dropped_samples": st.dropped_samples,
             "target_hz": st.target_sample_hz, "actual_hz": st.actual_sample_hz,
-            "recording": s.recording(), "csv_path": s.csv_path().display().to_string(),
+            "recording": s.recording(), "csv_path": s.recording_file(),
             "history_frames": s.history.lock().unwrap().len(),
         })),
         "list_parameters" | "get_parameter" => logging::parameters(s, name, args),
@@ -258,6 +259,9 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             s.disconnect()?;
             Ok(json!({"disconnected": true}))
         }
+        "start_logging" if st.write_unfinished => Err(
+            "A flash write did not finish. Retry it or restore the backup before logging, and do not power-cycle the ECU".into(),
+        ),
         "start_logging" => {
             s.command(WorkerCommand::Start);
             Ok(json!({"started": true}))
@@ -283,8 +287,12 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         "add_log_marker" => logging::add_log_marker(s, args),
         "set_recording" => {
             let on = req_bool(args, "on")?;
-            s.set_recording(on)?;
-            Ok(json!({"recording": on, "csv_path": s.csv_path().display().to_string()}))
+            if on {
+                s.set_recording(true)?;
+            } else {
+                s.finish_recording(); // the caller may read the file at once
+            }
+            Ok(json!({"recording": on, "csv_path": s.recording_file()}))
         }
         "get_gauge_dashboard" => Ok(json!(s.gauge_dashboard()?)),
         "set_gauge_dashboard" => logging::set_gauge_dashboard(s, args),
@@ -314,8 +322,8 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
         "save_rom" => rom::save_rom(s, args),
         "edit_map_axis" => rom::edit_map_axis(s, args),
         "ramtune_sync" => ramtune::ramtune_sync(s),
-        "compare_csv_logs" => crate::log_tools::compare_csv_logs(args),
-        "read_csv_log" => logging::read_csv_log(args),
+        "compare_csv_logs" => crate::log_tools::compare_csv_logs(&s.follow_moved_takes(args)),
+        "read_csv_log" => logging::read_csv_log(&s.follow_moved_takes(args)),
         "list_vehicles" => vehicles::list_vehicles(s),
         "get_vehicle" => vehicles::get_vehicle(s, args),
         "create_vehicle" => vehicles::create_vehicle(s, args),

@@ -104,9 +104,11 @@ pub(super) struct Grid {
     pub(super) resolution: Option<f64>,
     pub(super) heat_min: f64,
     pub(super) heat_max: f64,
-    /// table is loaded in the ECU RAM live-tune window (has bytes)
     supports_ram: bool,
     choices: Option<Vec<(String, u32)>>,
+    /// table has a slot in the ECU RAM live-tune window
+    ram_slot: bool,
+    /// that slot has bytes to show
     pub(super) ram_avail: bool,
     /// this grid snapshot was built from the RAM staged copy
     pub(super) from_ram: bool,
@@ -285,10 +287,10 @@ impl RtApp {
         let n = t.st.size();
         let count = t.sizex * t.sizey;
         // RAM live-tune slot for this table (drives RAM view + buttons)
-        let rt = self.session.worker.ramtune.load_full();
+        let rt = registry::ram_of_open_rom(&self.session, rs);
         let slot = rt
-            .tables
             .iter()
+            .flat_map(|rt| &rt.tables)
             .find(|x| t.supports_ram() && x.rom_addr == ecu_addr);
         let staged = slot.and_then(|s| s.staged.clone().or_else(|| s.live.clone()));
         let ram_avail = staged
@@ -403,6 +405,7 @@ impl RtApp {
             heat_max,
             supports_ram: t.supports_ram(),
             choices: sc.choices.clone(),
+            ram_slot: slot.is_some_and(|s| s.allocated),
             ram_avail,
             from_ram,
             ram_active: active,
@@ -473,15 +476,13 @@ impl RtApp {
     /// Which copy is shown, which one the ECU runs, and the actions between
     /// them (MerpMod RAM live tuning).
     fn ram_controls(&mut self, ui: &mut Ui, gd: &Grid) {
-        let rt = self.session.worker.ramtune.load_full();
         if self.ram_loading.contains_key(&gd.ecu_addr) {
             ui.colored_label(theme::MUTED, "loading to RAM…");
             ui.spinner();
             ui.add_enabled(false, egui::Button::new("Loading…"));
             return;
         }
-        let slot = rt.tables.iter().find(|x| x.rom_addr == gd.ecu_addr);
-        if !slot.is_some_and(|s| s.allocated) {
+        if !gd.ram_slot {
             if ui
                 .button("Load to RAM")
                 .on_hover_text("copy this table into the ECU's RAM and show that copy here")
@@ -567,7 +568,7 @@ impl RtApp {
                 }
             });
         }
-        if let Some(err) = rt.last_error.as_deref() {
+        if let Some(err) = self.session.worker.ramtune.load().last_error.as_deref() {
             ui.colored_label(theme::BAD, format!("RAM tune: {err}"));
         }
     }

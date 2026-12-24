@@ -97,9 +97,10 @@ impl DynamicPushV2 {
                 .column_of(name)
                 .filter(|&i| tr.set.params[i].def.name == *name)
                 .ok_or_else(|| Error::Config(format!("unknown logger parameter: {name}")))?;
-            let bind = wire::binding_for(self.catalog, &tr.set.params[col].def).ok_or_else(|| {
-                Error::Config(format!("{name} is Poll/Derived, not in this catalog"))
-            })?;
+            let bind =
+                wire::binding_for(self.catalog, &tr.set.params[col].def).ok_or_else(|| {
+                    Error::Config(format!("{name} is Poll/Derived, not in this catalog"))
+                })?;
             let i = usize::from(bind.id - 1);
             if cols[i].replace((col, bind)).is_some() {
                 return Err(Error::Config("duplicate push v2 signal".into()));
@@ -152,7 +153,8 @@ impl DynamicPushV2 {
                     .upload_started
                     .is_some_and(|t| now.duration_since(t) >= UPLOAD_TIMEOUT);
             if !desired || self.release || no_confirmation || upload_timeout {
-                let result = client.send_push_v2(wire::control_in(self.catalog, wire::RELEASE, lease.token));
+                let result =
+                    client.send_push_v2(wire::control_in(self.catalog, wire::RELEASE, lease.token));
                 if no_confirmation {
                     self.status.diagnostics.last_confirmation_timeout =
                         self.status.diagnostics.latest_attempt.clone();
@@ -195,7 +197,8 @@ impl DynamicPushV2 {
                 if step == 5 {
                     lease.commit_sent = Some(dispatched);
                 }
-                let result = client.send_push_v2(self.layout.request_in(self.catalog, lease.token, step));
+                let result =
+                    client.send_push_v2(self.layout.request_in(self.catalog, lease.token, step));
                 lease.tx = Instant::now(); // pace from adapter acknowledgement, not dispatch
                 self.note_upload_result(result.is_ok(), step, dispatched, lease.tx);
                 lease.next_step += 1;
@@ -210,7 +213,9 @@ impl DynamicPushV2 {
                     self.release = true;
                 }
             } else if self.last_valid.is_some() && now.duration_since(lease.tx) >= RENEW {
-                if let Err(e) = client.send_push_v2(wire::control_in(self.catalog, wire::RENEW, lease.token)) {
+                if let Err(e) =
+                    client.send_push_v2(wire::control_in(self.catalog, wire::RENEW, lease.token))
+                {
                     self.record_error(format!("RENEW transmit: {e}"));
                 }
                 lease.tx = Instant::now();
@@ -312,7 +317,8 @@ impl DynamicPushV2 {
                 .params
                 .iter()
                 .filter_map(|p| {
-                    wire::binding_for(self.catalog, &p.def).map(|bind| (p.def.name.clone(), bind.id))
+                    wire::binding_for(self.catalog, &p.def)
+                        .map(|bind| (p.def.name.clone(), bind.id))
                 })
                 .collect();
         }
@@ -404,12 +410,10 @@ impl DynamicPushV2 {
                 }
                 // The beacon names the ECU's catalog; adopt it before any
                 // control frame goes out, and flag unknown keys as mismatch.
-                if let Some(c) = catalog {
-                    if c != self.catalog {
-                        self.status.capable = false;
-                        self.drop_catalog_selection();
-                        self.catalog = c;
-                    }
+                if let Some(c) = catalog.filter(|c| *c != self.catalog) {
+                    self.status.capable = false;
+                    self.drop_catalog_selection();
+                    self.catalog = c;
                 }
                 self.idle_beacon(catalog.is_some(), tr);
                 if first_match && let Some(id) = catalog {

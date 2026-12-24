@@ -31,6 +31,9 @@ pub struct SsmCan {
     /// CAN ids of enabled ECU-patch broadcast telemetry
     bc_ids: Vec<u32>,
     bc_inbox: std::collections::VecDeque<CanFrame>,
+    /// raw frames of the flash kernel not looked at yet: one read of the
+    /// adapter can hold the end of one reply and the start of the next
+    kern_rx: std::collections::VecDeque<CanFrame>,
 }
 
 fn mock_page(data: &[u8], page_id: [u8; 4]) -> Result<&[u8]> {
@@ -115,6 +118,7 @@ impl SsmCan {
             ecu_id: None,
             bc_ids: Vec::new(),
             bc_inbox: std::collections::VecDeque::new(),
+            kern_rx: std::collections::VecDeque::new(),
         }
     }
 

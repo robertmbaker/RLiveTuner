@@ -126,9 +126,16 @@ fn save_revision(source: &Path, image: &[u8]) -> Result<PathBuf, String> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("Cannot create {} ({e})", path.display())),
         };
-        file.write_all(image)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| format!("Incomplete file {} ({e})", path.display()))?;
+        let written = file.write_all(image).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = written {
+            // Half an image must not be listed as a tune.
+            let left = match std::fs::remove_file(&path) {
+                Ok(()) => "",
+                Err(_) => ". Delete this incomplete file",
+            };
+            return Err(format!("Cannot write {} ({e}){left}", path.display()));
+        }
         return Ok(path);
     }
     Err("No free revision filename beside this ROM.".into())
@@ -179,8 +186,12 @@ impl RtApp {
             return;
         };
         if let Some(vid) = self.workflow.list_under.take() {
-            self.add_tune_rev(&vid, Path::new(path), "Read from ECU", "read");
-            self.mgr_note = format!("ECU read saved. {}", self.mgr_note);
+            let path = Path::new(path);
+            let filed = match self.identify_rom_file(path) {
+                Ok(rom_id) => self.file_tune(&vid, path, "Read from ECU", "read", &rom_id),
+                Err(e) => format!("Cannot identify this ROM: {e}"),
+            };
+            self.mgr_note = format!("ECU read saved. {filed}");
         }
         self.workflow.step = Step::Edit;
         self.workflow.reset_match();
@@ -317,7 +328,15 @@ impl RtApp {
         self.tab = Tab::Editor;
     }
 
+    /// Until the read starts, it goes to the vehicle that is open.
+    fn follow_open_vehicle(&mut self) {
+        if self.workflow.list_under.is_some() && !self.flash_backup.busy() {
+            self.workflow.list_under.clone_from(&self.mgr_vehicle);
+        }
+    }
+
     pub(super) fn editor_workflow(&mut self, ui: &mut egui::Ui) -> bool {
+        self.follow_open_vehicle();
         if self.workflow.step != Step::Edit {
             let reading = self.workflow.step == Step::Read;
             ui.horizontal(|ui| {
@@ -460,7 +479,7 @@ impl RtApp {
             (
                 doc.path.clone().ok_or("ROM needs a source path.")?,
                 doc.image.clone(),
-                rs.store.roms[rs.rom_def_idx].id_string.clone(),
+                rs.confirmed_id(),
             )
         };
         let rom_path = Some(source.clone());
@@ -496,7 +515,7 @@ mod tests {
 
     #[test]
     fn recording_keeps_original_owner_after_switch() {
-        use super::super::RecordingOwner;
+        use rt_agent::hub::TakeOwner;
         use rt_core::tunestore::Store;
         let dir = std::env::temp_dir().join(format!("rlt-rec-owner-{}", std::process::id()));
         let store = Store::open(&dir).unwrap();
@@ -516,7 +535,7 @@ mod tests {
         };
         let a = make_vehicle();
         let b = make_vehicle();
-        let owner = RecordingOwner {
+        let owner = TakeOwner {
             root: dir.clone(),
             vehicle: a.id.clone(),
             connection_epoch: st.connection_epoch,
@@ -566,7 +585,9 @@ mod tests {
         app.defs_path_text = defs.display().to_string();
         app.mgr_store = Some(rt_core::tunestore::Store::open(store.root()).unwrap());
         app.mgr_vehicle = Some(vehicle.id.clone());
-        app.workflow.list_under = Some(vehicle.id.clone());
+        // Another vehicle was open when the read was asked for.
+        app.workflow.list_under = Some("another".into());
+        app.follow_open_vehicle();
         app.accept_read(&report);
         let tunes = store.list_tunes(&vehicle.id).unwrap();
         assert_eq!(tunes.len(), 1, "{}", app.mgr_note);

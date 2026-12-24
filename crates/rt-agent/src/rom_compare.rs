@@ -57,15 +57,9 @@ fn revision(
     ) {
         (Some(path), None, None) if !path.is_empty() => (path.into(), None),
         (None, Some(vehicle), Some(revision)) => {
-            if vehicle.is_empty()
-                || !vehicle
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                return Err("invalid vehicle_id".into());
-            }
             let root = s.store_root.lock().unwrap().clone();
             let store = Store::open_existing(&root).map_err(|e| e.to_string())?;
+            store.saved_vehicle(vehicle).map_err(|e| e.to_string())?;
             let rev = store
                 .list_tunes(vehicle)
                 .map_err(|e| e.to_string())?
@@ -73,7 +67,7 @@ fn revision(
                 .find(|r| r.id == revision)
                 .ok_or_else(|| format!("no archived revision {revision} for {vehicle}"))?;
             let path = store.tune_path(vehicle, &rev);
-            if Store::hash_file(&path) != (rev.sha256, rev.size) {
+            if !Store::hash_file(&path).is_ok_and(|found| found == (rev.sha256, rev.size)) {
                 return Err(format!(
                     "archived revision {revision} is missing or its stored hash/size does not match"
                 ));

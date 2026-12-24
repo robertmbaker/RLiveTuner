@@ -47,13 +47,7 @@ fn builtins_are_available_without_a_store_and_personal_profiles_stay_separate() 
     std::fs::remove_file(&path).unwrap();
     for tool in ["save_logging_profile", "delete_logging_profile"] {
         for name in [STAGES[0].name.to_owned(), STAGES[0].push_name()] {
-            let err = call(
-                &s,
-                tool,
-                &json!({"name":name,"params":["RPM"]}),
-                "ui",
-            )
-            .unwrap_err();
+            let err = call(&s, tool, &json!({"name":name,"params":["RPM"]}), "ui").unwrap_err();
             assert!(err.contains("read-only"));
         }
     }

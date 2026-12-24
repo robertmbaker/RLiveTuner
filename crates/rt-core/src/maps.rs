@@ -276,11 +276,13 @@ impl RomDoc {
 
     fn put(&mut self, off: u32, bytes: &[u8]) -> bool {
         let i = off as usize;
-        if i + bytes.len() > self.image.len() {
-            return false;
+        match self.image.get_mut(i..i + bytes.len()) {
+            Some(slot) => {
+                slot.copy_from_slice(bytes);
+                true
+            }
+            None => false,
         }
-        self.image[i..i + bytes.len()].copy_from_slice(bytes);
-        true
     }
 }
 
@@ -657,6 +659,17 @@ impl TableDef {
             )
     }
 
+    fn require_fit(&self, rom: &RomDoc) -> Result<()> {
+        if self.fits(rom) {
+            return Ok(());
+        }
+        Err(Error::Parse(format!(
+            "table '{}' (addr {:#x}) is outside this ROM image",
+            self.name,
+            self.addr.unwrap_or_default()
+        )))
+    }
+
     pub fn scaling(&self, idx: usize) -> &Scaling {
         self.scalings
             .get(idx)
@@ -693,6 +706,15 @@ pub struct RomDef {
     pub tables: Vec<TableDef>,
 }
 
+impl RomDef {
+    /// The calibration id these definitions give, if the image declares it.
+    /// Definitions that hold one ROM also open images they do not identify.
+    pub fn confirmed_id(&self, rom: &RomDoc) -> Option<&str> {
+        let id = self.id_string.as_deref()?;
+        block_matches_rom(self.id_addr, Some(id), rom).then_some(id)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct DefStore {
     /// one per `<rom>` block across the file set, base chains resolved,
@@ -708,10 +730,7 @@ impl DefStore {
     pub fn match_rom(&self, rom: &RomDoc) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (i, rd) in self.roms.iter().enumerate() {
-            if let (Some(a), Some(s)) = (rd.id_addr, rd.id_string.as_deref())
-                && let Some(bytes) = rom.get(a, s.len())
-                && bytes == s.as_bytes()
-            {
+            if rd.confirmed_id(rom).is_some() {
                 let score = rd
                     .tables
                     .iter()
@@ -731,13 +750,11 @@ impl DefStore {
         None
     }
 
-    /// the internal calibration id token a ROM image declares (the
-    /// id_string of its matched defs block; match_rom verifies those
-    /// bytes exist at id_addr). None when these defs cannot identify
-    /// the image.
+    /// the internal calibration id token a ROM image declares. None when
+    /// these defs cannot identify the image, even if they can open it.
     pub fn rom_id_of(&self, rom: &RomDoc) -> Option<String> {
-        self.match_rom(rom)
-            .and_then(|i| self.roms[i].id_string.clone())
+        let def = &self.roms[self.match_rom(rom)?];
+        def.confirmed_id(rom).map(str::to_owned)
     }
 }
 
@@ -1356,6 +1373,15 @@ struct Merge {
 
 type ScalingRegistry = HashMap<String, (Scaling, Option<ST>)>;
 
+/// More elements than any ROM has bytes. A larger size in a definition is
+/// cut to this: the table still does not fit, and sizes cannot overflow.
+const MAX_ELEMENTS: usize = 1 << 24;
+
+fn element_count(text: &str) -> Option<usize> {
+    let n = text.trim().parse::<u64>().ok()?;
+    Some(usize::try_from(n).map_or(MAX_ELEMENTS, |n| n.min(MAX_ELEMENTS)))
+}
+
 fn registry_scaling(c: &Node) -> Option<((String, Scaling), Option<ST>)> {
     let name = c.attr("name")?;
     // ECUFlash defs spell the conversions toexpr (raw->eng) / frexpr
@@ -1687,20 +1713,20 @@ fn apply_table_attrs(node: &Node, t: &mut TableDef, registry: &ScalingRegistry) 
     if let Some(e) = node.attr("endian") {
         t.endian = parse_endian(e);
     }
-    if let Some(v) = node.attr("sizex").and_then(|v| v.parse::<usize>().ok()) {
+    if let Some(v) = node.attr("sizex").and_then(element_count) {
         t.sizex = v;
     }
-    if let Some(v) = node.attr("sizey").and_then(|v| v.parse::<usize>().ok()) {
+    if let Some(v) = node.attr("sizey").and_then(element_count) {
         t.sizey = v;
     }
     // ECUFlash 1D tables: elements="10" (or "11x15" on a few defs)
     if let Some(el) = node.attr("elements") {
         if let Some((sx, sy)) = el.split_once('x') {
-            if let (Ok(a), Ok(b)) = (sx.trim().parse::<usize>(), sy.trim().parse::<usize>()) {
+            if let (Some(a), Some(b)) = (element_count(sx), element_count(sy)) {
                 t.sizex = a;
                 t.sizey = b;
             }
-        } else if let Ok(n) = el.trim().parse::<usize>() {
+        } else if let Some(n) = element_count(el) {
             t.sizex = n;
             if t.sizey == 0 {
                 t.sizey = 1;
@@ -1757,7 +1783,7 @@ fn apply_axis(node: &Node, t: &mut TableDef, registry: &ScalingRegistry) {
     });
     // axis elements are the authoritative table dimensions in
     // ECUFlash defs: X axis elements == sizex, Y == sizey
-    if let Some(n) = node.attr("elements").and_then(|v| v.parse().ok()) {
+    if let Some(n) = node.attr("elements").and_then(element_count) {
         *size = n;
     }
     // named scaling reference: carries units/expr AND the axis
@@ -1858,13 +1884,7 @@ impl RomDoc {
                 def.name
             )));
         }
-        if !def.fits(self) {
-            return Err(Error::Parse(format!(
-                "table '{}' (addr {:#x}) is outside this ROM image",
-                def.name,
-                def.addr.unwrap()
-            )));
-        }
+        def.require_fit(self)?;
         let addr = def.addr.unwrap();
         let n = def.sizex * def.sizey;
         let mut cells = Vec::with_capacity(n);
@@ -1936,6 +1956,7 @@ impl RomDoc {
                 def.sizex, def.sizey
             )));
         }
+        def.require_fit(self)?;
         let off = a + (row * def.sizex + col) as u32 * def.st.size() as u32;
         def.validate_raw(raw)?;
         self.write_raw(off, def.st, def.endian, raw)
@@ -1960,6 +1981,7 @@ impl RomDoc {
         if !eng.is_finite() {
             return Err(Error::Parse("enter a finite number".into()));
         }
+        def.require_fit(self)?;
         let raw = eval_formula(&ax.scaling.to_byte, eng)?;
         self.write_raw(a + idx as u32 * ax.st.size() as u32, ax.st, ax.endian, raw)
     }
@@ -1991,6 +2013,9 @@ impl RomDoc {
     }
 
     pub fn revert_table(&mut self, def: &TableDef) {
+        if !def.fits(self) {
+            return;
+        }
         for (a, len) in RomDoc::table_span(def) {
             let i = a as usize;
             if i + len <= self.image.len() && i + len <= self.orig.len() {
@@ -2008,7 +2033,7 @@ impl RomDoc {
     /// range (silent for axis-less lookups the caller can't see).
     pub fn revert_cell(&mut self, def: &TableDef, row: usize, col: usize) -> bool {
         let Some(a) = def.addr else { return false };
-        if row >= def.sizey || col >= def.sizex {
+        if row >= def.sizey || col >= def.sizex || !def.fits(self) {
             return false;
         }
         let off = a + (row * def.sizex + col) as u32 * def.st.size() as u32;
@@ -2236,6 +2261,49 @@ mod tests {
         let d = std::env::temp_dir().join("rt_maps_fixture");
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A definition file is input: a wrong size is a table that does not
+    /// open, never a crash or a write somewhere else.
+    #[test]
+    fn impossible_table_sizes_and_addresses_do_not_fit() {
+        let dir = fixture_dir();
+        let huge = u64::MAX;
+        let path = dir.join("HUGE.xml");
+        fs::write(
+            &path,
+            format!(
+                r#"<roms><rom><romid><xmlid>HUGE</xmlid><internalidaddress>10</internalidaddress>
+  <internalidstring>HUGE</internalidstring></romid>
+  <table type="3D" name="A" storagetype="float" address="100">
+    <table type="X Axis" name="X" storagetype="float" elements="{huge}" />
+    <table type="Y Axis" name="Y" storagetype="float" elements="4294967296" />
+  </table>
+  <table type="2D" name="B" storagetype="uint8" address="100" elements="{huge}" />
+  <table type="2D" name="C" storagetype="uint8" address="100" sizex="4294967297" sizey="{huge}" />
+  <table type="2D" name="D" storagetype="float" address="fffffffc" elements="2" />
+</rom></roms>"#
+            ),
+        )
+        .unwrap();
+        let store = load_defs(&path).unwrap();
+        let bin = dir.join("HUGE.bin");
+        fs::write(&bin, vec![7u8; 0x2000]).unwrap();
+        let mut doc = RomDoc::load(&bin).unwrap();
+        assert_eq!(store.roms[0].tables.len(), 4);
+        for t in &store.roms[0].tables {
+            assert!(!t.fits(&doc), "{}", t.name);
+            assert!(doc.decode(t).is_err(), "{}", t.name);
+            assert!(doc.edit_cell_raw(t, 0, 1, 1.0).is_err(), "{}", t.name);
+            doc.revert_table(t);
+            assert!(!doc.revert_cell(t, 0, 1), "{}", t.name);
+        }
+        assert!(doc.edited.is_empty() && doc.image == [7u8; 0x2000]);
+        // One definition opens any image, but proves nothing about this one.
+        assert_eq!(store.match_rom(&doc), Some(0));
+        assert_eq!(store.rom_id_of(&doc), None);
+        doc.image[0x10..0x14].copy_from_slice(b"HUGE");
+        assert_eq!(store.rom_id_of(&doc).as_deref(), Some("HUGE"));
     }
 
     #[test]

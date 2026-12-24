@@ -17,13 +17,17 @@ fn installed_a2tb000n_standard_logger_catalog_coverage_private_files() {
         })
         .collect();
     matched.sort_unstable();
-    let recorder_fields = set.params.iter()
+    let recorder_fields = set
+        .params
+        .iter()
         .filter(|p| p.def.name.starts_with("A2TB Knock "))
         .count();
     assert!(matches!(recorder_fields, 0 | 7));
     assert_eq!(set.params.len(), 484 + recorder_fields);
     if recorder_fields == 7 {
-        let mut ids: Vec<_> = set.params.iter()
+        let mut ids: Vec<_> = set
+            .params
+            .iter()
             .filter_map(|p| v2::binding_for(v2::CatalogId::A2Tb000nKnock, &p.def))
             .map(|b| b.id)
             .collect();
@@ -116,7 +120,9 @@ fn installed_sti_logger_coverage() {
     let path = std::env::var_os("PUSH_V2_AZ1G202G_LOGGER_XML").unwrap();
     let defs = rt_core::loggerdef::LoggerDef::load(std::path::Path::new(&path)).unwrap();
     let set = defs.param_set_for_ecu("5A42784207", &rt_core::defs::builtin_param_set());
-    let mut ids: Vec<_> = set.params.iter()
+    let mut ids: Vec<_> = set
+        .params
+        .iter()
         .filter_map(|p| v2::binding_for(v2::CatalogId::Az1G202G, &p.def).map(|b| b.id))
         .collect();
     ids.sort_unstable();

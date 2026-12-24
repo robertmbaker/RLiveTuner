@@ -3,7 +3,7 @@
 //! MCP server. Both the UI and external agents act through this one
 //! object; the bus thread never knows who consumes its samples.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,12 +48,36 @@ pub struct RomState {
     pub rom_def_idx: usize,
 }
 
+impl RomState {
+    /// The calibration id the image declares, if its definitions confirm it.
+    pub fn confirmed_id(&self) -> Option<String> {
+        let def = &self.store.roms[self.rom_def_idx];
+        def.confirmed_id(&self.doc).map(str::to_owned)
+    }
+}
+
 /// A finished recording file.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CsvDone {
     pub rows: u64,
     /// Samples left out because the disk could not keep up.
     pub dropped: u64,
+}
+
+/// The vehicle that was open when a recording started, whoever started it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TakeOwner {
+    pub root: PathBuf,
+    pub vehicle: String,
+    pub connection_epoch: u64,
+}
+
+/// A recording whose file is complete, or failed, and where it belongs.
+#[derive(Clone, Debug)]
+pub struct EndedTake {
+    pub path: PathBuf,
+    pub owner: Option<TakeOwner>,
+    pub result: Result<CsvDone, String>,
 }
 
 struct CsvTake {
@@ -182,8 +206,14 @@ pub struct Session {
     gauge_store: Mutex<gauge_session::GaugeStore>,
     next_take_id: AtomicU64,
     take_schema_gate: Mutex<()>,
-    csv_thread: Mutex<Option<thread::JoinHandle<()>>>,
+    csv_threads: Mutex<Vec<thread::JoinHandle<()>>>,
+    /// files a writer thread has not completed yet
+    csv_writing: Arc<Mutex<Vec<PathBuf>>>,
     csv_finished: Arc<Mutex<VecDeque<FinishedTake>>>,
+    ended_takes: Arc<Mutex<VecDeque<EndedTake>>>,
+    filing: Mutex<()>,
+    /// the copies of recordings in their vehicle's folder, by original path
+    filed_takes: Mutex<HashMap<String, String>>,
     /// last CSV file produced by set_recording (empty until the
     /// first REC press); a NEW timestamped file is made per press
     csv_path: Mutex<PathBuf>,
@@ -218,6 +248,9 @@ pub struct PublishedBackup {
     pub path: String,
     pub sha256: String,
     pub epoch: u64,
+    /// the VIN the ECU reported, and the store and id of the open vehicle
+    pub vin: Option<String>,
+    pub vehicle: Option<(PathBuf, String)>,
 }
 
 impl Session {
@@ -322,8 +355,12 @@ impl Session {
             gauge_store: Mutex::default(),
             next_take_id: AtomicU64::new(1),
             take_schema_gate: Mutex::new(()),
-            csv_thread: Mutex::new(None),
+            csv_threads: Mutex::default(),
+            csv_writing: Arc::default(),
             csv_finished: Arc::default(),
+            ended_takes: Arc::default(),
+            filing: Mutex::default(),
+            filed_takes: Mutex::default(),
             csv_path: Mutex::new(PathBuf::new()),
             store_root: Mutex::new(rt_core::tunestore::Store::default_root()),
             logger_def,
@@ -372,6 +409,73 @@ impl Session {
             .map(|(_, r)| r.clone())
     }
 
+    /// A recording is still being written to this file.
+    pub fn writing_take(&self, path: &std::path::Path) -> bool {
+        // one file can be named in several ways
+        let same = |p: &PathBuf| p == path || same_file::is_same_file(p, path).unwrap_or(false);
+        self.csv_writing.lock().unwrap().iter().any(same)
+    }
+
+    /// The oldest recording that ended and was not taken yet.
+    pub fn next_ended_take(&self) -> Option<EndedTake> {
+        self.ended_takes.lock().unwrap().pop_front()
+    }
+
+    /// Hold this from looking for a filed copy until `take_filed`. The app and
+    /// an agent may file the same recording at the same time.
+    pub fn filing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.filing.lock().unwrap()
+    }
+
+    /// A finished recording went to its vehicle's folder. Tools were given
+    /// the old path and may still ask for it.
+    pub fn take_filed(&self, from: &std::path::Path, to: &std::path::Path) {
+        let (from, to) = (from.display().to_string(), to.display().to_string());
+        self.filed_takes.lock().unwrap().insert(from, to);
+    }
+
+    /// Where a recording was filed already, by an agent for example.
+    pub fn filed_take(&self, path: &std::path::Path) -> Option<PathBuf> {
+        let filed = self.filed_takes.lock().unwrap();
+        filed.get(&path.display().to_string()).map(PathBuf::from)
+    }
+
+    /// Tool arguments with the paths of moved recordings brought up to date.
+    pub(crate) fn follow_moved_takes(&self, args: &serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match args {
+            Value::String(text) => {
+                let filed = self.filed_takes.lock().unwrap();
+                let to = filed
+                    .get(text)
+                    .filter(|_| !std::path::Path::new(text).exists());
+                Value::String(to.unwrap_or(text).clone())
+            }
+            Value::Array(all) => all.iter().map(|v| self.follow_moved_takes(v)).collect(),
+            Value::Object(all) => all
+                .iter()
+                .map(|(k, v)| (k.clone(), self.follow_moved_takes(v)))
+                .collect(),
+            other => other.clone(),
+        }
+    }
+
+    /// The last recording's file, where it is now.
+    pub(crate) fn recording_file(&self) -> serde_json::Value {
+        let path = self.csv_path().display().to_string();
+        self.follow_moved_takes(&path.into())
+    }
+
+    fn take_owner(&self) -> Option<TakeOwner> {
+        let (root, vehicle) = self.selected_vehicle()?;
+        let connection_epoch = self.worker.status.load().connection_epoch;
+        Some(TakeOwner {
+            root,
+            vehicle,
+            connection_epoch,
+        })
+    }
+
     /// Toggle CSV recording; starting spawns the dedicated writer
     /// thread on a FRESH timestamped file (so back-to-back REC
     /// presses never clobber an earlier take), stopping drops its
@@ -389,6 +493,7 @@ impl Session {
         on: bool,
         new_path: impl FnOnce() -> std::io::Result<PathBuf>,
     ) -> Result<(), String> {
+        let owner = self.take_owner();
         let _schema_guard = self.take_schema_gate.lock().unwrap();
         let mut marker_config = self.marker_config.lock().unwrap();
         let mut cur = self.csv_tx.lock().unwrap();
@@ -423,9 +528,16 @@ impl Session {
             });
             *self.csv_path.lock().unwrap() = path.clone();
             drop(cur);
-            self.worker.markers.set_take(Some(take));
+            // The name of a filed recording can be used again.
             let finished = self.csv_finished.clone();
+            finished.lock().unwrap().retain(|(p, _)| *p != path);
+            let name = path.display().to_string();
+            self.filed_takes.lock().unwrap().remove(&name);
+            self.worker.markers.set_take(Some(take));
+            let ended = self.ended_takes.clone();
             let current = self.csv_tx.clone();
+            let writing = self.csv_writing.clone();
+            writing.lock().unwrap().push(path.clone());
             let markers = self.worker.markers.clone();
             let th = thread::Builder::new()
                 .name("rt-csv".into())
@@ -453,14 +565,27 @@ impl Session {
                             }
                         }
                     }
+                    let mut files = writing.lock().unwrap();
+                    if let Some(i) = files.iter().position(|p| *p == path) {
+                        files.swap_remove(i);
+                    }
+                    drop(files);
                     let mut done = finished.lock().unwrap();
-                    done.push_back((path, result));
+                    done.push_back((path.clone(), result.clone()));
                     while done.len() > 64 {
                         done.pop_front();
                     }
+                    drop(done);
+                    ended.lock().unwrap().push_back(EndedTake {
+                        path,
+                        owner,
+                        result,
+                    });
                 })
                 .expect("spawn csv writer");
-            *self.csv_thread.lock().unwrap() = Some(th);
+            let mut writers = self.csv_threads.lock().unwrap();
+            writers.retain(|writer| !writer.is_finished());
+            writers.push(th);
         } else if !on && cur.is_some() {
             self.worker.markers.set_take(None);
             *cur = None; // closes the channel; writer thread finishes
@@ -468,11 +593,11 @@ impl Session {
         Ok(())
     }
 
-    /// Stop recording and wait until its file is complete.
+    /// Stop recording and wait until every recording's file is complete.
     pub fn finish_recording(&self) {
         let _ = self.set_recording(false);
-        let writer = self.csv_thread.lock().unwrap().take();
-        if let Some(th) = writer {
+        let writers = std::mem::take(&mut *self.csv_threads.lock().unwrap());
+        for th in writers {
             let _ = th.join();
         }
     }

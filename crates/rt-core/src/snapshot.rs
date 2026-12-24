@@ -28,7 +28,7 @@ pub struct ParamSnapshot {
 /// Per-table view of the MerpMod RAM live-tune engine, published by the
 /// comms worker (ArcSwap'd) so the UI / AI can render the
 /// allocate → load → run-from-RAM progression without touching the bus.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RamTableStatus {
     pub name: String,
     /// ECU flash address of the table's cell block (24-bit space)
@@ -80,6 +80,9 @@ pub struct RamTuneSnapshot {
     pub requires_refresh: bool,
     /// Directory headers pass structural checks even if table sizes are unknown.
     pub directory_valid: bool,
+    /// The internal ID (24-bit address and bytes) this ECU was last found to
+    /// hold. The tables are only meaningful for a ROM that has the same.
+    pub rom_id: Option<(u32, Vec<u8>)>,
 }
 
 impl RamTuneSnapshot {
@@ -177,6 +180,9 @@ pub struct WorkerStatus {
     /// Evidence that a full physical backup completed successfully on
     /// THIS connection epoch (SPEC §14.3 fresh-backup gate for writes).
     pub denso_last_backup: Option<BackupRecord>,
+    /// A flash write failed part way and the ECU has not started since. Only
+    /// a retry or a restore may run: see SPEC §14.5.
+    pub write_unfinished: bool,
     /// dynamic push v2 sample frames (CAN 0x643) per second, same
     /// sliding-window method; 0 while v2 is not streaming
     pub push_hz: f64,
@@ -308,6 +314,7 @@ impl Default for WorkerStatus {
             mock_flash_backup: false,
             denso_backup: None,
             denso_last_backup: None,
+            write_unfinished: false,
             push_hz: 0.0,
             dynamic_push_v2: DynamicPushV2Status::default(),
         }

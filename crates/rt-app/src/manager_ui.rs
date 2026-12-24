@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
+use rt_agent::hub::TakeOwner;
 use rt_agent::registry;
 use rt_core::maps::{RomDoc, load_defs_for_rom};
 use rt_core::tunestore::{Store, Vehicle};
 
+use super::RtApp;
 use super::editor_ui::save_setting;
 use super::vehicle_ui::RowEdit;
-use super::{RecordingOwner, RtApp};
 
 /// editable draft of a Vehicle's metadata for the manager forms; mods
 /// kept as one-per-line text (joined back on save)
@@ -42,6 +43,27 @@ impl VehicleDraft {
             mileage: v.mileage.clone(),
             mods: v.mods.join("\n"),
             notes: v.notes.clone(),
+        }
+    }
+
+    /// The vehicle changed from `was` to `now`, by an agent for example. Take
+    /// that over, except where this draft has edits of its own.
+    pub(super) fn follow(&mut self, was: &Self, now: &Self) {
+        for (mine, was, now) in [
+            (&mut self.make, &was.make, &now.make),
+            (&mut self.model, &was.model, &now.model),
+            (&mut self.year, &was.year, &now.year),
+            (&mut self.owner, &was.owner, &now.owner),
+            (&mut self.rom_id, &was.rom_id, &now.rom_id),
+            (&mut self.ecu_id, &was.ecu_id, &now.ecu_id),
+            (&mut self.vin, &was.vin, &now.vin),
+            (&mut self.mileage, &was.mileage, &now.mileage),
+            (&mut self.mods, &was.mods, &now.mods),
+            (&mut self.notes, &was.notes, &now.notes),
+        ] {
+            if mine == was {
+                mine.clone_from(now);
+            }
         }
     }
 
@@ -118,25 +140,6 @@ impl RtApp {
             .ok_or_else(|| "no defs block matches this ROM's internal id".to_string())
     }
 
-    /// first identified filing bootstraps the vehicle's ROM ID (same
-    /// precedent as ecu_id auto-adoption on first connect): an empty
-    /// rom_id adopts the identified file's id; a set rom_id is then
-    /// enforced by add_tune's mismatch gate.
-    pub(super) fn adopt_rom_id(&mut self, vid: &str, rom_id: &str) -> bool {
-        let rom_id = rom_id.trim().to_ascii_uppercase();
-        let adopted = match self.mgr_store.as_ref().and_then(|s| s.get_vehicle(vid)) {
-            Some(mut v) if v.rom_id.trim().is_empty() => {
-                v.rom_id = rom_id.clone();
-                self.mgr_store.as_ref().unwrap().update_vehicle(v).is_ok()
-            }
-            _ => false,
-        };
-        if adopted && self.mgr_vehicle.as_deref() == Some(vid) {
-            self.mgr_draft.rom_id = rom_id;
-        }
-        adopted
-    }
-
     /// Copy a ROM file into the store (identified + dup-hash guarded).
     pub(super) fn add_tune_rev(&mut self, vid: &str, src: &Path, label: &str, origin: &str) {
         self.mgr_note = match self.identify_rom_file(src) {
@@ -146,7 +149,7 @@ impl RtApp {
     }
 
     /// File an identified ROM and open its name for editing. Returns a note.
-    fn file_tune(
+    pub(super) fn file_tune(
         &mut self,
         vid: &str,
         src: &Path,
@@ -157,7 +160,10 @@ impl RtApp {
         let Some(store) = &self.mgr_store else {
             return "Choose a storage folder first".into();
         };
-        let (sha, _) = Store::hash_file(src);
+        let sha = match Store::hash_file(src) {
+            Ok((sha, _)) => sha,
+            Err(e) => return format!("Adding the tune failed: {e}"),
+        };
         // A file that is already in the vehicle's folder only gets its details.
         if store.rom_name(vid, src).is_none()
             && let Some(same) = store.find_tune_by_sha(vid, &sha)
@@ -167,14 +173,13 @@ impl RtApp {
                 same.label
             );
         }
-        let adopted = self.adopt_rom_id(vid, rom_id);
         let filed = self
             .mgr_store
             .as_ref()
-            .map(|s| s.add_tune(vid, src, label, "", origin, rom_id));
+            .map(|s| s.add_first_tune(vid, src, label, origin, rom_id));
         self.mgr_list.refresh();
         match filed {
-            Some(Ok(rev)) => {
+            Some(Ok((rev, adopted))) => {
                 let mut note = format!("Added '{}'", rev.label);
                 if adopted {
                     note.push_str(&format!(". ROM ID {rom_id} saved for this vehicle"));
@@ -194,19 +199,13 @@ impl RtApp {
     /// write the Editor's open ROM model (edits included) to a staging
     /// file, then file it as a new revision of the open vehicle
     pub(super) fn archive_open_rom(&mut self, vid: &str) {
-        // the open ROM's identity is already proven by defs matching (open_rom)
         let rom_id = self
             .session
             .rom
             .lock()
             .unwrap()
             .as_ref()
-            .map(|rs| {
-                rs.store.roms[rs.rom_def_idx]
-                    .id_string
-                    .clone()
-                    .unwrap_or_default()
-            })
+            .and_then(|rs| rs.confirmed_id())
             .unwrap_or_default();
         if rom_id.is_empty() {
             self.mgr_note = "Not added. The open ROM matches no known calibration.".into();
@@ -232,11 +231,11 @@ impl RtApp {
             Ok(_) => {
                 let note = self.file_tune(vid, &path, "Edited ROM", "save", &rom_id);
                 // The staging file goes away, so only a filed copy is a save.
-                let (sha, _) = Store::hash_file(&path);
                 let filed = self
                     .mgr_store
                     .as_ref()
-                    .is_some_and(|s| s.find_tune_by_sha(vid, &sha).is_some());
+                    .zip(Store::hash_file(&path).ok())
+                    .is_some_and(|(s, (sha, _))| s.find_tune_by_sha(vid, &sha).is_some());
                 if !filed && let Some(rs) = self.session.rom.lock().unwrap().as_mut() {
                     rs.doc.mark_unsaved();
                 }
@@ -252,7 +251,7 @@ impl RtApp {
     /// the connected-ECU == vehicle-ECU gate, same policy as manual
     /// log imports); otherwise or on gate rejection the file stays in
     /// sessions/ and the note next to REC says why.
-    pub(super) fn file_recording(&mut self, tmp: &Path, owner: Option<RecordingOwner>) {
+    pub(super) fn file_recording(&mut self, tmp: &Path, owner: Option<TakeOwner>) {
         self.rec_note.clear();
         let Some(owner) = owner else { return };
         let vid = owner.vehicle;
@@ -274,8 +273,25 @@ impl RtApp {
             self.rec_note = "not filed: VIN mismatch".into();
             return;
         }
-        match file_take(&store, &vid, tmp, "session recording", &status.ecu_id) {
+        let session = std::sync::Arc::clone(&self.session);
+        let _filing = session.filing();
+        // An agent may have filed the same recording already. The original
+        // goes away, so only a complete copy counts. Two files that cannot be
+        // read are not the same file.
+        let logs = store.list_logs(&vid).unwrap_or_default();
+        let whole = Store::hash_file(tmp).ok();
+        let filed = self.session.filed_take(tmp).filter(|path| {
+            logs.iter().any(|log| store.log_path(&vid, log) == *path)
+                && whole.is_some()
+                && Store::hash_file(path).ok() == whole
+        });
+        let dest = match filed {
+            Some(path) => Ok(path),
+            None => file_take(&store, &vid, tmp, "session recording", &status.ecu_id),
+        };
+        match dest {
             Ok(dest) => {
+                self.session.take_filed(tmp, &dest);
                 let _ = std::fs::remove_file(tmp);
                 self.rec_shown = Some(dest);
                 self.rec_note = "filed to vehicle".into();
@@ -294,6 +310,8 @@ impl RtApp {
         let Some(store) = &self.mgr_store else { return };
         let filed = if status.vin_conflict(&v.vin) {
             Err("VIN mismatch".to_owned())
+        } else if self.session.writing_take(path) {
+            Err("This recording is not finished. Stop it first".to_owned())
         } else {
             store
                 .add_log(&v.id, path, "", &status.ecu_id)

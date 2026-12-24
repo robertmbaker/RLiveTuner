@@ -6,6 +6,7 @@
 //! table is rejected there with an explicit reason.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -58,7 +59,7 @@ pub(super) fn tune_state(s: &Session) -> Result<Value, String> {
 }
 
 pub(super) fn ramtune_load_table(s: &Session, args: &Value) -> Result<Value, String> {
-    let (name, ecu_addr, bytes) = {
+    let (name, ecu_addr, bytes, rom_id) = {
         let g = s.rom.lock().unwrap();
         let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
         let ti = rom_table(rs, args)?;
@@ -78,17 +79,20 @@ pub(super) fn ramtune_load_table(s: &Session, args: &Value) -> Result<Value, Str
             .get(t.addr.unwrap(), len)
             .ok_or("table bytes outside ROM image")?
             .to_vec();
-        (t.name.trim().to_string(), ecu_addr, bytes)
+        (t.name.trim().to_string(), ecu_addr, bytes, open_rom_id(rs)?)
     };
-    s.command(WorkerCommand::RamTuneRegister {
-        name: name.clone(),
-        rom_addr: ecu_addr,
-        rom_bytes: bytes.clone(),
-    });
-    s.command(WorkerCommand::RamTuneAllocate {
-        rom_addr: ecu_addr,
-        on: true,
-    });
+    let commands = vec![
+        WorkerCommand::RamTuneRegister {
+            name: name.clone(),
+            rom_addr: ecu_addr,
+            rom_bytes: bytes.clone(),
+        },
+        WorkerCommand::RamTuneAllocate {
+            rom_addr: ecu_addr,
+            on: true,
+        },
+    ];
+    s.command(WorkerCommand::RamTuneForRom { rom_id, commands });
     Ok(
         json!({"queued": true, "table": name, "rom_addr": format!("{ecu_addr:#08x}"),
               "len": bytes.len(),
@@ -98,10 +102,24 @@ pub(super) fn ramtune_load_table(s: &Session, args: &Value) -> Result<Value, Str
 
 /// Run a loaded table from RAM, or go back to its ROM copy.
 pub(super) fn ramtune_run(s: &Session, args: &Value, on: bool) -> Result<Value, String> {
-    let (tname, ecu_addr) = resolve_table_addr(s, args, on)?;
-    s.command(WorkerCommand::RamTuneActivate {
+    let (tname, ecu_addr, rom_id) = {
+        let g = s.rom.lock().unwrap();
+        let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
+        let (name, addr) = table_addr(rs, args, on)?;
+        (name, addr, open_rom_id(rs))
+    };
+    let command = WorkerCommand::RamTuneActivate {
         rom_addr: ecu_addr,
         on,
+    };
+    // Going back to ROM is safe on any ECU, so it needs no proof.
+    s.command(if on {
+        WorkerCommand::RamTuneForRom {
+            rom_id: rom_id?,
+            commands: vec![command],
+        }
+    } else {
+        command
     });
     Ok(
         json!({"queued": true, "table": tname, "rom_addr": format!("{ecu_addr:#08x}"),
@@ -110,10 +128,20 @@ pub(super) fn ramtune_run(s: &Session, args: &Value, on: bool) -> Result<Value, 
 }
 
 pub(super) fn ramtune_release(s: &Session, args: &Value) -> Result<Value, String> {
-    let (name, ecu_addr) = resolve_table_addr(s, args, false)?;
-    s.command(WorkerCommand::RamTuneAllocate {
+    let (name, ecu_addr, rom_id) = {
+        let g = s.rom.lock().unwrap();
+        let rs = g.as_ref().ok_or(NO_ROM)?;
+        let (name, addr) = table_addr(rs, args, false)?;
+        (name, addr, open_rom_id(rs)?)
+    };
+    let command = WorkerCommand::RamTuneAllocate {
         rom_addr: ecu_addr,
         on: false,
+    };
+    // Another ROM's table may have its edits at this address.
+    s.command(WorkerCommand::RamTuneForRom {
+        rom_id,
+        commands: vec![command],
     });
     Ok(json!({"queued": true, "table": name, "rom_addr": format!("{ecu_addr:#08x}")}))
 }
@@ -156,7 +184,8 @@ pub fn rom_edits_at_risk(error: &str) -> Option<&str> {
 pub(super) fn commit_live_tune_to_rom(s: &Session, args: &Value) -> Result<Value, String> {
     let want_pull = args["pull"].as_bool().unwrap_or(true);
     let wait_ms = args["wait_ms"].as_u64().unwrap_or(3000);
-    let rt = ram_snapshot_for_rom(s, want_pull, wait_ms)?;
+    let rom_id = open_rom_id(s.rom.lock().unwrap().as_ref().ok_or(NO_ROM)?)?;
+    let rt = ram_snapshot_for_rom(s, &rom_id, want_pull, wait_ms)?;
     let strict = args["require_complete"].as_bool().unwrap_or(false);
     if strict
         && (!want_pull
@@ -170,7 +199,7 @@ pub(super) fn commit_live_tune_to_rom(s: &Session, args: &Value) -> Result<Value
     }
 
     let mut g = s.rom.lock().unwrap();
-    let rs = g.as_mut().ok_or("no ROM open (use open_rom)")?;
+    let rs = same_rom(g.as_mut(), &rom_id)?;
     let mut updates = Vec::new();
     let mut lost = Vec::new();
     let mut committed = Vec::new();
@@ -196,7 +225,7 @@ pub(super) fn commit_live_tune_to_rom(s: &Session, args: &Value) -> Result<Value
             td.addr.is_some()
                 && td.supports_ram()
                 && td.fits(&rs.doc)
-                && ((rs.doc.origin + td.addr.unwrap()) & 0x00FF_FFFF) == st.rom_addr
+                && (rs.doc.origin.wrapping_add(td.addr.unwrap()) & 0x00FF_FFFF) == st.rom_addr
                 && td.sizex * td.sizey * td.st.size() == live.len()
         });
         let Some(td) = td else {
@@ -266,15 +295,20 @@ pub(crate) fn allocated_table<'a>(
 pub(super) fn copy_ram_table_to_rom(s: &Session, args: &Value) -> Result<Value, String> {
     let want_pull = args["pull"].as_bool().unwrap_or(true);
     let wait_ms = args["wait_ms"].as_u64().unwrap_or(3000);
-    let (tname, ecu_addr) = resolve_table_addr(s, args, true)?;
-    let rt = ram_snapshot_for_rom(s, want_pull, wait_ms)?;
+    let (tname, ecu_addr, rom_id) = {
+        let g = s.rom.lock().unwrap();
+        let rs = g.as_ref().ok_or(NO_ROM)?;
+        let (name, addr) = table_addr(rs, args, true)?;
+        (name, addr, open_rom_id(rs)?)
+    };
+    let rt = ram_snapshot_for_rom(s, &rom_id, want_pull, wait_ms)?;
     let entry = allocated_table(&rt, ecu_addr, &tname)?;
     let live = entry
         .live
         .clone()
         .ok_or_else(|| format!("{tname}: no live bytes read from the ECU (ramtune_pull first)"))?;
     let mut g = s.rom.lock().unwrap();
-    let rs = g.as_mut().ok_or("no ROM open (use open_rom)")?;
+    let rs = same_rom(g.as_mut(), &rom_id)?;
     let ti = rom_table(rs, args)?;
     let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
     if t.sizex * t.sizey * t.st.size() != live.len() {
@@ -298,7 +332,7 @@ pub(super) fn copy_ram_table_to_rom(s: &Session, args: &Value) -> Result<Value, 
 
 /// The internal ID the ECU must report to match the open ROM: its 24-bit ECU
 /// address and bytes. The error says why the definition has none.
-fn open_rom_id(rs: &RomState) -> Result<(u32, Vec<u8>), &'static str> {
+pub(crate) fn open_rom_id(rs: &RomState) -> Result<(u32, Vec<u8>), &'static str> {
     let rd = &rs.store.roms[rs.rom_def_idx];
     let (Some(addr), Some(id)) = (rd.id_addr, rd.id_string.as_deref()) else {
         return Err("open ROM definition has no internal ID address/string");
@@ -306,7 +340,35 @@ fn open_rom_id(rs: &RomState) -> Result<(u32, Vec<u8>), &'static str> {
     if id.is_empty() {
         return Err("open ROM definition has empty internal ID");
     }
-    Ok(((rs.doc.origin + addr) & 0x00FF_FFFF, id.as_bytes().to_vec()))
+    if rd.confirmed_id(&rs.doc).is_none() {
+        return Err("the open ROM does not hold the internal ID its definition gives");
+    }
+    let addr = rs.doc.origin.wrapping_add(addr) & 0x00FF_FFFF;
+    Ok((addr, id.as_bytes().to_vec()))
+}
+
+/// The ECU's RAM copies, if that ECU is known to run the open ROM. Addresses
+/// alone do not tell: another ROM can have another table there.
+pub fn ram_of_open_rom(s: &Session, rs: &RomState) -> Option<Arc<RamTuneSnapshot>> {
+    let rt = s.worker.ramtune.load_full();
+    let known = rt.for_connection(&s.worker.status.load())
+        && rt.rom_id.is_some()
+        && rt.rom_id == open_rom_id(rs).ok();
+    known.then_some(rt)
+}
+
+const NO_ROM: &str = "no ROM open (use open_rom)";
+
+/// The open ROM, if it still is the one the RAM values were read for.
+fn same_rom<'a>(
+    rom: Option<&'a mut RomState>,
+    rom_id: &(u32, Vec<u8>),
+) -> Result<&'a mut RomState, &'static str> {
+    let rs = rom.ok_or(NO_ROM)?;
+    if open_rom_id(rs)? != *rom_id {
+        return Err("The open ROM changed. Nothing was copied");
+    }
+    Ok(rs)
 }
 
 /// The open ROM's tables that have a slot in the ECU's RAM window, with their
@@ -324,7 +386,7 @@ fn tables_in_ram(rs: &RomState, snap: &RamTuneSnapshot) -> Vec<(String, u32, Vec
         let Some(addr) = t.addr.filter(|_| t.supports_ram() && t.fits(&rs.doc)) else {
             continue;
         };
-        let ecu_addr = (rs.doc.origin + addr) & 0x00FF_FFFF;
+        let ecu_addr = rs.doc.origin.wrapping_add(addr) & 0x00FF_FFFF;
         if !wanted.contains(&ecu_addr) || !matched.insert(ecu_addr) {
             continue;
         }
@@ -469,16 +531,22 @@ pub(super) fn read_ram_snapshot(s: &Session, args: &Value) -> Result<Value, Stri
     )
 }
 
-/// Require this caller's pull to succeed before writing live bytes into ROM.
+/// Require this caller's pull to succeed before writing live bytes into ROM,
+/// and the ECU to run that ROM: another one has other tables at the same
+/// addresses.
 fn ram_snapshot_for_rom(
     s: &Session,
+    rom_id: &(u32, Vec<u8>),
     want_pull: bool,
     wait_ms: u64,
 ) -> Result<std::sync::Arc<rt_core::snapshot::RamTuneSnapshot>, String> {
     let rt = if want_pull {
         let (reply, recv) = std::sync::mpsc::channel();
         s.worker
-            .send(WorkerCommand::RamTunePullSnapshot { reply })
+            .send(WorkerCommand::RamTunePullSnapshot {
+                rom_id: Some(rom_id.clone()),
+                reply,
+            })
             .map_err(|e| e.to_string())?;
         let snapshot = recv
             .recv_timeout(std::time::Duration::from_millis(wait_ms))
@@ -493,6 +561,9 @@ fn ram_snapshot_for_rom(
             "ECU RAM live-tune not probed/supported (try tune_state or ramtune_pull first)".into(),
         );
     }
+    if rt.rom_id.as_ref() != Some(rom_id) {
+        return Err("The stored RAM values are not known to belong to the open ROM. Repeat with a fresh pull".into());
+    }
     Ok(rt)
 }
 
@@ -500,6 +571,7 @@ fn ram_snapshot_for_rom(
 #[test]
 fn required_ram_refresh_never_uses_a_cached_snapshot() {
     let session = Session::start(20, None);
+    let rom_id = (0x2000, b"A2TBAM16".to_vec());
     session
         .worker
         .ramtune
@@ -507,26 +579,23 @@ fn required_ram_refresh_never_uses_a_cached_snapshot() {
             probed: true,
             supported: true,
             pull_seq: 42,
+            rom_id: Some(rom_id.clone()),
             ..Default::default()
         }));
     assert_eq!(
-        ram_snapshot_for_rom(&session, false, 1000)
+        ram_snapshot_for_rom(&session, &rom_id, false, 1000)
             .unwrap()
             .pull_seq,
         42
     );
-    let failure = ram_snapshot_for_rom(&session, true, 1000).unwrap_err();
+    let other = (0x2000, b"OTHERROM".to_vec());
+    assert!(ram_snapshot_for_rom(&session, &other, false, 1000).is_err());
+    let failure = ram_snapshot_for_rom(&session, &rom_id, true, 1000).unwrap_err();
     assert!(failure.contains("no adapter connected"), "{failure}");
 }
 
 /// Look up the opened ROM's table for a ramtune_* tool call.
-fn resolve_table_addr(
-    s: &Session,
-    args: &Value,
-    require_lookup: bool,
-) -> Result<(String, u32), String> {
-    let g = s.rom.lock().unwrap();
-    let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
+fn table_addr(rs: &RomState, args: &Value, require_lookup: bool) -> Result<(String, u32), String> {
     let ti = rom_table(rs, args)?;
     let t = &rs.store.roms[rs.rom_def_idx].tables[ti];
     if require_lookup && !t.supports_ram() {

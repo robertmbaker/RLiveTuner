@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::args::req_str;
 use crate::hub::Session;
-use crate::registry::{allocated_table, ecu_cell_addr, find_table};
+use crate::registry::{allocated_table, ecu_cell_addr, find_table, open_rom_id, ram_of_open_rom};
 
 #[derive(Clone)]
 enum Edit {
@@ -293,7 +293,7 @@ fn edit_ram(
     sel: &Selection,
     scale: usize,
 ) -> Result<Value, String> {
-    let (t, ecu_addr, rom_bytes) = {
+    let (t, ecu_addr, rom_bytes, rom_id, rt) = {
         let g = s.rom.lock().unwrap();
         let rs = g.as_ref().ok_or("no ROM open (use open_rom)")?;
         let tables = &rs.store.roms[rs.rom_def_idx].tables;
@@ -303,11 +303,13 @@ fn edit_ram(
         }
         let (ecu_addr, len) = ecu_cell_addr(rs, t)?;
         let rom_bytes = t.addr.and_then(|a| rs.doc.get(a, len)).map(|b| b.to_vec());
-        (t.clone(), ecu_addr, rom_bytes)
+        let rom_id = open_rom_id(rs)?;
+        let rt = ram_of_open_rom(s, rs)
+            .ok_or("no RAM copies of the open ROM's tables (ramtune_load_table first)")?;
+        (t.clone(), ecu_addr, rom_bytes, rom_id, rt)
     };
     let tname = t.name.trim().to_string();
     let scale = scale.min(t.scalings.len().saturating_sub(1));
-    let rt = s.worker.ramtune.load_full();
     let entry = allocated_table(&rt, ecu_addr, &tname)?;
     let base = entry
         .staged
@@ -336,13 +338,17 @@ fn edit_ram(
         cells.iter().map(|(i, b)| (*i, t.st.decode(b, t.endian))),
     );
     let (edit, sel) = (edit.clone(), sel.clone());
-    s.command(WorkerCommand::RamTuneEditCells {
+    let command = WorkerCommand::RamTuneEditCells {
         rom_addr: ecu_addr,
         edit: Box::new(move |base| {
             let cells = ram_cells(&edit, &sel, &t, scale, rom_bytes.as_deref(), base)
                 .map_err(rt_core::Error::Other)?;
             Ok(cells.into_iter().map(|(i, b)| (i * n, b)).collect())
         }),
+    };
+    s.command(WorkerCommand::RamTuneForRom {
+        rom_id,
+        commands: vec![command],
     });
     Ok(json!({"op": op, "target": "ram", "table": tname,
               "applied": applied, "changed": changed, "queued": true, "sample": sample,

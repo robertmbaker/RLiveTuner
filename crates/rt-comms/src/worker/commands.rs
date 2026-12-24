@@ -29,6 +29,8 @@ use crate::ssm_can::denso_backup::{BackupProfile, BackupProgress};
 use crate::ssm_can::denso_write::{FlashWriteReport, WriteProgress, a2tb_quad_checksum};
 use crate::ssm_can::{Endpoint, SsmCan};
 
+const FINISH_WRITE_FIRST: &str = "A flash write did not finish. Retry it or restore the backup first, and do not power-cycle the ECU";
+
 impl Worker {
     pub(super) fn command(&mut self, cmd: WorkerCommand) {
         if !self.allow_during_trial(&cmd) {
@@ -48,7 +50,7 @@ impl Worker {
             WorkerCommand::EndTrial { id, keep, reply } => {
                 let _ = reply.send(self.end_trial(&id, keep));
             }
-            WorkerCommand::Start => self.running = true,
+            WorkerCommand::Start => self.start(),
             WorkerCommand::Stop => self.stop(),
             WorkerCommand::ConfigureDynamicPushV2 {
                 channels,
@@ -92,6 +94,11 @@ impl Worker {
                     &progress,
                     deadline,
                 ));
+            }
+            WorkerCommand::RecordBackup { record, reply } => {
+                self.st.denso_last_backup = Some(record);
+                self.io.status.store(Arc::new(self.st.clone()));
+                let _ = reply.send(());
             }
             WorkerCommand::FlashEcuImage {
                 profile,
@@ -174,8 +181,8 @@ impl Worker {
             } => {
                 let _ = reply.send(self.probe_ramtune(expected_rom_id));
             }
-            WorkerCommand::RamTunePullSnapshot { reply } => {
-                let _ = reply.send(self.pull_ramtune());
+            WorkerCommand::RamTunePullSnapshot { rom_id, reply } => {
+                let _ = reply.send(self.pull_ramtune(rom_id));
             }
             WorkerCommand::RamTuneBarrier { reply } => {
                 self.publish_ramtune();
@@ -188,6 +195,11 @@ impl Worker {
                 reply,
             } => {
                 let _ = reply.send(self.adopt_ramtune(connection_epoch, pull_seq, tables));
+            }
+            WorkerCommand::RamTuneForRom { rom_id, commands } => {
+                if self.ecu_runs(rom_id) {
+                    commands.into_iter().for_each(|cmd| self.command(cmd));
+                }
             }
             WorkerCommand::RamTuneRegister {
                 name,
@@ -210,6 +222,16 @@ impl Worker {
             WorkerCommand::Connect { phy, label } => self.connect(phy, label),
             WorkerCommand::Disconnect => self.disconnect(),
             WorkerCommand::Shutdown => {} // the loop has already returned
+        }
+    }
+
+    /// Polling an ECU whose application is down ends in a lost link, and with
+    /// it the way to retry or restore an unfinished flash write.
+    fn start(&mut self) {
+        if self.st.write_unfinished {
+            log::warn!("logging not started: {FINISH_WRITE_FIRST}");
+        } else {
+            self.running = true;
         }
     }
 
@@ -273,6 +295,36 @@ impl Worker {
         log::info!("adapter connected: {label}");
     }
 
+    /// Whether the ECU runs the ROM with this internal ID. If not, `rt` says
+    /// so, and nothing may be written to its RAM or copied from it.
+    fn ecu_runs(&mut self, (addr, id): (u32, Vec<u8>)) -> bool {
+        if !self.link_for_ramtune() {
+            self.publish_ramtune();
+            return false;
+        }
+        let error = match self.client.as_mut().filter(|_| self.st.connected) {
+            None => "no adapter connected".into(),
+            Some(client) => match client.read_consecutive(addr, id.len()) {
+                Ok(found) if found == id => {
+                    self.rt.rom_id = Some((addr, id));
+                    return true;
+                }
+                Ok(_) => {
+                    // What another ROM proved stays true.
+                    self.rt.rom_id.take_if(|known| *known == (addr, id));
+                    "The ECU does not run the open ROM. Nothing was changed.".into()
+                }
+                Err(e) => format!("Nothing was changed. Cannot check the ECU's ROM ID: {e}"),
+            },
+        };
+        log::warn!("ramtune: {error}");
+        self.rt.probed = true;
+        self.rt.connection_epoch = self.st.connection_epoch;
+        self.rt.last_error = Some(error);
+        self.publish_ramtune();
+        false
+    }
+
     fn probe_ramtune(
         &mut self,
         expected_rom_id: Option<(u32, Vec<u8>)>,
@@ -280,8 +332,8 @@ impl Worker {
         let Some(client) = self.client.as_mut().filter(|_| self.st.connected) else {
             return Ok(None);
         };
-        if let Some((id_addr, expected)) = expected_rom_id
-            && client.read_consecutive(id_addr, expected.len())? != expected
+        if let Some((id_addr, expected)) = &expected_rom_id
+            && client.read_consecutive(*id_addr, expected.len())? != *expected
         {
             // Connected ECU ROM does not match the open ROM:
             // clear any stale RAM-tune state and skip all RAM-tune checks.
@@ -289,6 +341,9 @@ impl Worker {
             return Ok(None);
         }
         self.ramtune(RtOp::Probe);
+        if expected_rom_id.is_some() {
+            self.rt.rom_id = expected_rom_id;
+        }
         self.publish_ramtune();
         match self.rt.last_error.clone() {
             Some(err) => Err(Error::Other(err)),
@@ -296,10 +351,12 @@ impl Worker {
         }
     }
 
-    fn pull_ramtune(&mut self) -> Result<RamTuneSnapshot> {
+    fn pull_ramtune(&mut self, rom_id: Option<(u32, Vec<u8>)>) -> Result<RamTuneSnapshot> {
         let before = self.rt.pull_seq;
-        self.ramtune(RtOp::Init);
-        self.publish_ramtune();
+        if rom_id.is_none_or(|id| self.ecu_runs(id)) {
+            self.ramtune(RtOp::Init);
+            self.publish_ramtune();
+        }
         if self.rt.supported && self.rt.pull_seq != before {
             return Ok(self.rt.clone());
         }
@@ -437,6 +494,11 @@ impl Worker {
         progress: &BackupProgress,
         deadline: Instant,
     ) -> Result<Vec<u8>> {
+        if self.st.write_unfinished {
+            // It would read a half-written flash and replace the backup that
+            // can still repair it.
+            return Err(Error::Config(FINISH_WRITE_FIRST.into()));
+        }
         let result = match self.client.as_mut() {
             Some(c) if self.st.connected && c.supports_denso_backup(profile) => {
                 if c.ecu_id.as_deref() != Some(expected_ecu_id.as_str())
@@ -455,26 +517,9 @@ impl Worker {
                 "physical flash backup unsupported; no backup traffic sent".into(),
             )),
         };
-        // Record the completed backup as write-gate evidence
-        // (SPEC §14.3): only a SUCCESSFUL full read on the
-        // current epoch satisfies the fresh-backup gate.
-        if profile.spec().writable
-            && let Ok(img) = &result
-        {
-            let sha = rt_core::sha256_hex(img);
-            log::info!("denso backup complete: {} bytes sha256 {sha}", img.len());
-            self.st.denso_last_backup = Some(rt_core::snapshot::BackupRecord {
-                connection_epoch: self.st.connection_epoch,
-                sha256: sha,
-                size: img.len() as u64,
-                unix_ms: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0),
-            });
-        }
         self.forget_ramtune();
         after_kernel(self.client.as_mut(), &mut self.st, "backup");
+        self.io.status.store(Arc::new(self.st.clone()));
         result
     }
 
@@ -494,6 +539,7 @@ impl Worker {
         // Independent worker-side gates (the registry layer
         // applied its own before queueing this command).
         let spec = profile.spec();
+        let mut attempted = false;
         let result = match self.client.as_mut() {
             Some(c) if self.st.connected && spec.writable && c.supports_denso_backup(profile) => {
                 if c.ecu_id.as_deref() != Some(expected_ecu_id.as_str())
@@ -526,6 +572,7 @@ impl Worker {
                             // warns about the missing recovery
                             // source). restore_ecu_flash keeps
                             // its own backup gate.
+                            attempted = true;
                             c.flash_ecu_image(
                                 profile,
                                 &image,
@@ -553,7 +600,17 @@ impl Worker {
             Err(e) => log::error!("denso write attempt failed: {e}"),
         }
         self.forget_ramtune();
+        if attempted && !dry_run {
+            // Once our kernel ran, some blocks may be erased: the way must
+            // stay open for a retry, also after a retry that got no answer.
+            let kernel = self.client.as_ref().is_some_and(SsmCan::kernel_resident);
+            self.st.write_unfinished = result.is_err() && (self.st.write_unfinished || kernel);
+        }
+        // Not even a dry run may leave another flash than it found.
+        self.st.write_unfinished |= matches!(result, Err(Error::FlashDiffers(_)));
         after_kernel(self.client.as_mut(), &mut self.st, "write");
+        // Whoever gets the reply may look at the status next.
+        self.io.status.store(Arc::new(self.st.clone()));
         result
     }
 

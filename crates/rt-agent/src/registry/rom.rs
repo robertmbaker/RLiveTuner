@@ -182,13 +182,18 @@ pub(super) fn save_rom(s: &Session, args: &Value) -> Result<Value, String> {
     }
     rs.doc.save_as(&path).map_err(|e| e.to_string())?;
     let edited = rs.doc.edited.len();
-    let rom_id = rs.store.roms[rs.rom_def_idx].id_string.clone();
+    let rom_id = rs.confirmed_id();
     drop(g);
     let mut saved = json!({"saved": path.display().to_string(), "edited_cells": edited});
     // The save itself worked, so a copy that fails is only reported.
     match s.keep_saved_rom(&path, rom_id.as_deref().unwrap_or_default()) {
         Ok(None) => {}
-        Ok(Some(copy)) => saved["vehicle_copy"] = json!(copy.display().to_string()),
+        Ok(Some(copy)) => {
+            saved["vehicle_copy"] = json!(copy.path.display().to_string());
+            if copy.adopted_id {
+                saved["vehicle_rom_id_set"] = json!(rom_id);
+            }
+        }
         Err(e) => saved["vehicle_copy_error"] = json!(e),
     }
     Ok(saved)
@@ -281,7 +286,7 @@ pub(crate) fn ecu_cell_addr(
         .addr
         .ok_or_else(|| format!("table {} has no address in these defs", t.name.trim()))?;
     Ok((
-        (rs.doc.origin + a) & 0x00FF_FFFF,
+        rs.doc.origin.wrapping_add(a) & 0x00FF_FFFF,
         t.sizex * t.sizey * t.st.size(),
     ))
 }

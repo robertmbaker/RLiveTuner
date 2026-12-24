@@ -238,5 +238,186 @@ fn files_that_belong_to_the_vehicle_end_up_in_its_folder() {
     frame(&ctx, &mut app, vec![]);
     eframe::App::on_exit(&mut app);
     assert_eq!(store.list_logs(&v.id).unwrap().len(), 2, "{}", app.rec_note);
+
+    // Takes between two frames all go to the vehicle that was open when each
+    // of them started, whatever is open by then.
+    let logs = |id: &str| store.list_logs(id).unwrap().len();
+    let mut other = store.create_vehicle("Subaru", "Outback", "2009").unwrap();
+    other.ecu_id = store.get_vehicle(&v.id).unwrap().ecu_id;
+    let other = store.update_vehicle(other).unwrap();
+    for name in ["one.csv", "two.csv", "take.csv"] {
+        app.session.record(true, || Ok(root.join(name))).unwrap();
+        app.session.record(false, || unreachable!()).unwrap();
+    }
+    app.session.set_dtc_vehicle(Some(&other.id));
+    app.mgr_vehicle = Some(other.id.clone());
+    app.session.finish_recording();
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!((logs(&v.id), logs(&other.id)), (5, 0), "{}", app.rec_note);
+
+    // An agent still knows the old path. It reads the filed copy, and filing
+    // it again only adds a note.
+    let old = root.join("two.csv");
+    assert!(!old.exists());
+    let args = serde_json::json!({"path": old});
+    let read = rt_agent::registry::call(&app.session, "read_csv_log", &args, "ui");
+    assert_eq!(read.unwrap_err(), "no samples in log", "the file was found");
+    let args = serde_json::json!({"vehicle_id": v.id, "csv_path": old, "note": "third gear"});
+    call(&app, "file_log_to_vehicle", args);
+    let listed = store.list_logs(&v.id).unwrap();
+    assert_eq!(listed.iter().filter(|l| l.note == "third gear").count(), 1);
+    assert_eq!(listed.len(), 5);
+
+    // A recording that an agent filed first is not filed twice.
+    app.session.record(true, || Ok(take.clone())).unwrap();
+    app.session.finish_recording();
+    let args = serde_json::json!({"vehicle_id": other.id, "csv_path": take, "note": "mine"});
+    call(&app, "file_log_to_vehicle", args);
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!((logs(&v.id), logs(&other.id)), (5, 1), "{}", app.rec_note);
+    assert!(!take.exists());
+
+    // One that still runs cannot be filed: the copy would be incomplete.
+    app.session.record(true, || Ok(take.clone())).unwrap();
+    let args = serde_json::json!({"vehicle_id": other.id, "csv_path": take});
+    let refused = rt_agent::registry::call(&app.session, "file_log_to_vehicle", &args, "ui");
+    assert!(refused.unwrap_err().contains("not finished"));
+    let respelled = root.join(".").join("take.csv");
+    for path in [respelled, root.join("TAKE.CSV")] {
+        if path.exists() {
+            app.import_log(&other, &path);
+            assert!(app.mgr_note.contains("not finished"), "{}", app.mgr_note);
+        }
+    }
+    let link = root.join("link.csv");
+    std::fs::hard_link(&take, &link).unwrap();
+    app.import_log(&other, &link);
+    assert!(app.mgr_note.contains("not finished"), "{}", app.mgr_note);
+    app.session.finish_recording();
+    // An incomplete copy never replaces the recording.
+    let part = root.join("part.csv");
+    std::fs::write(&part, "part").unwrap();
+    let part = store.add_log(&other.id, &part, "", &other.ecu_id).unwrap();
+    let whole = Store::hash_file(&take).unwrap();
+    app.session
+        .take_filed(&take, &store.log_path(&other.id, &part));
+    frame(&ctx, &mut app, vec![]);
+    assert!(!take.exists(), "{}", app.rec_note);
+    let listed = store.list_logs(&other.id).unwrap();
+    assert!(listed.iter().any(|l| (l.sha256.clone(), l.size) == whole
+        && store.log_path(&other.id, l) == app.rec_shown.clone().unwrap()));
+
+    // The caller cannot name another ECU than the connected one.
+    let log = source(&root, "old.csv", b"sample,time\n");
+    let args = serde_json::json!({"vehicle_id": v.id, "csv_path": log, "ecu_id": "OTHER"});
+    let refused = rt_agent::registry::call(&app.session, "file_log_to_vehicle", &args, "ui");
+    assert!(refused.unwrap_err().contains("connected ECU"));
+
+    // Asking twice before the window files it makes one copy.
+    app.session.record(true, || Ok(take.clone())).unwrap();
+    app.session.finish_recording();
+    let before = logs(&other.id);
+    for note in ["", "twice"] {
+        let args = serde_json::json!({"vehicle_id": other.id, "csv_path": take, "note": note});
+        call(&app, "file_log_to_vehicle", args);
+    }
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(logs(&other.id), before + 1);
+    let listed = store.list_logs(&other.id).unwrap();
+    assert_eq!(listed.last().unwrap().note, "twice");
+
+    // Nor do an agent and the app that file it at the same moment make two.
+    for _ in 0..10 {
+        app.session.record(true, || Ok(take.clone())).unwrap();
+        app.session.finish_recording();
+        let before = logs(&other.id);
+        let s = app.session.clone();
+        let args = serde_json::json!({"vehicle_id": other.id, "csv_path": take, "note": "both"});
+        let agent = std::thread::spawn(move || {
+            rt_agent::registry::call(&s, "file_log_to_vehicle", &args, "ui").unwrap()
+        });
+        frame(&ctx, &mut app, vec![]);
+        agent.join().unwrap();
+        assert_eq!(logs(&other.id), before + 1);
+        let listed = store.list_logs(&other.id).unwrap();
+        assert_eq!(listed.last().unwrap().note, "both");
+    }
+
+    // Many takes while the window is not drawn: none is forgotten.
+    let before = logs(&other.id);
+    for i in 0..70 {
+        let path = root.join(format!("many-{i}.csv"));
+        app.session.record(true, || Ok(path)).unwrap();
+        app.session.record(false, || unreachable!()).unwrap();
+    }
+    app.session.finish_recording();
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(logs(&other.id), before + 70);
+
+    // The first identified ROM saved with a vehicle open gives it its ROM ID.
+    assert!(other.rom_id.is_empty());
+    let edit = serde_json::json!({"name": "Boost", "x": 0, "y": 0, "value": 30});
+    call(&app, "edit_map_cell", edit);
+    let list = root.join("vehicles").join(&other.id).join("tunes.json");
+    std::fs::write(&list, "damaged").unwrap();
+    app.save_rom_now(Some(root.join("stage 2.bin").display().to_string()));
+    assert!(app.editor_note.contains("No copy"), "{}", app.editor_note);
+    let id = || store.get_vehicle(&other.id).unwrap().rom_id;
+    assert_eq!(id(), "", "no ROM was filed");
+    std::fs::remove_file(&list).unwrap();
+    // A valid list that cannot be replaced fails later, after the ID was set.
+    std::fs::create_dir(&list).unwrap();
+    assert!(
+        store
+            .add_first_tune(&other.id, &elsewhere, "", "save", "TEST0001")
+            .is_err()
+    );
+    assert_eq!(id(), "");
+    std::fs::remove_dir(&list).unwrap();
+    // A calibration ID may be written in either case.
+    let car = store.create_vehicle("Case", "", "").unwrap();
+    let (rev, set) = store
+        .add_first_tune(&car.id, &elsewhere, "", "save", "Test000n")
+        .unwrap();
+    assert!(set && rev.rom_id == "Test000n");
+    app.save_rom_now(Some(root.join("stage 2.bin").display().to_string()));
+    assert!(app.editor_note.contains("ROM ID"), "{}", app.editor_note);
+    assert_eq!(store.get_vehicle(&other.id).unwrap().rom_id, "TEST0001");
+    assert_eq!(store.list_tunes(&other.id).unwrap().len(), 1);
+
+    // The details form takes over what others change, but keeps own edits.
+    app.mgr_vehicle = None;
+    app.open_vehicle(&other.id);
+    app.mgr_draft.owner = "Me".into();
+    let args = serde_json::json!({"vehicle_id": other.id, "notes": "By the agent", "owner": "A"});
+    call(&app, "update_vehicle", args);
+    assert!(!app.no_unsaved_details("leaving"));
+    assert_eq!(
+        (&*app.mgr_draft.owner, &*app.mgr_draft.notes),
+        ("Me", "By the agent")
+    );
+    app.mgr_draft.owner = "A".into();
+    assert!(app.no_unsaved_details("leaving"));
+
+    // The open ROM's ID also replaces one that was typed but not saved.
+    app.open_vehicle(&store.create_vehicle("Third", "", "").unwrap().id);
+    app.tab = Tab::Manager;
+    app.mgr_view = crate::app::vehicle_ui::VehicleView::Details;
+    app.mgr_draft.rom_id = "PARTIAL".into();
+    click(&ctx, &mut app, "Use open ROM's ID (TEST0001)");
+    assert_eq!(app.mgr_draft.rom_id, "TEST0001");
+    assert!(app.no_unsaved_details("leaving"), "{}", app.mgr_note);
+    // Or one that was saved. Other edits wait for Save.
+    let mut third = store
+        .get_vehicle(app.mgr_vehicle.as_ref().unwrap())
+        .unwrap();
+    third.rom_id = "OLD".into();
+    store.update_vehicle(third.clone()).unwrap();
+    app.mgr_draft.owner = "Me".into();
+    frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, "Use open ROM's ID (TEST0001)");
+    let saved = store.get_vehicle(&third.id).unwrap();
+    assert_eq!((&*saved.rom_id, &*saved.owner), ("TEST0001", ""));
+    assert_eq!(app.mgr_draft.owner, "Me");
     std::fs::remove_dir_all(root).unwrap();
 }

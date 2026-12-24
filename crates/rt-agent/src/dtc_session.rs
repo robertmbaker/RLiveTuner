@@ -71,6 +71,11 @@ impl Session {
         scope.epoch.load(Ordering::Acquire)
     }
 
+    /// The open vehicle's store and id.
+    pub(crate) fn selected_vehicle(&self) -> Option<(PathBuf, String)> {
+        self.dtc_scope.lock().unwrap().selected.clone()
+    }
+
     pub(crate) fn dtc_descriptions(
         &self,
         ecu: &str,

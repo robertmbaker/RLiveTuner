@@ -583,9 +583,15 @@ fn push_stage_profiles_cover_all_a2tb000n_push_channels_with_100hz_then_20hz() {
                     stage.key
                 );
             }
-            // Open-loop replaces factory polled Injector Duty Cycle with pushed Merpmod Injector Duty Cycle.
+            // Open loop adds the pushed duty and keeps the factory one: the
+            // duty limit check reads only that channel, which is in percent.
             if stage.key == "open_loop" {
-                assert!(!push_profile.params.iter().any(|n| n == "Injector Duty Cycle"));
+                assert!(
+                    push_profile
+                        .params
+                        .iter()
+                        .any(|n| n == "Injector Duty Cycle")
+                );
                 assert_eq!(rates.get("Merpmod Injector Duty Cycle").copied(), Some(100));
             }
             // Verify prioritizes Knock Sum* at 100 Hz even with wideband active.

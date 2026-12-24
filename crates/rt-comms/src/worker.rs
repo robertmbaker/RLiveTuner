@@ -145,6 +145,12 @@ pub enum WorkerCommand {
         deadline: Instant,
         reply: std::sync::mpsc::Sender<Result<crate::ssm_can::denso_write::FlashWriteReport>>,
     },
+    /// A backup of this ECU is complete on disk and can be restored. Until
+    /// then the previous one stays on record.
+    RecordBackup {
+        record: rt_core::snapshot::BackupRecord,
+        reply: std::sync::mpsc::Sender<()>,
+    },
     /// App-mode flash inspection only; no RAM-tune or security state change.
     ReadFlashSpans {
         expected_rom_id: (u32, Vec<u8>),
@@ -165,8 +171,10 @@ pub enum WorkerCommand {
         expected_rom_id: Option<(u32, Vec<u8>)>,
         reply: std::sync::mpsc::Sender<Result<Option<RamTuneSnapshot>>>,
     },
-    /// Pull and return the result of this specific request to the caller.
+    /// Pull and return the result of this specific request to the caller. With
+    /// a `rom_id`, only from an ECU that holds this internal ID.
     RamTunePullSnapshot {
+        rom_id: Option<(u32, Vec<u8>)>,
         reply: std::sync::mpsc::Sender<Result<RamTuneSnapshot>>,
     },
     /// FIFO barrier: publish and return the current RAM-tune snapshot once
@@ -180,6 +188,13 @@ pub enum WorkerCommand {
         pull_seq: u64,
         tables: Vec<(String, u32, Vec<u8>)>,
         reply: std::sync::mpsc::Sender<Result<RamTuneSnapshot>>,
+    },
+    /// Run these RAM-tune commands only if the ECU holds the given internal
+    /// ID (24-bit ECU address and bytes). Table addresses come from the open
+    /// ROM: on an ECU that runs another ROM they point at something else.
+    RamTuneForRom {
+        rom_id: (u32, Vec<u8>),
+        commands: Vec<WorkerCommand>,
     },
     /// register a ROM table's current bytes with the live-tune engine
     RamTuneRegister {
@@ -1464,7 +1479,10 @@ mod tests {
         let pull = || {
             let (reply, recv) = std::sync::mpsc::channel();
             handle
-                .send(WorkerCommand::RamTunePullSnapshot { reply })
+                .send(WorkerCommand::RamTunePullSnapshot {
+                    rom_id: None,
+                    reply,
+                })
                 .unwrap();
             recv.recv_timeout(Duration::from_secs(20)).unwrap()
         };
@@ -1491,6 +1509,61 @@ mod tests {
         let st = handle.status.load_full();
         assert!(st.connected && st.state == "ATTACHED", "{}", st.state);
         assert_eq!(st.connection_epoch, 1);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn ram_commands_for_another_rom_write_nothing() {
+        let mut handle = spawn_worker(
+            Some(Box::new(MockCanPhy::new(EcuSim::new()))),
+            Translator::new(builtin_param_set()),
+            "mock",
+            5,
+            None,
+            None,
+            Default::default(),
+        );
+        let run = |id: &[u8]| {
+            let rom_addr = 0x3000;
+            let commands = vec![
+                WorkerCommand::RamTuneRegister {
+                    name: "T".into(),
+                    rom_addr,
+                    rom_bytes: vec![1, 2, 3, 4],
+                },
+                WorkerCommand::RamTuneAllocate { rom_addr, on: true },
+                WorkerCommand::RamTuneActivate { rom_addr, on: true },
+            ];
+            let rom_id = (0x2000, id.to_vec());
+            handle
+                .send(WorkerCommand::RamTuneForRom { rom_id, commands })
+                .unwrap();
+            let (reply, recv) = std::sync::mpsc::channel();
+            handle
+                .send(WorkerCommand::RamTuneBarrier { reply })
+                .unwrap();
+            recv.recv_timeout(Duration::from_secs(20)).unwrap()
+        };
+        let other = run(b"A2UIAM16");
+        assert!(other.tables.is_empty());
+        assert!(
+            other
+                .last_error
+                .unwrap()
+                .contains("does not run the open ROM")
+        );
+        let same = run(b"A2TBAM16");
+        assert_eq!(same.last_error, None);
+        assert!(same.tables.len() == 1 && same.tables[0].active);
+        // the check comes before every command, not only the first
+        let other = run(b"A2UIAM16");
+        assert!(
+            other
+                .last_error
+                .unwrap()
+                .contains("does not run the open ROM")
+        );
+        assert_eq!(other.tables, same.tables);
         handle.shutdown();
     }
 

@@ -398,7 +398,7 @@ impl Worker {
                 RamTuneProbe { reply, .. } => {
                     let _ = reply.send(Err(err()));
                 }
-                RamTunePullSnapshot { reply } | RamTuneAdopt { reply, .. } => {
+                RamTunePullSnapshot { reply, .. } | RamTuneAdopt { reply, .. } => {
                     let _ = reply.send(Err(err()));
                 }
                 ReadActiveDtcs { reply, .. } => {
@@ -419,9 +419,16 @@ impl Worker {
                     | RamTuneRegister { .. }
                     | RamTuneActivate { on: true, .. }
                     | RamTuneEditCells { .. }
+                    | RamTuneForRom { .. }
                     | FlashEcuImage { .. }
             )
         {
+            if let FlashEcuImage { reply, .. } = cmd {
+                let _ = reply.send(Err(rt_core::Error::Config(
+                    "Verify that the monitored RAM trial was undone before writing the flash"
+                        .into(),
+                )));
+            }
             log::warn!("Tune Assist: verify RAM recovery first");
             return false;
         }
@@ -432,6 +439,7 @@ impl Worker {
                 | RamTuneAllocate { .. }
                 | RamTuneAdopt { .. }
                 | RamTuneRegister { .. }
+                | RamTuneForRom { .. }
                 | RamTuneInit
                 | RamTuneProbe { .. }
                 | RamTunePullSnapshot { .. }

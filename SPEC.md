@@ -391,7 +391,9 @@ tables the ECU still holds from earlier sessions — RAM_PERSIST),
 batch op over a selection (set/add/multiply/increment/decrement/
 increment_raw/decrement_raw/revert/interp_horizontal/interp_vertical/
 interp_2d); target "rom" (default; a copy loaded in ECU RAM is not
-changed) or "ram" (patches only the ECU staged copy),
+changed) or "ram" (patches only the ECU staged copy). Except for
+`ramtune_disable`, RAM copies count as the open ROM's only if the ECU is
+known to run that ROM; the map windows show no others,
 `copy_ram_table_to_rom(name, pull?, wait_ms?)` — single-op per-table
 RAM→ROM bake (counterpart of `commit_live_tune_to_rom`), and
 `connect(driver)` — attach a comms adapter/PHY (mock | openport) and
@@ -603,7 +605,8 @@ with no vehicle open go to `unfiled/`.
 
 **Every image in `roms/` has a record**, so each can carry notes. The
 Vehicles tab adds missing records once a second (`Store::index_tunes`) and
-never changes existing ones. Such a record has no `rom_id` unless the
+never changes existing ones. Importing a file that already lies there brings
+its record up to date with the bytes it has now. A new record has no `rom_id` unless the
 Editor's definitions supplied it, and origin `file` unless the writer or an
 exact app-made name establishes `read` or `save`.
 
@@ -635,7 +638,7 @@ vehicle's ROM declares (defs `id_string`, e.g. A2TB000N); it is typed
 manually under Details or set immediately — no draft — with
 the **Use open ROM's ID** button when the Editor holds an identified
 ROM. First-filing bootstrap: when a vehicle has no `rom_id` yet and an
-identified ROM is filed (import or archive), that file's calibration
+identified ROM is filed (import, archive or the copy of a `save_rom`), that file's calibration
 id is **adopted into the vehicle definition** (mirrors ecu_id
 auto-adoption on first connect); the success note says so. Once set,
 mismatches are refused. ECU backups and images written to the ECU are kept
@@ -824,7 +827,8 @@ Firmware work and additional application features are tracked separately below.
    its Push data is fresh and polled again when it is not. Polls are split
    into reads of at most 64 addresses. Poll bulk changes leave applied Push
    channels enabled, and noncatalog parameters stay Poll/Derived. A profile also saves Push rates;
-   an ECU without Push polls those channels instead.
+   one that has any is listed only while an ECU with Push is connected, and
+   channels that this ECU cannot push are polled instead.
    See `docs/dynamic-push-v2.md`. Offline simulator and linked verification
    do not establish physical cadence or adapter jitter.
 3. **Log overlay + A/B diff across sessions.** Telemetry overlays up to
@@ -837,7 +841,8 @@ Firmware work and additional application features are tracked separately below.
    `compare_csv_logs` exposes the same analysis; the Telemetry report can
    request narration from the configured copilot.
 4. **AI closed-loop tune assist with guardrails.** [Logger → Tune Assist](docs/guide/tune-assist.md)
-   provides nine Poll profiles and local live or CSV review. The copilot can
+   provides nine Poll profiles, a Push version of each while an ECU with Push
+   is connected, and local live or CSV review. The copilot can
    explain evidence and request an exact, time-limited proposal. A human
    must approve each RAM push. Only the reviewed A2TBAM16 single-source MAF
    and VE paths are eligible. The bus worker verifies the baseline, monitors
@@ -1176,7 +1181,10 @@ verifying.
   cannot be restored over the bus). When a backup IS recorded, its file
   integrity is still verified at write time (re-hash must equal the
   recorded SHA-256; corrupted/missing => refuse). `restore_ecu_flash`
-  still REQUIRES a recorded backup — it writes that backup back.
+  still REQUIRES a recorded backup — it writes that backup back. After a
+  reconnect the backup must also be this car's: equal VINs, or the same open
+  vehicle when neither side has a VIN. Otherwise the user writes the backup
+  file explicitly.
 - **A2TB000N quad-checksum gate + correction:** rt-core recomputes the
   OEM quad checksum (`0x5AA5A55A − sum32BE(0x2000..FFAF7)` at
   `0xFFB88`) over the image. For EDITED ROMs (cal edits break the quad)
@@ -1213,6 +1221,12 @@ verifying.
 - On abort the operator's options, in order: retry the write (block-granular
   diff makes it idempotent), or `restore_ecu_flash` with the recorded
   fresh backup. Only after those fail is a power cycle discussed.
+- Until one of them works, the ECU's application answers or the adapter is
+  disconnected (`worker_status.write_unfinished`), logging and backups are
+  refused: polling would lose the link, and a backup would replace the good
+  image with a half-written one. A dry run that leaves other block CRCs
+  than it found counts as an unfinished write.
+- A new backup replaces the recorded one only once its file is complete.
 - Write evidence is recorded under `<store_root>/vehicles/<id>/flash-write-evidence/` or `<store_root>/unfiled/flash-write-evidence/`
   (best effort, separate from the action audit). An uncertain result is not
   evidence of a successful write or of a tested recovery procedure.

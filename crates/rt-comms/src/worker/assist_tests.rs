@@ -10,7 +10,11 @@ use rt_core::{
     params::{ParamDef, ParamRuntime},
     translator::Translator,
 };
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 #[path = "../../../rt-core/tests/data/assist_fixture.rs"]
 mod fixture;
 
@@ -441,6 +445,27 @@ fn recovery_requires_new_read_and_never_writes_across_connections() {
 }
 
 #[test]
+fn a_flash_write_refused_after_an_uncertain_trial_gets_an_answer() {
+    use crate::ssm_can::denso_backup::BackupProfile;
+    let mut r = Rig::new(false);
+    r.w.assist.uncertain = Some(r.p.clone());
+    let (reply, rx) = std::sync::mpsc::channel();
+    r.w.command(WorkerCommand::FlashEcuImage {
+        profile: BackupProfile::Sh7058DensoCan1MiB,
+        expected_ecu_id: "52125A5007".into(),
+        connection_epoch: 1,
+        image: Vec::new(),
+        dry_run: false,
+        allow_low_voltage: false,
+        progress: Default::default(),
+        deadline: Instant::now(),
+        reply,
+    });
+    let error = rx.recv().unwrap().unwrap_err().to_string();
+    assert!(error.contains("RAM trial"), "{error}");
+}
+
+#[test]
 fn worsening_trim_or_wrong_mode_rolls_back_and_busy_commands_cannot_write() {
     let mut r = Rig::new(true);
     r.begin();
@@ -449,7 +474,10 @@ fn worsening_trim_or_wrong_mode_rolls_back_and_busy_commands_cannot_write() {
         on: false
     }));
     let (reply, rx) = std::sync::mpsc::channel();
-    r.w.command(WorkerCommand::RamTunePullSnapshot { reply });
+    r.w.command(WorkerCommand::RamTunePullSnapshot {
+        rom_id: None,
+        reply,
+    });
     assert!(rx.recv().unwrap().is_err());
     r.inject(0xff764c, 1.07);
     for _ in 0..22 {
@@ -463,4 +491,64 @@ fn worsening_trim_or_wrong_mode_rolls_back_and_busy_commands_cannot_write() {
     r.signals.lock().unwrap().insert(0xffa44d, 4);
     r.w.collect();
     assert_eq!(r.phase(), Phase::Restored);
+}
+
+#[test]
+fn an_unfinished_flash_write_allows_only_a_retry_or_a_restore() {
+    use crate::ssm_can::denso_backup::BackupProfile;
+    let mut r = Rig::new(true);
+    r.w.running = false;
+    r.w.st.write_unfinished = true;
+    let backup = |w: &mut Worker| {
+        let (reply, rx) = std::sync::mpsc::channel();
+        w.command(WorkerCommand::BackupEcuFlash {
+            profile: BackupProfile::Sh7058DensoCan1MiB,
+            expected_ecu_id: w.st.ecu_id.clone(),
+            connection_epoch: w.st.connection_epoch,
+            progress: Default::default(),
+            deadline: Instant::now() + Duration::from_secs(1),
+            reply,
+        });
+        rx.recv().unwrap().unwrap_err().to_string()
+    };
+    r.w.command(WorkerCommand::Start);
+    assert!(!r.w.running);
+    assert!(backup(&mut r.w).contains("did not finish"));
+    assert!(r.w.st.write_unfinished && r.w.st.connected);
+    // The ECU application answers after this refused write, so nothing is
+    // left to repair. Whoever got the reply finds that already published.
+    r.w.io.status.store(Arc::new(r.w.st.clone()));
+    let (reply, rx) = std::sync::mpsc::channel();
+    r.w.command(WorkerCommand::FlashEcuImage {
+        profile: BackupProfile::Sh7058DensoCan1MiB,
+        expected_ecu_id: "another".into(),
+        connection_epoch: r.w.st.connection_epoch,
+        image: vec![],
+        dry_run: false,
+        allow_low_voltage: false,
+        progress: Default::default(),
+        deadline: Instant::now() + Duration::from_secs(1),
+        reply,
+    });
+    assert!(rx.recv().unwrap().is_err());
+    assert!(!r.w.io.status.load().write_unfinished);
+    r.w.st.write_unfinished = true;
+    // The backup that can repair it stays on record.
+    let record = rt_core::snapshot::BackupRecord {
+        connection_epoch: 1,
+        sha256: "good".into(),
+        size: 1,
+        unix_ms: 1,
+    };
+    let (reply, rx) = std::sync::mpsc::channel();
+    r.w.command(WorkerCommand::RecordBackup { record, reply });
+    rx.recv().unwrap();
+    assert!(backup(&mut r.w).contains("did not finish"));
+    let kept = r.w.io.status.load().denso_last_backup.clone();
+    assert_eq!(kept.unwrap().sha256, "good");
+    // A new connection starts over.
+    r.w.command(WorkerCommand::Disconnect);
+    assert!(!r.w.st.write_unfinished);
+    r.w.command(WorkerCommand::Start);
+    assert!(r.w.running);
 }

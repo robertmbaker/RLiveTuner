@@ -629,13 +629,9 @@ impl<T: OpenportTransport> AtEngine<T> {
         let deadline = Instant::now() + Duration::from_millis(1000);
         while Instant::now() < deadline {
             self.fill(5);
-            if self
-                .last_reply
-                .as_ref()
-                .is_some_and(|r| r.starts_with("ari"))
-            {
-                let reply = self.last_reply.take().unwrap();
-                self.version = Some(reply[4..].trim().to_string());
+            if let Some(version) = self.last_reply.as_ref().and_then(|r| r.strip_prefix("ari")) {
+                self.version = Some(version.trim().to_string());
+                self.last_reply = None;
                 return self.version.as_deref();
             }
         }

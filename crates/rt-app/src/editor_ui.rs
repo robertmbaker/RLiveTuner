@@ -138,6 +138,10 @@ impl RtApp {
                 if v["vehicle_copy"].is_string() {
                     self.editor_note
                         .push_str(". A copy is with the open vehicle, under Tunes");
+                    if let Some(id) = v["vehicle_rom_id_set"].as_str() {
+                        self.editor_note
+                            .push_str(&format!(". ROM ID {id} saved for this vehicle"));
+                    }
                 } else if let Some(e) = v["vehicle_copy_error"].as_str() {
                     self.editor_note
                         .push_str(&format!(". No copy kept with the open vehicle: {e}"));
@@ -246,7 +250,10 @@ impl RtApp {
                 self.editor_note = "load to RAM: the ECU link stopped before it finished".into();
                 continue;
             };
-            let slot = rt.tables.iter().find(|t| t.rom_addr == addr && t.allocated);
+            // After a refusal, a slot at this address is not the open ROM's.
+            let done = |t: &&RamTableStatus| t.rom_addr == addr && t.allocated;
+            let slot = rt.tables.iter().find(done);
+            let slot = slot.filter(|_| rt.last_error.is_none());
             self.editor_note = match slot {
                 Some(t) => {
                     // show the copy that was just made; drop the selection so a
@@ -407,6 +414,7 @@ impl RtApp {
         }
         let rom = self.session.rom.lock().unwrap();
         let rs = rom.as_ref()?;
+        registry::ram_of_open_rom(&self.session, rs)?;
         rs.store.roms[rs.rom_def_idx].tables.iter().position(|t| {
             t.name.trim() == table.name
                 && t.supports_ram()

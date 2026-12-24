@@ -75,6 +75,9 @@ impl Deframer {
             }
             1 => {
                 // first frame: 12-bit total length across pci low nibble + body[0]
+                if body.len() < 2 {
+                    return None;
+                }
                 let total = (((pci_byte & 0xF) as usize) << 8) | body[0] as usize;
                 let svc = body[1];
                 let data = body[2..].to_vec();
@@ -187,6 +190,13 @@ mod tests {
         let got = got.expect("reassembled");
         assert_eq!(got.service, service);
         assert_eq!(got.data, data);
+    }
+
+    #[test]
+    fn short_frames_are_ignored() {
+        for frame in [&[0x10][..], &[0x10, 0x20], &[0x00, 0], &[0x05], &[]] {
+            assert_eq!(Deframer::new().push_can_frame(0x7E8, frame), None);
+        }
     }
 
     #[test]

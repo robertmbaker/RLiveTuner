@@ -249,15 +249,15 @@ fn verify_resident(
 }
 
 impl FlashWriteReport {
-    /// True when the attempt is fully consistent: dry-run leaves the
-    /// changed set identical; a real write ends with zero changes.
+    /// True when the attempt is fully consistent: a dry run leaves every
+    /// block as it was; a real write ends with zero changes.
     pub fn consistent(&self) -> bool {
         if self.dry_run {
             self.changed_after == self.changed_before
                 && self
                     .blocks
                     .iter()
-                    .all(|b| b.changed == (b.ecu_crc_after != b.host_crc))
+                    .all(|b| b.ecu_crc_after == b.ecu_crc_before)
         } else {
             self.readback_sha256.is_some()
                 && self.changed_after == 0
@@ -480,8 +480,19 @@ impl SsmCan {
         progress.set(W_PHASE_VERIFYING);
         progress.blocks_done.store(0, Ordering::Relaxed);
         let mut changed_after = 0usize;
+        let mut moved = false;
         for rep in reports.iter_mut() {
-            let ecu = self.kern_region_crc(rep.addr, rep.len, deadline)?;
+            let ecu = match self.kern_region_crc(rep.addr, rep.len, deadline) {
+                Err(e) if moved => {
+                    return Err(Error::FlashDiffers(format!(
+                        "flash dry-run changed at least one block, and the check stopped: {e}. \
+                         Kernel is still resident — do NOT power-cycle; write the image or \
+                         restore the fresh backup over the bus."
+                    )));
+                }
+                crc => crc?,
+            };
+            moved |= dry_run && ecu != rep.ecu_crc_before;
             rep.ecu_crc_after = ecu;
             if ecu != rep.host_crc {
                 changed_after += 1;
@@ -526,7 +537,7 @@ impl SsmCan {
             // Reference: kernel stays running after a failed write —
             // do NOT power-cycle; retry/restore over the bus remain
             // available. Say so.
-            return Err(Error::Other(format!(
+            return Err(Error::FlashDiffers(format!(
                 "flash {} FAILED verify: {changed_after}/{} blocks differ. Kernel is still \
                  resident — do NOT power-cycle; retry or restore the fresh backup over the bus.",
                 if dry_run { "dry-run" } else { "write" },
@@ -971,6 +982,8 @@ mod tests {
         assert!(mk(true, 1, 1, 0x1111_1111, 0x1111_1110).consistent());
         // dry run that somehow changed flash -> inconsistent
         assert!(!mk(true, 1, 0, 0x1111_1111, 0x1111_1111).consistent());
+        // also when the block still differs from the image
+        assert!(!mk(true, 1, 1, 0x1111_1111, 0x2222_2222).consistent());
     }
 
     #[test]

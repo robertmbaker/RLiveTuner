@@ -215,10 +215,10 @@ impl Worker {
         self.publish_ramtune();
     }
 
-    pub fn ramtune(&mut self, op: RtOp) {
-        // A user command opens the link if logging has not done so yet.
+    /// A user's RAM-tune command opens the link if logging has not done so
+    /// yet. False if the ECU did not answer, with the reason in `rt`.
+    pub fn link_for_ramtune(&mut self) -> bool {
         if !self.st.connected
-            && !matches!(op, RtOp::Probe)
             && let Some(mut client) = self.client.take()
         {
             ramtune_invalidate(&mut self.lt, &mut self.lt_names, &mut self.rt, None);
@@ -227,8 +227,15 @@ impl Worker {
             if let Err(e) = identified {
                 self.rt.last_error = Some(format!("connect: {e}"));
                 self.st.denso_backup = None;
-                return;
+                return false;
             }
+        }
+        true
+    }
+
+    pub fn ramtune(&mut self, op: RtOp) {
+        if !matches!(op, RtOp::Probe) && !self.link_for_ramtune() {
+            return;
         }
         ramtune_handle(
             &mut self.client,
@@ -548,6 +555,9 @@ impl Worker {
 
     /// Not logging: keep Push v2 negotiated and serve the marker switch.
     fn idle(&mut self) {
+        if self.st.write_unfinished {
+            return; // only our flash kernel listens
+        }
         if self.st.connected
             && self.push_rx
             && let Some(client) = self.client.as_mut()

@@ -231,15 +231,29 @@ fn bench_knock_beacon_offers_all_slots_in_logger() {
     let session = Session::start(30, Some(defs));
     let beacons = attach_beacon_mock(&session);
     // Captured on 0x643. The legacy idle beacon follows the v2 announcement.
-    beacons.send([0xd3, 0x52, 0x4c, 0x82, 0x3e, 0xdd, 0x62, 0xf0]).unwrap();
+    beacons
+        .send([0xd3, 0x52, 0x4c, 0x82, 0x3e, 0xdd, 0x62, 0xf0])
+        .unwrap();
     beacons.send(rt_core::dynamic_push::CAPABILITY).unwrap();
-    until(|| session.worker.status.load().dynamic_push_v2.diagnostics.v1_idle_beacons > 0);
+    until(|| {
+        session
+            .worker
+            .status
+            .load()
+            .dynamic_push_v2
+            .diagnostics
+            .v1_idle_beacons
+            > 0
+    });
     let status = session.worker.status.load_full();
     let push = &status.dynamic_push_v2;
     assert!(push.capable && !push.catalog_mismatch);
     assert_eq!(push.available.len(), 64);
     for slot in 0..4 {
-        assert!(push.available.contains(&(format!("A2TB Knock Edge Slot {slot}"), 61 + slot)));
+        assert!(
+            push.available
+                .contains(&(format!("A2TB Knock Edge Slot {slot}"), 61 + slot))
+        );
     }
     let ctx = Context::default();
     let mut app = RtApp::new(session, "mock", "logger", "");
@@ -260,15 +274,23 @@ fn a2tb_push_stage_profiles_follow_both_catalogs() {
     let beacons = attach_beacon_mock(&session);
     for catalog in [wire::CatalogId::A2Tb000n, wire::CatalogId::A2Tb000nKnock] {
         beacons.send(catalog.capability()).unwrap();
-        let size = if catalog == wire::CatalogId::A2Tb000n { 60 } else { 64 };
+        let size = if catalog == wire::CatalogId::A2Tb000n {
+            60
+        } else {
+            64
+        };
         until(|| session.worker.status.load().dynamic_push_v2.available.len() == size);
         let status = session.worker.status.load_full();
         let available = &status.dynamic_push_v2.available;
         let list = call(&session, "list_logging_profiles", &json!({}), "ui").unwrap();
         for stage in STAGES {
             let name = stage.push_name();
-            let pr = list["profiles"].as_array().unwrap().iter()
-                .find(|p| p["name"] == name).unwrap();
+            let pr = list["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == name)
+                .unwrap();
             let rates = pr["push"].as_object().unwrap();
             let params = pr["params"].as_array().unwrap();
             for param in params {
@@ -278,7 +300,10 @@ fn a2tb_push_stage_profiles_follow_both_catalogs() {
             }
             assert_eq!(rates["Engine Speed"], 100);
             assert_eq!(rates["Engine Load (4-Byte)*"], 100);
-            assert_eq!(rates.values().filter(|v| **v == 100).count(), rates.len().min(12));
+            assert_eq!(
+                rates.values().filter(|v| **v == 100).count(),
+                rates.len().min(12)
+            );
             assert!(rates.values().all(|v| *v == 20 || *v == 100));
             let applied = call(&session, "apply_logging_profile", pr, "ui").unwrap();
             assert_eq!(applied["push"], rates.len());
@@ -620,8 +645,16 @@ fn profiles_keep_push_rates_but_hide_without_push() {
     let out = frame(&ctx, &mut app, vec![]);
     let picker = texts(&out, "(none)").next().unwrap();
     let menu = click(&ctx, &mut app, picker);
-    assert!(texts(&menu, "Built-in tuning profiles · Poll").next().is_some());
-    assert!(texts(&menu, "Built-in tuning profiles · Push").next().is_none());
+    assert!(
+        texts(&menu, "Built-in tuning profiles · Poll")
+            .next()
+            .is_some()
+    );
+    assert!(
+        texts(&menu, "Built-in tuning profiles · Push")
+            .next()
+            .is_none()
+    );
     assert!(texts(&menu, "Pull").next().is_none());
     assert_eq!(store().get_profile("Pull").unwrap().push, saved.push);
     click(&ctx, &mut app, picker);
@@ -630,7 +663,11 @@ fn profiles_keep_push_rates_but_hide_without_push() {
     let out = frame(&ctx, &mut app, vec![]);
     let picker = texts(&out, "(none)").next().unwrap();
     let menu = click(&ctx, &mut app, picker);
-    assert!(texts(&menu, "Built-in tuning profiles · Push").next().is_some());
+    assert!(
+        texts(&menu, "Built-in tuning profiles · Push")
+            .next()
+            .is_some()
+    );
     assert!(texts(&menu, "Pull").next().is_some());
 
     // Selecting a built-in Push profile applies Push rates; disconnecting hides it again.

@@ -21,6 +21,9 @@ pub enum Error {
     Config(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// A flash operation ended with other contents than it should have.
+    #[error("{0}")]
+    FlashDiffers(String),
     #[error("{0}")]
     Other(String),
 }

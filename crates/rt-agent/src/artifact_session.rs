@@ -5,6 +5,13 @@ use rt_core::tunestore::{Store, Vehicle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
+/// The copy of a saved ROM in the open vehicle's folder.
+pub struct KeptRom {
+    pub path: PathBuf,
+    /// the vehicle had no ROM ID and now has this ROM's
+    pub adopted_id: bool,
+}
+
 impl Session {
     pub fn vehicle_epoch(&self) -> u64 {
         self.dtc_scope.lock().unwrap().epoch.load(Ordering::Acquire)
@@ -48,8 +55,8 @@ impl Session {
     }
 
     /// A ROM file was just written. List it if it is in a vehicle's folder,
-    /// otherwise keep a copy with the open vehicle. Returns the copy's path.
-    pub fn keep_saved_rom(&self, path: &Path, rom_id: &str) -> Result<Option<PathBuf>, String> {
+    /// otherwise keep a copy with the open vehicle.
+    pub fn keep_saved_rom(&self, path: &Path, rom_id: &str) -> Result<Option<KeptRom>, String> {
         let root = self.store_root.lock().unwrap().clone();
         if let Ok(store) = Store::open_existing(&root)
             && (store
@@ -63,14 +70,19 @@ impl Session {
             return Ok(None);
         };
         store.index_tunes(&vehicle.id).map_err(|e| e.to_string())?;
-        let (sha, _) = Store::hash_file(path);
+        let (sha, _) = Store::hash_file(path).map_err(|e| e.to_string())?;
         if store.find_tune_by_sha(&vehicle.id, &sha).is_some() {
             return Ok(None);
         }
         let label = path.file_stem().unwrap_or_default().to_string_lossy();
         store
-            .add_tune(&vehicle.id, path, &label, "", "save", rom_id)
-            .map(|rev| Some(store.tune_path(&vehicle.id, &rev)))
+            .add_first_tune(&vehicle.id, path, &label, "save", rom_id)
+            .map(|(rev, adopted_id)| {
+                Some(KeptRom {
+                    path: store.tune_path(&vehicle.id, &rev),
+                    adopted_id,
+                })
+            })
             .map_err(|e| e.to_string())
     }
 

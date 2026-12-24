@@ -297,7 +297,9 @@ fn run_write(
         "readback_sha256": readback, "verified_bytes":verified_bytes,
         "backup_note": backup_note,
         "blocks_changed": report.blocks.iter().filter(|b| b.changed).count(),
-        "ecu_power_cycle": if report.dry_run {
+        "ecu_power_cycle": if s.worker.status.load().write_unfinished {
+            "An earlier write did not finish. Do NOT power-cycle the ECU: write or restore an image first"
+        } else if report.dry_run {
             "dry-run: flash untouched (verified by post-write CRC re-diff); kernel still resident until an ignition power-cycle"
         } else {
             "Full readback matched before restart. Power-cycle to run the image, then reconnect to confirm application identity."
@@ -370,7 +372,8 @@ pub(crate) fn execute(s: &Session, args: &Value) -> Result<Value, String> {
     // must still hash to the recorded value (SPEC §14.3). With no
     // backup on record the write proceeds but warns: there is no
     // on-bus recovery source until one is taken.
-    if let Some(record) = &backup_record
+    let mismatch = s.backup_mismatch(&s.worker.status.load());
+    if let Some(record) = backup_record.as_ref().filter(|_| mismatch.is_none())
         && let Some(msg) = verify_backup_artifact(s, record)
     {
         return Err(msg);
@@ -382,6 +385,8 @@ pub(crate) fn execute(s: &Session, args: &Value) -> Result<Value, String> {
              power-cycle."
                 .to_string(),
         ),
+        Some(_) if mismatch.is_some() => mismatch
+            .map(|why| format!("no backup of this car to restore if the write fails. {why}")),
         Some(_) if s.last_flash_backup.lock().unwrap().is_none() => Some(
             "no on-disk backup path recorded this app run; write is still gated on the worker's verified backup record".to_string(),
         ),
@@ -429,6 +434,48 @@ pub(crate) fn execute(s: &Session, args: &Value) -> Result<Value, String> {
     Ok(report)
 }
 
+impl Session {
+    /// Why the recorded backup, if there is one, cannot be restored to the
+    /// connected car.
+    pub fn backup_mismatch(&self, status: &rt_core::snapshot::WorkerStatus) -> Option<String> {
+        let backup = self.last_flash_backup.lock().unwrap().clone()?;
+        let (epoch, vin) = (status.connection_epoch, status.reported_vin());
+        same_car(&backup, epoch, vin, self.selected_vehicle()).err()
+    }
+}
+
+/// Cars of one model share an ECU ID, and the recorded backup outlives a
+/// reconnect. Refuse one that was read from another car, or that may have been.
+fn same_car(
+    backup: &PublishedBackup,
+    connection_epoch: u64,
+    vin: Option<&str>,
+    vehicle: Option<(PathBuf, String)>,
+) -> Result<(), String> {
+    match (&backup.vin, vin) {
+        (Some(theirs), Some(ours)) if theirs.eq_ignore_ascii_case(ours) => return Ok(()),
+        (Some(theirs), Some(ours)) => {
+            return Err(format!(
+                "The recorded backup was read from another car (VIN {theirs}, connected {ours})"
+            ));
+        }
+        _ => {}
+    }
+    if backup.vehicle.is_some() && vehicle.is_some() && backup.vehicle != vehicle {
+        return Err("The recorded backup was read while another vehicle was open. Open that vehicle to restore its backup".into());
+    }
+    // The open vehicle stays open when the cable moves to another car, so it
+    // cannot stand in for a VIN that only one side has.
+    let vouched = backup.vin.is_none() && vin.is_none() && vehicle.is_some();
+    if backup.epoch != connection_epoch && !(vouched && backup.vehicle == vehicle) {
+        return Err(format!(
+            "Cannot confirm that the recorded backup came from this car: the connection changed since, and the VINs or vehicles cannot be compared. If it is this car's backup, write the file itself: {}",
+            backup.path
+        ));
+    }
+    Ok(())
+}
+
 /// Write back the backup taken on THIS connection (recovery drill and
 /// post-tuning restore). Same gates as flash_ecu_image; the image is
 /// the exact published backup file, re-hashed against the publish-time
@@ -445,6 +492,9 @@ pub(crate) fn execute_restore(s: &Session, args: &Value) -> Result<Value, String
     )?;
     let published: Option<PublishedBackup> = s.last_flash_backup.lock().unwrap().clone();
     let published = published.ok_or("no published backup on record this app run")?;
+    if let Some(reason) = s.backup_mismatch(&s.worker.status.load()) {
+        return Err(format!("Nothing was written. {reason}"));
+    }
     let path = PathBuf::from(&published.path);
     let (image, sha) = load_image(&path, profile.spec().flash_len as usize)?;
     if sha != published.sha256 {
@@ -503,6 +553,43 @@ mod tests {
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
         assert!(!evidence_directory(&s).unwrap().exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_backup_is_restored_only_to_the_car_it_came_from() {
+        let car = |id: &str| Some((PathBuf::from("store"), id.to_owned()));
+        let backup = |vin: Option<&str>, id| PublishedBackup {
+            path: String::new(),
+            sha256: String::new(),
+            epoch: 1,
+            vin: vin.map(str::to_owned),
+            vehicle: car(id),
+        };
+        let known = backup(Some("4S3BL676586000001"), "a");
+        let (ours, other) = (Some("4s3bl676586000001"), Some("4S3BL676586000002"));
+        for epoch in [1, 2] {
+            assert!(same_car(&known, epoch, ours, car("b")).is_ok());
+            let error = same_car(&known, epoch, other, car("a")).unwrap_err();
+            assert!(error.contains("another car"), "{error}");
+        }
+        // the connection it was read on, so the same car
+        let unknown = backup(None, "a");
+        for backup in [&known, &unknown] {
+            assert!(same_car(backup, 1, None, car("a")).is_ok());
+            assert!(same_car(backup, 1, None, None).is_ok());
+            assert!(same_car(backup, 1, None, car("b")).is_err());
+        }
+        // after a reconnect something has to tell
+        assert!(same_car(&unknown, 2, None, car("a")).is_ok());
+        assert!(same_car(&known, 2, None, car("a")).is_err());
+        assert!(same_car(&unknown, 2, other, car("a")).is_err());
+        assert!(same_car(&unknown, 2, None, None).is_err());
+        let nameless = PublishedBackup {
+            vehicle: None,
+            ..unknown
+        };
+        assert!(same_car(&nameless, 2, None, None).is_err());
+        assert!(same_car(&nameless, 2, None, car("a")).is_err());
     }
 
     #[test]

@@ -123,7 +123,13 @@ pub(crate) fn execute_physical(s: &Session, args: &Value) -> Result<Value, Strin
     if expected_ecu_id != status.ecu_id || connection_epoch != status.connection_epoch {
         return Err("backup target changed; refresh worker status and select again".into());
     }
+    if status.write_unfinished {
+        return Err("A flash write did not finish, so a backup would hold a damaged ROM. Retry the write or restore the last backup first, and do not power-cycle the ECU".into());
+    }
     let vehicle_dir = s.vehicle_rom_dir(&status)?;
+    // whose backup this is; the kernel suspends the ECU that reported it
+    let vin = status.reported_vin().map(str::to_owned);
+    let vehicle = s.selected_vehicle();
     drop(status);
     let path = destination_with(
         Path::new(args["path"].as_str().ok_or("path is required")?),
@@ -171,10 +177,29 @@ pub(crate) fn execute_physical(s: &Session, args: &Value) -> Result<Value, Strin
     }
     // Experimental reads must never replace a verified recovery image.
     if profile.spec().writable {
+        // Both records change together, and only now that the file is there.
+        let record = rt_core::snapshot::BackupRecord {
+            connection_epoch,
+            sha256: sha256.clone(),
+            size,
+            unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+        };
+        let (reply, recv) = std::sync::mpsc::channel();
+        let sent = s.worker.send(WorkerCommand::RecordBackup { record, reply });
+        if sent.is_err() || recv.recv_timeout(Duration::from_secs(60)).is_err() {
+            return Err(format!(
+                "The backup is saved at {}, but it is not on record for restoring",
+                path.display()
+            ));
+        }
         *s.last_flash_backup.lock().unwrap() = Some(crate::hub::PublishedBackup {
             path: path.display().to_string(),
             sha256: sha256.clone(),
             epoch: connection_epoch,
+            vin,
+            vehicle,
         });
     }
     Ok(json!({

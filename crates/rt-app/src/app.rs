@@ -88,12 +88,6 @@ pub enum Tab {
     LogCfg,
 }
 
-struct RecordingOwner {
-    root: PathBuf,
-    vehicle: String,
-    connection_epoch: u64,
-}
-
 pub struct RtApp {
     session: Arc<Session>,
     tab: Tab,
@@ -200,16 +194,15 @@ pub struct RtApp {
     mgr_vehicle_name: String,
     mgr_saved_vin: String,
     mgr_draft: VehicleDraft,
+    /// the saved details that the draft was last brought up to date with
+    mgr_draft_base: VehicleDraft,
     mgr_new_open: bool,
     mgr_new: VehicleDraft,
-    /// A stopped REC take awaiting the CSV writer's final flush.
-    pending_rec_file: Option<(PathBuf, Option<RecordingOwner>)>,
-    /// the take started from this window, until it ends for any reason
-    live_rec: Option<(PathBuf, Option<RecordingOwner>)>,
+    /// the file being recorded, whoever started it
+    live_rec: Option<PathBuf>,
     marker: marker_ui::MarkerUi,
     wideband: wideband_ui::Panel,
-    /// path shown next to REC / opened by the folder button: the
-    /// temp file while recording, the filed vehicle log after filing
+    /// where the last recording is now, once it ended; see `rec_file`
     rec_shown: Option<PathBuf>,
     /// short feedback next to REC after filing ("filed…" / "not filed: …")
     rec_note: String,
@@ -249,9 +242,12 @@ impl RtApp {
         );
         // manager store: config.json manager.root > default_root(); the
         // last opened vehicle remains selected on the Vehicles tab.
-        // Unit tests must never open the developer's own vehicle archive.
+        // Unit tests must never open the developer's own vehicle archive,
         let cfg = if cfg!(test) {
-            let root = format!("rlt-test-archive-{}", std::process::id());
+            // and each of them gets an archive of its own.
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = format!("rlt-test-archive-{}-{n}", std::process::id());
             Some(json!({"manager": {"root": std::env::temp_dir().join(root)}}))
         } else {
             rt_agent::hub::config()
@@ -384,10 +380,10 @@ impl RtApp {
             mgr_vehicle,
             mgr_vehicle_name,
             mgr_saved_vin: mgr_draft.vin.clone(),
+            mgr_draft_base: mgr_draft.clone(),
             mgr_draft,
             mgr_new_open: false,
             mgr_new: VehicleDraft::default(),
-            pending_rec_file: None,
             live_rec: None,
             marker: Default::default(),
             wideband: Default::default(),
@@ -561,10 +557,7 @@ impl RtApp {
         let st = self.session.worker.status.load_full();
         let was_unlocked = st.security_unlocked;
         let rec = self.session.recording();
-        let csv = self
-            .rec_shown
-            .clone()
-            .unwrap_or_else(|| self.session.csv_path());
+        let csv = self.rec_file();
         self.record_button(ui);
         self.add_marker_button(ui, rec);
         if !self.rec_note.is_empty() {
@@ -682,15 +675,28 @@ impl RtApp {
     }
 
     fn run_button(&self, ui: &mut Ui) {
-        let running = self.session.worker.status.load().running;
+        let status = self.session.worker.status.load();
+        let running = status.running;
         let (button, command) = if running {
             (egui::Button::new("Stop"), WorkerCommand::Stop)
         } else {
             (theme::primary_button("Start"), WorkerCommand::Start)
         };
-        if ui.add(button).clicked() {
+        // polling would lose the link that a retry or a restore needs
+        let can_start = running || !status.write_unfinished;
+        let button = ui.add_enabled(can_start, button).on_disabled_hover_text(
+            "A flash write did not finish. Retry it or restore the backup first. Do not power-cycle the ECU.",
+        );
+        if button.clicked() {
             self.session.command(command);
         }
+    }
+
+    /// The file shown next to the record button and opened by the folder
+    /// button: the one being recorded, or where the last one went.
+    fn rec_file(&self) -> PathBuf {
+        let ended = self.rec_shown.clone().filter(|_| !self.session.recording());
+        ended.unwrap_or_else(|| self.session.csv_path())
     }
 
     fn record_button(&mut self, ui: &mut Ui) {
@@ -700,10 +706,7 @@ impl RtApp {
         } else {
             ("● Record", theme::FG)
         };
-        let csv = self
-            .rec_shown
-            .clone()
-            .unwrap_or_else(|| self.session.csv_path());
+        let csv = self.rec_file();
         if !ui
             .button(RichText::new(text).color(color))
             .on_hover_text(if csv.as_os_str().is_empty() {
@@ -718,29 +721,8 @@ impl RtApp {
         }
         if let Err(e) = self.session.set_recording(!rec) {
             self.rec_note = format!("not recording: {e}");
-            return;
         }
-        // a stopped take is picked up by poll_files
-        if !rec {
-            self.own_recording(self.session.csv_path());
-        }
-    }
-
-    /// The take now being written to `path` belongs to the open vehicle.
-    fn own_recording(&mut self, path: PathBuf) {
-        let connection_epoch = self.session.worker.status.load().connection_epoch;
-        let owner = self
-            .mgr_store
-            .as_ref()
-            .zip(self.mgr_vehicle.as_ref())
-            .map(|(store, vid)| RecordingOwner {
-                root: store.root().to_owned(),
-                vehicle: vid.clone(),
-                connection_epoch,
-            });
-        self.live_rec = Some((path.clone(), owner));
-        self.rec_shown = Some(path);
-        self.rec_note.clear();
+        // poll_files follows a recording that starts or ends
     }
 }
 
@@ -865,33 +847,18 @@ impl RtApp {
 
     /// Collect finished recordings and background log parses.
     fn poll_files(&mut self) {
-        // A take that an agent started belongs to the open vehicle too.
-        if self.session.recording() {
-            let path = self.session.csv_path();
-            if self.live_rec.as_ref().is_none_or(|(p, _)| *p != path)
-                && self.pending_rec_file.is_none()
-            {
-                self.pending_rec_file = self.live_rec.take();
-                self.own_recording(path);
-            }
+        let live = self.session.recording().then(|| self.session.csv_path());
+        if live.is_some() && live != self.live_rec {
+            self.rec_shown = None;
+            self.rec_note.clear();
         }
-        // The take ended: stopped here or by an agent, or its file failed.
-        if self.pending_rec_file.is_none()
-            && self
-                .live_rec
-                .as_ref()
-                .is_some_and(|(p, _)| !self.session.recording() || self.session.csv_path() != *p)
-        {
-            self.pending_rec_file = self.live_rec.take();
-        }
-        // Wait for the exact take to flush, including markers after its last sample.
-        if let Some((p, _)) = &self.pending_rec_file
-            && let Some(result) = self.session.csv_write_result(p)
-        {
-            let (p, owner) = self.pending_rec_file.take().unwrap();
-            match result {
+        self.live_rec = live;
+        // Recordings that ended, here or by an agent. Their files are complete,
+        // including markers after the last sample.
+        while let Some(take) = self.session.next_ended_take() {
+            match take.result {
                 Ok(done) => {
-                    self.file_recording(&p, owner);
+                    self.file_recording(&take.path, take.owner);
                     if done.dropped > 0 {
                         let lost = format!("{} samples lost, disk too slow", done.dropped);
                         self.rec_note = if self.rec_note.is_empty() {
@@ -1003,9 +970,7 @@ impl eframe::App for RtApp {
         self.save_defs_if_changed();
         // Background work may still hold the session, so do not rely on its drop.
         self.session.finish_recording();
-        // The file is complete now, so it can go to its vehicle: once for a
-        // take that was still waiting, once for this one.
-        self.poll_files();
+        // The file is complete now, so it can go to its vehicle.
         self.poll_files();
     }
 

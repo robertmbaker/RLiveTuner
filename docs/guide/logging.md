@@ -4,7 +4,7 @@
 
 ## Record a repeatable session
 
-For a starting selection, choose one of the nine built-in [Tune Assist profiles](tune-assist.md) in **Profile**. These use Poll, replace the selected channels and clear Push rates. Check unavailable channels after connecting. Use **More → Save as new profile** for a personal version.
+For a starting selection, choose one of the nine built-in [Tune Assist profiles](tune-assist.md) in **Profile**. These use Poll, replace the selected channels and clear Push rates. Check unavailable channels after connecting. While an ECU with Push is connected, the list also has a **Push ·** version of each one. Use **More → Save as new profile** for a personal version.
 
 1. Open the intended vehicle and connect an adapter. On **Logger**, use **Find a channel** to find a small group of related channels. For a first log, try engine speed, throttle position and coolant temperature where available.
 2. Click **Poll** on each channel you want. Click it again to stop logging that channel. The search matches words in names and units in any order. In the **Poll ▾** menu, **Poll all shown** and **Poll none shown** leave channels hidden by the search alone. Choose **Selected** to see only what is being logged, grouped by source.
@@ -27,7 +27,7 @@ Poll requests values from the ECU. Modified firmware can also advertise a Push v
 
 Each channel uses one source at a time, and each source has its own color in the list and on the gauges. Poll changes take effect at once. Push changes wait below the list until you choose **Apply**, including changes to rows hidden by the search. **Undo** drops them. The layout allows up to 12 channels at 100 Hz and 48 at 20 Hz. **Push load** shows how many messages per second the choice needs. It does not measure what the ECU or adapter can sustain. While a channel arrives by Push it is not polled. If the ECU does not send it, the app polls it instead, the gauge says **Poll**, and a message appears above **Push load**. Failed starts are retried with longer waits. Choose **Stop** and **Start** to retry at once. Rates are nominal, so use sample timestamps to judge the cadence of an individual signal.
 
-A profile saves the Push rates too. On an ECU without Push, those channels are polled instead.
+A profile saves the Push rates too. A profile that has any is listed only while an ECU with Push is connected. Channels that this ECU cannot push are polled instead.
 
 ![Coolant at Push 100 Hz and engine speed at Push 20 Hz, with two changes waiting for Apply and a Push load of 120 messages per second.](images/logging-push.png)
 

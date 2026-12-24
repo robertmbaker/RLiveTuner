@@ -584,7 +584,9 @@ fn sixty_matched_columns_hold_only_their_own_freshness_and_record_sparse_rows_pr
     let defs = rt_core::loggerdef::LoggerDef::load(std::path::Path::new(&path)).unwrap();
     let mut set = defs.param_set_for_ecu("52125A5007", &builtin_param_set());
     set.params.reverse(); // Actual XML column order is not catalog ID order.
-    let all: Vec<_> = set.params.iter()
+    let all: Vec<_> = set
+        .params
+        .iter()
         .map(|p| wire::binding_for(wire::CatalogId::A2Tb000n, &p.def))
         .collect();
     let channels: Vec<_> = set
@@ -766,9 +768,14 @@ fn knock_slots_use_top_four_bits_and_require_the_recorder_beacon() {
     });
     let a = wire::sample(4, 1, 0, [0, 1, 128]);
     let b = wire::sample(4, 1, 1, [255, i16::MIN, i16::MIN]);
-    assert_eq!(push.receive(&a, true, now, &tr).unwrap(),
-               [(start, 0.0), (start + 1, 1.0), (start + 2, 128.0)]);
-    assert_eq!(push.receive(&b, true, now, &tr).unwrap()[0], (start + 3, 255.0));
+    assert_eq!(
+        push.receive(&a, true, now, &tr).unwrap(),
+        [(start, 0.0), (start + 1, 1.0), (start + 2, 128.0)]
+    );
+    assert_eq!(
+        push.receive(&b, true, now, &tr).unwrap()[0],
+        (start + 3, 255.0)
+    );
     push.receive(&wire::CAPABILITY, false, now, &tr);
     assert!(push.status.selected.is_empty() && push.lease.is_none());
 }

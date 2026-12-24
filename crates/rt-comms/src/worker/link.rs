@@ -134,21 +134,32 @@ pub(super) fn clear_link(st: &mut WorkerStatus) {
     st.security_unlocked = false;
     st.merpmod = Default::default();
     st.push_hz = 0.0;
+    st.write_unfinished = false;
 }
 
 /// A flash kernel suspends the SSM application and its RAM. Whatever the
 /// outcome, drop app-level session state and re-probe the link: the ECU may
 /// stay in kernel mode until power-cycled. The caller resets RAM tuning.
+///
+/// After a `write_unfinished` the ECU keeps its identity: a retry or a restore
+/// goes over the bus, and a power cycle could leave an ECU that no longer
+/// starts (SPEC §14.5). An answer from the application ends that state.
 pub(super) fn after_kernel(client: Option<&mut SsmCan>, st: &mut WorkerStatus, action: &str) {
     st.merpmod = Default::default();
     st.security_unlocked = false;
     let Some(client) = client else { return };
     match client.ecu_init() {
         Ok(_) => {
+            st.write_unfinished = false;
             if client.ecu_id.as_ref() != Some(&st.ecu_id) {
                 st.vehicle_info = None;
             }
             record_identity(st, client);
+        }
+        Err(e) if st.write_unfinished => {
+            log::error!(
+                "ECU application down after flash {action} ({e}) and a write did not finish. Do NOT power-cycle the ECU: retry the write or restore the backup first"
+            );
         }
         Err(e) => {
             client.ecu_id = None;
@@ -233,4 +244,72 @@ pub(super) fn drop_link(st: &mut WorkerStatus) {
     st.obd_candidate = false;
     st.mock_flash_backup = false;
     st.denso_backup = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phy::{CanFrame, Framing, Phy};
+    use crate::ssm_can::Endpoint;
+    use crate::ssm_can::denso_backup::BackupProfile;
+    use rt_core::error::{Error, Result};
+
+    /// An ECU whose application is down: nothing answers.
+    struct Silent;
+    impl Phy for Silent {
+        fn initialize(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn terminate(&mut self) {}
+        fn framing(&self) -> Framing {
+            Framing::Reassembled
+        }
+        fn read(&mut self, _: usize, _: u32) -> Vec<CanFrame> {
+            Vec::new()
+        }
+        fn write(&mut self, _: u32, _: &[u8], _: u32) -> Result<()> {
+            Err(Error::Timeout)
+        }
+        fn clear_buffers(&mut self) {}
+    }
+
+    /// The identity left after a flash operation that ended with no answer
+    /// from the application.
+    fn left_after(unfinished: bool) -> (Option<String>, WorkerStatus) {
+        let mut client = SsmCan::new(Box::new(Silent), Endpoint::Ecu);
+        client.ecu_id = Some("52125A5007".into());
+        let mut st = WorkerStatus {
+            connected: true,
+            ecu_id: "52125A5007".into(),
+            denso_backup: Some("profile"),
+            write_unfinished: unfinished,
+            ..Default::default()
+        };
+        after_kernel(Some(&mut client), &mut st, "write");
+        assert_eq!(st.write_unfinished, unfinished);
+        (client.ecu_id, st)
+    }
+
+    #[test]
+    fn an_unfinished_write_can_be_retried_without_a_power_cycle() {
+        let (id, st) = left_after(true);
+        assert_eq!(id.as_deref(), Some("52125A5007"));
+        assert_eq!(
+            (&*st.ecu_id, st.denso_backup),
+            ("52125A5007", Some("profile"))
+        );
+        assert!(st.connected);
+        let (id, st) = left_after(false);
+        assert!(id.is_none() && st.ecu_id.is_empty() && st.denso_backup.is_none());
+    }
+
+    #[test]
+    fn a_kernel_that_misses_one_probe_is_still_ours() {
+        let mut client = SsmCan::new(Box::new(Silent), Endpoint::Ecu);
+        let profile = BackupProfile::Sh7058DensoCan1MiB;
+        let id = "FastECU Subaru SH7058 iso15765 Kernel v1.00\0";
+        client.record_upload(profile, id).unwrap();
+        assert!(!client.resident_matches(profile, false).unwrap());
+        assert!(client.kernel_resident());
+    }
 }

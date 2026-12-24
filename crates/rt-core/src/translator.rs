@@ -161,7 +161,12 @@ impl Translator {
         for (i, p) in set.params.iter().enumerate() {
             // broadcast-fed virtual columns have no wire address: they
             // must never appear in the A8 request plan
-            if !p.enabled || p.def.virtual_src || delivered.binary_search(&i).is_ok() {
+            // A value past the last address cannot be read either.
+            if !p.enabled
+                || p.def.virtual_src
+                || delivered.binary_search(&i).is_ok()
+                || last_byte(&p.def).is_none()
+            {
                 continue;
             }
             spans.push((p.def.address, p.def.dtype.size()));
@@ -215,7 +220,7 @@ impl Translator {
             .params
             .iter()
             .map(|p| {
-                if p.def.virtual_src {
+                if p.def.virtual_src || last_byte(&p.def).is_none() {
                     return Vec::new();
                 }
                 (0..p.def.dtype.size() as u32)
@@ -319,10 +324,29 @@ fn p_set(set: &mut ParamSet, i: usize, v: f64) {
     set.params[i].value = v;
 }
 
+/// The address of a value's last byte, if there is one.
+fn last_byte(p: &ParamDef) -> Option<u32> {
+    p.address.checked_add(p.dtype.size() as u32 - 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::defs::*;
+
+    #[test]
+    fn a_value_past_the_last_address_is_not_requested() {
+        let mut set = lit_set();
+        let before = Translator::new(set.clone()).request_addrs().len();
+        let mut bad = set.params[0].clone();
+        bad.def.address = u32::MAX;
+        bad.def.dtype = crate::dtype::DType::F32;
+        set.params.push(bad);
+        let mut t = Translator::new(set);
+        assert_eq!(t.request_addrs().len(), before);
+        let out = t.decode(&synth_resp(&t, &|_| 1), 0).expect("decode");
+        assert!(out.frame.values.last().unwrap().is_nan());
+    }
 
     fn synth_resp(t: &Translator, fill: &dyn Fn(u32) -> u8) -> Vec<u8> {
         t.request_addrs().iter().map(|&a| fill(a)).collect()

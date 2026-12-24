@@ -237,12 +237,16 @@ pub(super) fn list_logging_profiles(s: &Session) -> Result<Value, String> {
     let mut push_profiles = Vec::new();
     for mut pr in assist::profiles(&columns) {
         include_wideband(s, &columns, &mut pr);
-        profiles.push(json!({"name":pr.name,"stage":pr.stage,"built_in":true,"notes":pr.notes,
-            "params":pr.params,"unavailable":pr.missing}));
+        profiles.push(
+            json!({"name":pr.name,"stage":pr.stage,"built_in":true,"notes":pr.notes,
+            "params":pr.params,"unavailable":pr.missing}),
+        );
         if status.push_available() {
             let (pr, rates) = pr.into_push(&status.dynamic_push_v2.available);
-            push_profiles.push(json!({"name":pr.name,"stage":pr.stage,"built_in":true,"notes":pr.notes,
-                "params":pr.params,"unavailable":pr.missing,"push":rates}));
+            push_profiles.push(
+                json!({"name":pr.name,"stage":pr.stage,"built_in":true,"notes":pr.notes,
+                "params":pr.params,"unavailable":pr.missing,"push":rates}),
+            );
         }
     }
     profiles.extend(push_profiles);
@@ -328,7 +332,8 @@ pub(super) fn apply_logging_profile(s: &Session, args: &Value) -> Result<Value, 
     let (pushed, polled): (Vec<_>, Vec<_>) = rates
         .into_iter()
         .partition(|(n, _)| can_push && push.available.iter().any(|(a, _)| a == n));
-    if (can_push || !push.selected.is_empty() && Stage::builtin(name).is_some()) && pr.push.is_some()
+    if (can_push || !push.selected.is_empty() && Stage::builtin(name).is_some())
+        && pr.push.is_some()
     {
         s.configure_dynamic_push_v2(pushed.clone())?;
     }

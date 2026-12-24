@@ -29,7 +29,8 @@ impl RtApp {
             self.profiles = s.list_profiles();
         }
         if !can_push {
-            self.profiles.retain(|p| p.push.as_ref().is_none_or(|rates| rates.is_empty()));
+            self.profiles
+                .retain(|p| p.push.as_ref().is_none_or(|rates| rates.is_empty()));
         }
         if self.prof_pick.as_deref().is_some_and(|name| {
             Stage::named(name).is_none() && !(can_push && Stage::push_named(name).is_some())

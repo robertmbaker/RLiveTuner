@@ -108,7 +108,12 @@ pub(super) fn update_vehicle(s: &Session, args: &Value) -> Result<Value, String>
 pub(super) fn file_log_to_vehicle(s: &Session, args: &Value) -> Result<Value, String> {
     let store = s.store()?;
     let vid = req_str(args, "vehicle_id")?;
+    let _filing = s.filing();
+    let args = &s.follow_moved_takes(args);
     let csv_path = req_str(args, "csv_path")?;
+    if s.writing_take(Path::new(csv_path)) {
+        return Err("This recording is not finished. Stop it before filing it".into());
+    }
     let note = args["note"].as_str().unwrap_or("");
     let status = s.worker.status.load_full();
     if store
@@ -117,14 +122,44 @@ pub(super) fn file_log_to_vehicle(s: &Session, args: &Value) -> Result<Value, St
     {
         return Err("ECU-reported VIN differs from the saved vehicle".into());
     }
-    let ecu_id = args["ecu_id"]
-        .as_str()
-        .map(String::from)
-        .unwrap_or_else(|| status.ecu_id.clone());
-    let entry = store
-        .add_log(vid, Path::new(csv_path), note, &ecu_id)
-        .map_err(|e| e.to_string())?;
+    let ecu_id = args["ecu_id"].as_str().unwrap_or(&status.ecu_id).trim();
+    if status.connected && status.ecu_id.is_empty() {
+        return Err("The connected ECU has not reported its ID".into());
+    }
+    if status.connected && ecu_id != status.ecu_id {
+        return Err(format!(
+            "The connected ECU is {}, not {ecu_id}",
+            status.ecu_id
+        ));
+    }
+    // A recording goes to the open vehicle by itself. Asking for the same
+    // again adds the note, not a second copy.
+    let logs = store.list_logs(vid).map_err(|e| e.to_string())?;
+    let source = Path::new(csv_path);
+    let hash = |path: &Path| rt_core::tunestore::Store::hash_file(path).ok();
+    let copy = s
+        .filed_take(source)
+        .filter(|copy| hash(copy).is_some_and(|h| Some(h) == hash(source)));
+    let filed = logs.into_iter().find(|entry| {
+        let path = store.log_path(vid, entry);
+        path == source || Some(&path) == copy.as_ref()
+    });
+    let entry = match filed {
+        Some(mut entry) => {
+            if !note.trim().is_empty() {
+                entry.note = note.trim().into();
+                store
+                    .update_log(vid, entry.clone())
+                    .map_err(|e| e.to_string())?;
+            }
+            entry
+        }
+        None => store
+            .add_log(vid, Path::new(csv_path), note, ecu_id)
+            .map_err(|e| e.to_string())?,
+    };
     let dest = store.log_path(vid, &entry);
+    s.take_filed(Path::new(csv_path), &dest);
     Ok(json!({
         "filed": true,
         "id": entry.id,

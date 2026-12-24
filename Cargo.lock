@@ -3299,6 +3299,7 @@ dependencies = [
  "log",
  "rt-comms",
  "rt-core",
+ "same-file",
  "serde",
  "serde_json",
  "ureq",

@@ -213,11 +213,8 @@ impl RtApp {
             self.new_vehicle(ui);
             return;
         }
-        let vehicle = self.mgr_vehicle.as_ref().and_then(|id| {
-            // None also when the vehicle was removed on disk
-            self.mgr_store.as_ref()?.get_vehicle(id)
-        });
-        match vehicle {
+        // None also when the vehicle was removed on disk
+        match self.follow_saved() {
             Some(v) => self.vehicle_page(ui, v),
             None => {
                 self.mgr_vehicle = None;
@@ -234,7 +231,10 @@ impl RtApp {
         ui.horizontal(|ui| {
             ui.weak("Stored in");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Change…").clicked()
+                let change =
+                    ui.add_enabled(!self.flash_backup.busy(), egui::Button::new("Change…"));
+                if change.clicked()
+                    && self.no_unsaved_details("changing the storage folder")
                     && let Some(p) = rfd::FileDialog::new()
                         .set_title("Folder for vehicles, tunes and logs")
                         .pick_folder()
@@ -338,10 +338,7 @@ impl RtApp {
             self.mgr_new_open = false;
             return;
         }
-        if self.details_changed() {
-            self.mgr_new_open = false;
-            self.mgr_view = VehicleView::Details;
-            self.mgr_note = "Save or discard these changes before switching vehicles.".into();
+        if !self.no_unsaved_details("switching vehicles") {
             return;
         }
         let Some(v) = self.mgr_store.as_ref().and_then(|s| s.get_vehicle(vid)) else {
@@ -351,6 +348,7 @@ impl RtApp {
         self.mgr_vehicle_name = vehicle_name(&v);
         self.mgr_saved_vin = v.vin.clone();
         self.mgr_draft = VehicleDraft::from_v(&v);
+        self.mgr_draft_base = self.mgr_draft.clone();
         self.mgr_new_open = false;
         self.mgr_confirm = None;
         self.mgr_edit = None;
@@ -358,11 +356,27 @@ impl RtApp {
         self.save_manager_cfg();
     }
 
-    fn details_changed(&self) -> bool {
-        self.mgr_vehicle
-            .as_ref()
-            .and_then(|id| self.mgr_store.as_ref()?.get_vehicle(id))
-            .is_some_and(|v| VehicleDraft::from_v(&v) != self.mgr_draft)
+    /// The open vehicle as it is saved now, with the draft brought up to date.
+    fn follow_saved(&mut self) -> Option<Vehicle> {
+        let id = self.mgr_vehicle.as_ref()?;
+        let v = self.mgr_store.as_ref()?.get_vehicle(id)?;
+        let now = VehicleDraft::from_v(&v);
+        self.mgr_draft.follow(&self.mgr_draft_base, &now);
+        self.mgr_draft_base = now;
+        self.mgr_vehicle_name = vehicle_name(&v);
+        Some(v)
+    }
+
+    /// Show the details and say so if they have edits that would be lost.
+    pub(super) fn no_unsaved_details(&mut self, before: &str) -> bool {
+        let saved = self.follow_saved();
+        if saved.is_none_or(|v| VehicleDraft::from_v(&v) == self.mgr_draft) {
+            return true;
+        }
+        self.mgr_new_open = false;
+        self.mgr_view = VehicleView::Details;
+        self.mgr_note = format!("Save or discard these changes before {before}.");
+        false
     }
 
     fn new_vehicle(&mut self, ui: &mut Ui) {
@@ -409,6 +423,10 @@ impl RtApp {
     }
 
     fn create_vehicle(&mut self) {
+        // The new vehicle opens. What was typed for it stays in the form.
+        if !self.no_unsaved_details("adding a vehicle") {
+            return;
+        }
         let Some(store) = &self.mgr_store else { return };
         let d = &self.mgr_new;
         let created = match store.create_vehicle(&d.make, &d.model, &d.year) {
@@ -1039,27 +1057,36 @@ impl RtApp {
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(|rs| rs.store.roms[rs.rom_def_idx].id_string.clone())
+            .and_then(|rs| rs.confirmed_id())
             .unwrap_or_default();
-        if id.is_empty() || id == self.mgr_draft.rom_id {
+        if id.is_empty() || id.eq_ignore_ascii_case(&self.mgr_draft.rom_id) {
             return;
         }
         if ui.button(format!("Use open ROM's ID ({id})")).clicked() {
-            if self.adopt_rom_id(&v.id, &id) {
-                self.mgr_note = format!("ROM ID {id} saved");
-            } else {
-                self.mgr_draft.rom_id = id;
-            }
+            // Saved at once, also over another ID. Other edits stay a draft.
+            let Some(store) = &self.mgr_store else { return };
+            let id = id.to_ascii_uppercase();
+            let saved = store.saved_vehicle(&v.id).and_then(|mut now| {
+                now.rom_id.clone_from(&id);
+                store.update_vehicle(now)
+            });
+            self.mgr_note = match saved {
+                Ok(_) => format!("ROM ID {id} saved"),
+                Err(e) => format!("ROM ID not saved: {e}"),
+            };
+            self.mgr_draft.rom_id = id;
         }
     }
 
     fn save_details(&mut self, v: &Vehicle) {
+        let v = self.follow_saved().unwrap_or_else(|| v.clone());
         let Some(store) = &self.mgr_store else { return };
-        match store.update_vehicle(self.mgr_draft.clone().onto(v.clone())) {
+        match store.update_vehicle(self.mgr_draft.clone().onto(v)) {
             Ok(saved) => {
                 self.mgr_saved_vin.clone_from(&saved.vin);
                 self.mgr_vehicle_name = vehicle_name(&saved);
                 self.mgr_draft = VehicleDraft::from_v(&saved);
+                self.mgr_draft_base = self.mgr_draft.clone();
                 self.mgr_list.refresh();
                 self.mgr_note = "Details saved".into();
             }

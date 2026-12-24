@@ -66,6 +66,8 @@ pub(super) struct FlashBackupPanel {
     write_connection: Option<(u64, u64)>,
     write_image: String,
     write_sha: Option<String>,
+    /// SHA-256 of the image of the last dry run or write
+    write_tried: Option<String>,
     write_sha_pending: Option<mpsc::Receiver<String>>,
     write_confirmed: bool,
     write_pending: Option<mpsc::Receiver<Result<Value, String>>>,
@@ -521,6 +523,12 @@ impl FlashBackupPanel {
             return;
         }
         backup_record(ui, status.denso_last_backup.as_ref());
+        if let Some(why) = session.backup_mismatch(status) {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("This backup cannot be restored if a write fails. {why}"),
+            );
+        }
         ui.add_enabled_ui(!self.busy() && !status.running, |ui| {
             self.write_form(ui, session, status)
         });
@@ -669,15 +677,24 @@ impl FlashBackupPanel {
         status: &rt_core::snapshot::WorkerStatus,
         dry_run: bool,
     ) {
+        // The RAM tables cannot be read again while the flash kernel runs. The
+        // image was checked against them before the attempt that failed.
+        let retry = status.write_unfinished
+            && self.write_sha.is_some()
+            && self.write_sha == self.write_tried
+            && self.staged_epoch == Some(status.connection_epoch);
         if let Some(epoch) = self.staged_epoch {
             let ram = session.worker.ramtune.load_full();
             let current = epoch == status.connection_epoch
-                && (!self.staged_live || (ram.for_connection(status) && ram.directory_verified()))
+                && (retry
+                    || !self.staged_live
+                    || (ram.for_connection(status) && ram.directory_verified()))
                 && session.rom.lock().unwrap().as_ref().is_some_and(|rs| {
                     self.write_sha
                         .as_ref()
                         .is_some_and(|sha| rt_core::matches_sha256(&rs.doc.image, sha))
-                        && (!ram.for_connection(status)
+                        && (retry
+                            || !ram.for_connection(status)
                             || !ram.supported
                             || (ram.directory_verified()
                                 && ram.tables.iter().all(|t| {
@@ -693,13 +710,18 @@ impl FlashBackupPanel {
             if !current {
                 self.write_confirmed = false;
                 self.write_sha = None;
-                self.write_result = Some(Err(
+                self.write_result = Some(Err(if retry {
+                    "The ROM in the Editor changed after this image was prepared. To write the prepared image anyway, choose its file again."
+                } else {
                     "Editor, ECU or live tables changed. Prepare a new revision before writing."
-                        .into(),
-                ));
+                }
+                .into()));
                 return;
             }
         }
+        // Also for a dry run: if it finds the flash changed, this image is
+        // what repairs it.
+        self.write_tried.clone_from(&self.write_sha);
         let args = serde_json::json!({
             "profile": BackupProfile::NAME_SH7058,
             "path": self.write_image,
@@ -812,7 +834,7 @@ fn write_report(ui: &mut egui::Ui, report: &Value) {
     if let Some(hash) = report["readback_sha256"].as_str() {
         ui.monospace(format!("Readback SHA-256: {hash}"));
     }
-    if let Some(repair) = report.get("checksum_repair") {
+    if let Some(repair) = report["checksum_repair"].as_object() {
         ui.colored_label(
             ui.visuals().warn_fg_color,
             format!(
@@ -820,6 +842,12 @@ fn write_report(ui: &mut egui::Ui, report: &Value) {
                 repair["stored"].as_str().unwrap_or_default(),
                 repair["required"].as_str().unwrap_or_default(),
             ),
+        );
+    }
+    if let Some(error) = report["vehicle_copy_error"].as_str() {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            format!("The image was not kept with the vehicle: {error}"),
         );
     }
     ui.label(report["ecu_power_cycle"].as_str().unwrap_or_default());
@@ -952,6 +980,51 @@ mod kernel_tests {
         *session.store_root.lock().unwrap() = root.join("other");
         assert!(session.vehicle_rom_dir(&status).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_of_a_captured_tune_can_be_retried() {
+        let dir = std::env::temp_dir().join(format!("rlt-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (rom, defs) = (dir.join("tune.bin"), dir.join("tune.xml"));
+        std::fs::write(&rom, b"TEST0001\x01").unwrap();
+        std::fs::write(&defs, r#"<rom><romid><xmlid>T</xmlid><internalidaddress>0</internalidaddress><internalidstring>TEST0001</internalidstring></romid></rom>"#).unwrap();
+        let session = Session::start(30, None);
+        let args = serde_json::json!({"rom_path": rom, "defs_path": defs});
+        rt_agent::registry::call(&session, "open_rom", &args, "ui").unwrap();
+        let sha = rt_core::sha256_hex(b"TEST0001\x01");
+        let mut status = rt_core::snapshot::WorkerStatus {
+            write_unfinished: true,
+            ..Default::default()
+        };
+        // Whether the image is sent, after an attempt with the same one or not.
+        let sent = |status: &rt_core::snapshot::WorkerStatus, tried: bool| {
+            let mut panel = FlashBackupPanel::default();
+            panel.stage_editor_image("tune.bin".into(), sha.clone(), 0, true);
+            panel.write_tried = tried.then(|| sha.clone());
+            panel.start_write(&session, status, true);
+            let sent = panel.write_pending.is_some();
+            assert_eq!(panel.write_result.is_none(), sent);
+            // A dry run counts as an attempt too.
+            assert!(!sent || panel.write_tried == Some(sha.clone()));
+            sent
+        };
+        // The RAM tables are out of reach while the kernel runs.
+        assert!(!sent(&status, false));
+        assert!(sent(&status, true));
+        // A new connection is not a retry, and an edited ROM is another image.
+        status.connection_epoch = 1;
+        assert!(!sent(&status, true));
+        status.connection_epoch = 0;
+        let edit = |byte: u8| {
+            let mut rom = session.rom.lock().unwrap();
+            rom.as_mut().unwrap().doc.set_bytes(8, &[byte]).unwrap();
+        };
+        edit(2);
+        assert!(!sent(&status, true));
+        edit(1);
+        assert!(sent(&status, true));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

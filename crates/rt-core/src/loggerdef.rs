@@ -169,9 +169,11 @@ fn collect<'a>(node: &'a Node, name: &str, out: &mut Vec<&'a Node>) {
 
 fn first_address(n: &Node) -> Option<(u32, u8)> {
     let a = n.children.iter().find(|c| c.name == "address")?;
-    let addr = hex_u32(Some(a.text.trim()))?;
+    // A read request carries 24 address bits.
+    let addr = hex_u32(Some(a.text.trim()))? & 0x00FF_FFFF;
     let len = a.attr("length").and_then(u8_attr).unwrap_or(1);
-    Some((addr, len))
+    let last = addr + u32::from(len.max(1)) - 1;
+    (last <= 0x00FF_FFFF).then_some((addr, len))
 }
 
 fn parse_param(n: &Node, ecu_param: bool) -> Option<LoggerParam> {
@@ -686,6 +688,22 @@ mod tests {
   </dtcodes>
  </protocol>
 </logger_definitions>"#;
+
+    #[test]
+    fn addresses_must_fit_a_read_request() {
+        let address = |text: &str, len: u8| {
+            let xml = format!(r#"<ecu><address length="{len}">{text}</address></ecu>"#);
+            let root = crate::maps::parse_tree(xml.as_bytes()).unwrap();
+            let node = root.children.iter().find(|n| n.name == "ecu");
+            first_address(node.unwrap_or(&root))
+        };
+        assert_eq!(address("0xFF2F54", 4), Some((0xFF2F54, 4)));
+        // the 32-bit form of the same RAM address
+        assert_eq!(address("0xFFFF2F54", 4), Some((0xFF2F54, 4)));
+        assert_eq!(address("0xFFFFFF", 1), Some((0xFFFFFF, 1)));
+        assert_eq!(address("0xFFFFFE", 4), None);
+        assert_eq!(address("0xFFFFFFFF", 2), None);
+    }
 
     #[test]
     fn parse_and_resolve_for_ecu() {
