@@ -6,17 +6,29 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Where a test keeps app data, instead of the folders of the person who runs
-/// it. `None` in the app. Cargo puts tests, and only them, in `deps` with a
-/// hash in the name; an environment variable would need setting in each one.
+/// it. `None` in the app. Cargo runs tests, and only them, from its build
+/// folders with a hash in the name: `deps/NAME-HASH`, or since Rust 1.101
+/// `build/PACKAGE/HASH/out/NAME-HASH`. An environment variable would need
+/// setting in each test.
 pub fn test_data_dir() -> Option<PathBuf> {
     test_data_dir_of(&std::env::current_exe().ok()?)
 }
 
 fn test_data_dir_of(exe: &Path) -> Option<PathBuf> {
-    let deps = exe.parent().filter(|dir| dir.ends_with("deps"))?;
     let (_, hash) = exe.file_stem()?.to_str()?.rsplit_once('-')?;
-    let is_test = hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit());
-    is_test.then(|| deps.with_file_name("test-data"))
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let dir = exe.parent()?;
+    let build = if dir.ends_with("deps") {
+        dir
+    } else {
+        dir.ends_with(Path::new(hash).join("out")).then_some(())?;
+        dir.ancestors()
+            .nth(3)
+            .filter(|dir| dir.ends_with("build"))?
+    };
+    Some(build.with_file_name("test-data"))
 }
 
 /// Write `bytes` to a new file beside `path`, then rename it into place.
@@ -72,6 +84,13 @@ mod tests {
         let dir = |exe: &str| test_data_dir_of(Path::new(exe));
         let data = Some(PathBuf::from("target/debug/test-data"));
         assert_eq!(dir("target/debug/deps/agent-0123456789abcdef.exe"), data);
+        let new = "target/debug/build/rt-agent/0123456789abcdef/out/agent-0123456789abcdef.exe";
+        assert_eq!(dir(new), data);
+        assert_eq!(dir(&new.replace("out/agent", "agent")), None);
+        assert_eq!(
+            dir("target/debug/build/rt-app/0123456789abcdef/out/rt-app.exe"),
+            None
+        );
         assert_eq!(dir("target/debug/rt-app.exe"), None);
         assert_eq!(dir("target/debug/rt-app-0123456789abcdef.exe"), None);
         assert_eq!(dir("deps/rt-app.exe"), None);
