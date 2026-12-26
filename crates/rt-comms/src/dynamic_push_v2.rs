@@ -111,8 +111,13 @@ impl DynamicPushV2 {
                 _ => return Err(Error::Config("push v2 rate must be 100 or 20 Hz".into())),
             }
         }
-        self.layout = Layout::new(fast, slow)
-            .ok_or_else(|| Error::Config("push v2 caps are 12 at 100 Hz and 48 at 20 Hz".into()))?;
+        let max_fast = self.status.max_fast;
+        self.layout = Layout::with_max_fast(fast, slow, max_fast).ok_or_else(|| {
+            Error::Config(format!(
+                "this ECU's Push limits are {max_fast} at 100 Hz and {} at 20 Hz",
+                wire::MAX_SLOW
+            ))
+        })?;
         self.cols = cols;
         self.status.selected = channels;
         for (i, _) in self.cols.into_iter().flatten() {
@@ -125,6 +130,11 @@ impl DynamicPushV2 {
 
     pub fn invalidate(&mut self) {
         self.release = self.lease.is_some();
+        // Ended on purpose: the coming RELEASE is not a failed attempt.
+        if let Some(lease) = &mut self.lease {
+            lease.commit_sent = None;
+        }
+        self.upload_started = None;
         self.held.fill(None);
         self.decoder = Receiver::default();
         self.last_valid = None;
@@ -403,7 +413,7 @@ impl DynamicPushV2 {
         use wire::SharedDataKind::*;
         let kind = wire::classify_shared_data(frame);
         match kind {
-            V2Idle { catalog } => {
+            V2Idle { catalog, max_fast } => {
                 let first_match = !self.status.capable || catalog != Some(self.catalog);
                 if catalog.is_none() && !self.status.catalog_mismatch {
                     log::warn!("Unrecognized Push v2 beacon {frame:02X?}");
@@ -415,10 +425,14 @@ impl DynamicPushV2 {
                     self.drop_catalog_selection();
                     self.catalog = c;
                 }
+                if self.status.max_fast != max_fast {
+                    self.status.max_fast = max_fast;
+                    self.drop_catalog_selection();
+                }
                 self.idle_beacon(catalog.is_some(), tr);
                 if first_match && let Some(id) = catalog {
                     log::info!(
-                        "Push v2 catalog {id:?} ({:08X}), {} matching logger channels",
+                        "Push v2 catalog {id:?} ({:08X}), {} matching logger channels, {max_fast} at 100 Hz",
                         u32::from_be_bytes(id.key()),
                         self.status.available.len()
                     );

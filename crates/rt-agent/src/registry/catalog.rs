@@ -156,9 +156,9 @@ pub fn tools() -> Vec<ToolDef> {
         // ---- action tools (policy-gated, audited) ----
         T {
             name: "read_ram_block",
-            desc: "Read a 1–64 byte block of A2TB000N on-chip RAM over the existing ECU connection. Read-only bus operation; no MMIO, flash, unlock or writes. Returns hex in address order; multi-request reads are not atomic.",
+            desc: "Read a 1–64 byte block of on-chip RAM over the existing ECU connection. Works on A2TB000N and on any ECU whose dynamic_ram_tuning is verified in ecu_patch_catalog (run ramtune_sync first). Read-only bus operation; no MMIO, flash, unlock or writes. Returns hex in address order; multi-request reads are not atomic.",
             action: true,
-            schema: json!({"type":"object","properties":{"address":{"type":"string","description":"0x-prefixed 24-bit or full RAM address, e.g. 0xFFFF3B00"},"length":{"type":"integer","minimum":1,"maximum":rt_comms::worker::RAM_SNAPSHOT_MAX_BYTES},"expected_ecu_id":{"type":"string","enum":["52125A5007"]}},"required":["address","length","expected_ecu_id"],"additionalProperties":false}),
+            schema: json!({"type":"object","properties":{"address":{"type":"string","description":"0x-prefixed 24-bit or full RAM address, e.g. 0xFFFF3B00"},"length":{"type":"integer","minimum":1,"maximum":rt_comms::worker::RAM_SNAPSHOT_MAX_BYTES},"expected_ecu_id":{"type":"string","minLength":1,"description":"ecu_id from worker_status"}},"required":["address","length","expected_ecu_id"],"additionalProperties":false}),
         },
         T {
             name: "open_rom",
@@ -351,9 +351,9 @@ pub fn tools() -> Vec<ToolDef> {
         },
         T {
             name: "set_dynamic_push_v2",
-            desc: "Set the Logger Push rates for exact catalog-matched ordinary parameters (max 12 at 100 Hz, 48 at 20 Hz). Empty clears Push. Polling remains available.",
+            desc: "Set the Logger Push rates for exact catalog-matched ordinary parameters (max 48 at 20 Hz; the 100 Hz limit is max_fast in get_dynamic_push_v2, 12 or 18). Empty clears Push. Polling remains available.",
             action: true,
-            schema: json!({"type":"object","additionalProperties":false,"properties":{"channels":{"type":"array","maxItems":rt_core::dynamic_push_v2::MAX_FAST + rt_core::dynamic_push_v2::MAX_SLOW,"items":{"type":"object","additionalProperties":false,"properties":{"name":{"type":"string"},"hz":{"enum":[20,100]}},"required":["name","hz"]}}},"required":["channels"]}),
+            schema: json!({"type":"object","additionalProperties":false,"properties":{"channels":{"type":"array","maxItems":rt_core::dynamic_push_v2::MAX_CHANNELS,"items":{"type":"object","additionalProperties":false,"properties":{"name":{"type":"string"},"hz":{"enum":[20,100]}},"required":["name","hz"]}}},"required":["channels"]}),
         },
         T {
             name: "list_logging_profiles",

@@ -473,7 +473,7 @@ fn serial_measurements_are_delay_matched_once_at_sensor_time() {
 
 #[test]
 fn push_stage_profiles_cover_all_a2tb000n_push_channels_with_100hz_then_20hz() {
-    use crate::dynamic_push_v2::{MAX_FAST, MAX_SLOW};
+    use crate::dynamic_push_v2::{MAX_FAST, MAX_FAST_OLD, MAX_SLOW};
 
     // Build the exact A2TB000N push catalog (60 channels) plus poll-only stage channels.
     let tsv = include_str!("../push_v2_a2tb000n.tsv");
@@ -517,7 +517,12 @@ fn push_stage_profiles_cover_all_a2tb000n_push_channels_with_100hz_then_20hz() {
         columns.push((name.into(), unit.into()));
     }
 
-    for with_wb in [false, true] {
+    for (with_wb, max_fast) in [
+        (false, MAX_FAST_OLD),
+        (true, MAX_FAST_OLD),
+        (false, MAX_FAST),
+        (true, MAX_FAST),
+    ] {
         for mut poll_profile in profiles(&columns) {
             let stage = Stage::by_key(poll_profile.stage).unwrap();
             let push_name = stage.push_name();
@@ -529,7 +534,7 @@ fn push_stage_profiles_cover_all_a2tb000n_push_channels_with_100hz_then_20hz() {
             if with_wb {
                 poll_profile.params.push("Merpmod Wideband".into());
             }
-            let (push_profile, rates) = poll_profile.clone().into_push(&available);
+            let (push_profile, rates) = poll_profile.clone().into_push(&available, max_fast);
             assert_eq!(push_profile.name, push_name);
 
             // Every pushable A2TB000N param in the profile MUST be pushed;
@@ -545,11 +550,11 @@ fn push_stage_profiles_cover_all_a2tb000n_push_channels_with_100hz_then_20hz() {
                 );
             }
 
-            // Exactly min(pushable, 12) at 100 Hz; the rest at 20 Hz; within transport caps.
+            // Exactly min(pushable, max_fast) at 100 Hz; the rest at 20 Hz; within transport caps.
             let fast = rates.values().filter(|&&hz| hz == 100).count();
             let slow = rates.values().filter(|&&hz| hz == 20).count();
             assert_eq!(fast + slow, rates.len());
-            assert_eq!(fast, rates.len().min(MAX_FAST as usize));
+            assert_eq!(fast, rates.len().min(max_fast as usize));
             assert!(slow <= MAX_SLOW as usize);
 
             // Core fast signals are always 100 Hz.
@@ -574,12 +579,12 @@ fn push_stage_profiles_cover_all_a2tb000n_push_channels_with_100hz_then_20hz() {
                     stage.key
                 );
             }
-            // When > 12 pushable channels exist, slow state like Coolant Temperature drops to 20 Hz.
-            if rates.len() > MAX_FAST as usize {
+            // When more channels are pushable than fit at 100 Hz, slow state like Coolant Temperature drops to 20 Hz.
+            if rates.len() > max_fast as usize {
                 assert_eq!(
                     rates.get("Coolant Temperature").copied(),
                     Some(20),
-                    "stage {}: Coolant Temperature should be 20 Hz when >12 push channels",
+                    "stage {}: Coolant Temperature should be 20 Hz when not all fit at 100 Hz",
                     stage.key
                 );
             }

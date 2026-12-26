@@ -2,8 +2,22 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Where a test keeps app data, instead of the folders of the person who runs
+/// it. `None` in the app. Cargo puts tests, and only them, in `deps` with a
+/// hash in the name; an environment variable would need setting in each one.
+pub fn test_data_dir() -> Option<PathBuf> {
+    test_data_dir_of(&std::env::current_exe().ok()?)
+}
+
+fn test_data_dir_of(exe: &Path) -> Option<PathBuf> {
+    let deps = exe.parent().filter(|dir| dir.ends_with("deps"))?;
+    let (_, hash) = exe.file_stem()?.to_str()?.rsplit_once('-')?;
+    let is_test = hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    is_test.then(|| deps.with_file_name("test-data"))
+}
 
 /// Write `bytes` to a new file beside `path`, then rename it into place.
 /// After a failure or a power cut, `path` holds its old or its new content.
@@ -49,6 +63,19 @@ pub fn write_json_atomic<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_tests_get_a_test_data_folder() {
+        // This is a test. If cargo moves test programs, this must fail, or
+        // tests write to the app folder of the person who runs them again.
+        assert!(test_data_dir().is_some());
+        let dir = |exe: &str| test_data_dir_of(Path::new(exe));
+        let data = Some(PathBuf::from("target/debug/test-data"));
+        assert_eq!(dir("target/debug/deps/agent-0123456789abcdef.exe"), data);
+        assert_eq!(dir("target/debug/rt-app.exe"), None);
+        assert_eq!(dir("target/debug/rt-app-0123456789abcdef.exe"), None);
+        assert_eq!(dir("deps/rt-app.exe"), None);
+    }
 
     #[test]
     fn replaces_whole_files_and_leaves_no_stage_behind() {

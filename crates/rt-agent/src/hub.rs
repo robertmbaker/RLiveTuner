@@ -721,12 +721,13 @@ fn fresh_csv_path() -> std::io::Result<PathBuf> {
     unreachable!()
 }
 
-/// %APPDATA%/RLiveTuner (SPEC.md §9); ./AppData/RLiveTuner fallback.
+/// %APPDATA%/RLiveTuner (SPEC.md §9); ./AppData/RLiveTuner fallback. Tests
+/// have their own.
 pub fn app_dir() -> PathBuf {
-    let dir = match std::env::var_os("APPDATA") {
-        Some(dir) => PathBuf::from(dir).join("RLiveTuner"),
-        None => PathBuf::from("./AppData/RLiveTuner"),
-    };
+    let dir = rt_core::fsutil::test_data_dir()
+        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("./AppData"))
+        .join("RLiveTuner");
     std::fs::create_dir_all(&dir).ok();
     dir
 }

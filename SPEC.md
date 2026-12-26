@@ -327,7 +327,7 @@ The comms worker selects the RAM window from the running image, not the open
 ECUFlash definition or the SSM logger ID. It uses A8 to verify the calibration
 ID, B7 dispatch pointer and the writer's two linked window bounds. Supported
 profiles are A2TBAM16 `[0xFFB124, 0xFFBF90)` and A2UIAM16
-`[0xFFB974, 0xFFBD00)`. Unknown or default-off images do not fall back to an
+`[0xFFB974, 0xFFBD00)` or, in newer builds, `[0xFFAEC4, 0xFFBF00)`. Unknown or default-off images do not fall back to an
 A2TB window. The profile check is repeated before a B7 push.
 Before RAM commands, RAM-to-ROM copies and Tune Assist proposals, the ECU must
 also be known to run the open ROM. One A8 request reads the internal ID and the
@@ -337,8 +337,10 @@ stored in the file: edited files keep an old one until a write corrects it.
 The same ID with another checksum is another revision and is refused; only the
 user can accept it, in the Editor, until the ROM is closed. Images without the
 record `00002000 000FFAF7` at `0xFFB80`, or not loaded at address 0, are
-matched by ID alone, and the Editor says so. The checksum is a 32-bit sum over
-`0x2000..=0xFFAF7`: it tells revisions apart but proves no byte-for-byte match.
+matched by ID alone, and the Editor says so. Each check when an ECU connects
+or a ROM opens writes the file, both checksums and the result to the app log.
+The checksum is a 32-bit sum over `0x2000..=0xFFAF7`: it tells revisions apart
+but proves no byte-for-byte match.
 `ramtune_disable` needs no match, since going back to ROM is safe on any ECU.
 Initial, refresh, and recovery pulls all request at most 56 addresses per
 A8 transaction. On CAN/OpenPort the legacy 82-address request can time out
@@ -567,8 +569,9 @@ Config: `%APPDATA%/RLiveTuner/config.json` (serde; `ai` block carries
 CSVs.
 
 `read_ram_block` is a separate MCP/copilot diagnostic command: one 1–64 byte
-app-mode A8 snapshot from identified A2TB000N ECU `52125A5007`, using the
-existing worker link. It accepts canonical 24-bit/full on-chip RAM addresses,
+app-mode A8 snapshot using the existing worker link. It works on A2TB000N
+(`52125A5007`) and on any ECU whose dynamic RAM tuning is verified on the
+current connection. `expected_ecu_id` must name the connected ECU. It accepts canonical 24-bit/full on-chip RAM addresses,
 excludes flash and I/O registers, and never unlocks or writes. Live bus
 access is policy-gated; multiple A8 replies do not form an atomic snapshot.
 
@@ -825,7 +828,8 @@ Firmware work and additional application features are tracked separately below.
    fixed `0x640`/`0x641` broadcasts are not subscribed to or logged by
    default; diagnostic decoding and historical CSV playback are unchanged.
    The A2TB000N/A2TBAM16 v2 selector uses a built-in list of 60
-   ordinary logger signals (up to 12 at 100 Hz and 48 at 20 Hz, nominal).
+   ordinary logger signals (up to 18 at 100 Hz, or 12 with the older `0x82` beacon, and 48 at
+   20 Hz, nominal).
    Logger shows one channel list. Each row has a Poll button and, when the
    connected ECU advertises a compatible catalog and the current definitions
    have an exact match, 20 Hz and 100 Hz Push buttons; other rows say "Poll
@@ -1180,6 +1184,9 @@ value, and the whole write carries a wall-clock deadline. Extended
 verifying.
 
 ### 14.3 Host image gates (before any bus traffic)
+- The profile accepts ECU IDs `52125A5007` (A2TB000N) and `4B12785207`
+  (A2UI001L). Both ROMs have the same first 0x2000 bytes, CAN security table
+  and quad checksum rule. Entry from A2UI001L is not bench tested yet.
 - `worker_status.ecu_backup_profile` identifies the physical profile. The
   write gate separately checks `DensoSpec.writable` and current identity;
   the mock PHY never claims write capability.

@@ -15,8 +15,8 @@ use crate::dtype::{Formula, decode};
 use crate::params::{ParamDef, ParamRuntime, ParamSet};
 use crate::snapshot::{ExtraStatus, SampleFrame};
 
-/// Most addresses in one A8 request. The bench A2TB000N answers at most 68
-/// bytes, and refuses a request for 102.
+/// Most addresses in one A8 request. The ECU takes up to 84; 64 keeps the
+/// reply in one OpenPort record.
 pub const MAX_REQUEST_ADDRS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq)]

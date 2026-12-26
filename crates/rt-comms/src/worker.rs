@@ -257,9 +257,10 @@ pub const FLASH_COMPARE_END: u32 = 0x20_0000; // exclusive low-flash range
 pub const FLASH_COMPARE_MAX_BYTES: usize = 4096;
 
 pub const RAM_SNAPSHOT_MAX_BYTES: usize = 64;
+/// A2TB000N: may be read without a verified RAM-tune directory.
 const RAM_SNAPSHOT_ECU: &str = "52125A5007";
 
-/// Accept only the two canonical address forms for A2TB000N on-chip RAM.
+/// Accept only the two canonical address forms for SH7058 on-chip RAM.
 pub fn ram_snapshot_wire_address(address: u32, length: usize) -> Option<u32> {
     let address = match address {
         0xFFFF0000..=0xFFFFBFFF => address & 0x00FF_FFFF,
@@ -1330,20 +1331,21 @@ mod tests {
 
     #[test]
     fn ramtune_selects_window_from_running_firmware() {
-        for (cal, hook, supported, bounds) in [
-            (b"A2UIAM16", 0xFF9E0, true, (0xFFB974, 0xFFBD00)),
-            (b"A2UIAM16", 0xFF9E0, false, (0, 0)), // same hook, mismatched window
-            (b"A2UIAM16", 0x8F3BC, false, (0, 0)),
-            (b"A2UI001L", 0x8F3BC, false, (0, 0)),
+        const OLD: (u32, u32) = (0xFFB974, 0xFFBD00);
+        const LARGE: (u32, u32) = (0xFFAEC4, 0xFFBF00);
+        for (cal, hook, window, supported) in [
+            (b"A2UIAM16", 0xFF9E0, OLD, true),
+            (b"A2UIAM16", 0xFF9E0, LARGE, true),
+            // same hook, mismatched windows
+            (b"A2UIAM16", 0xFF9E0, (OLD.0, 0xFFBC00), false),
+            (b"A2UIAM16", 0xFF9E0, (OLD.0, LARGE.1), false),
+            (b"A2UIAM16", 0x8F3BC, OLD, false),
+            (b"A2UI001L", 0x8F3BC, OLD, false),
         ] {
+            let bounds = if supported { window } else { (0, 0) };
             // Intentionally keep the familiar A2TB ECU ID; it is not a cal ID.
             let mut ecu = EcuSim::with_options("52125A5007", false, KEYMAT_A2TB000N_CAN, false);
-            let end = if hook == 0xFF9E0 && !supported {
-                0xFFBC00
-            } else {
-                0xFFBD00
-            };
-            ecu.set_ramtune_fixture(cal, 0x8F6BC, hook, 0xFFB974, end);
+            ecu.set_ramtune_fixture(cal, 0x8F6BC, hook, window.0, window.1);
             let mut ecu = SsmCan::new(Box::new(MockCanPhy::new(ecu)), Endpoint::Ecu);
             ecu.ecu_init().unwrap();
             let mut client = Some(ecu);
@@ -1582,6 +1584,57 @@ mod tests {
         let revised = run(b"A2TBAM16", &[1]);
         assert!(revised.last_error.unwrap().contains("another revision"));
         assert_eq!(revised.tables, same.tables);
+        handle.shutdown();
+    }
+
+    /// RAM reads need the connected ECU named, and on an ECU other than
+    /// A2TB000N also a verified RAM-tune directory on this connection.
+    #[test]
+    fn ram_snapshot_accepts_ecus_with_verified_ram_tuning() {
+        let (log_tx, _log_rx) = bounded::<SampleFrame>(10);
+        let ecu = EcuSim::with_options("DEADBEEF01", false, KEYMAT_A2TB000N_CAN, true);
+        let mut handle = spawn_worker(
+            Some(Box::new(MockCanPhy::new(ecu))),
+            Translator::new(builtin_param_set()),
+            "mock-ram-read",
+            5,
+            Some(log_tx),
+            None,
+            Default::default(),
+        );
+        let wait = |done: &dyn Fn() -> bool| {
+            let t0 = Instant::now();
+            while !done() {
+                assert!(t0.elapsed() < Duration::from_secs(5), "timed out");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let read = |ecu: &str| {
+            let (reply, recv) = std::sync::mpsc::channel();
+            handle
+                .send(WorkerCommand::ReadRamBlock {
+                    address: 0xFFFF_3B00,
+                    length: 32,
+                    expected_ecu_id: ecu.into(),
+                    deadline: Instant::now() + Duration::from_secs(3),
+                    reply,
+                })
+                .unwrap();
+            recv.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+        // the attached adapter is initialised by Start
+        handle.send(WorkerCommand::Start).unwrap();
+        wait(&|| handle.status.load().ecu_id == "DEADBEEF01");
+        let refused = read("DEADBEEF01").unwrap_err().to_string();
+        assert!(refused.contains("verified"), "{refused}");
+
+        handle.send(WorkerCommand::RamTuneInit).unwrap();
+        wait(&|| handle.ramtune.load().directory_verified());
+        assert_eq!(read("DEADBEEF01").unwrap().len(), 32);
+        for other in ["52125A5007", ""] {
+            let refused = read(other).unwrap_err().to_string();
+            assert!(refused.contains("is connected"), "{refused}");
+        }
         handle.shutdown();
     }
 

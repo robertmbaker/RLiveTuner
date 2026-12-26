@@ -1,4 +1,4 @@
-use rt_core::dynamic_push_v2::{Layout, Receiver, sample};
+use rt_core::dynamic_push_v2::{Layout, MAX_FAST, Receiver, sample};
 
 #[test]
 fn capacity_preserves_fragment_identity_and_limits() {
@@ -32,6 +32,28 @@ fn capacity_preserves_fragment_identity_and_limits() {
             .is_none()
     );
     assert_eq!(v2_header(last), [0x9d, 0x3f]);
+}
+
+#[test]
+fn wide_builds_put_slow_frames_after_six_fast_ones() {
+    let fast = (1u64 << 18) - 1;
+    let slow = ((1u64 << 60) - 1) ^ fast;
+    assert!(Layout::new(fast, slow).is_none());
+    let layout = Layout::with_max_fast(fast, slow, MAX_FAST).unwrap();
+    assert!(Layout::with_max_fast(fast | (1 << 18), 0, MAX_FAST).is_none());
+    assert_eq!(layout.fragment_ids(5), Some([16, 17, 18]));
+    assert_eq!(layout.fragment_ids(6), Some([19, 20, 21]));
+    assert_eq!(layout.fragment_ids(19), Some([58, 59, 60]));
+    assert_eq!(layout.fragment_ids(20), None);
+
+    // 48 slow channels reach the last index, 21
+    let layout = Layout::with_max_fast(0, (1 << 48) - 1, MAX_FAST).unwrap();
+    assert_eq!(layout.fragment_ids(5), None);
+    let mut rx = Receiver::default();
+    assert_eq!(
+        rx.receive(layout, 3, &sample(3, 0, 21, [1, 2, 3])),
+        Some([Some((46, 1)), Some((47, 2)), Some((48, 3))])
+    );
 }
 
 fn v2_header(frame: [u8; 8]) -> [u8; 2] {

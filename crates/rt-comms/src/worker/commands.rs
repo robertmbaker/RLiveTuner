@@ -748,11 +748,24 @@ impl Worker {
         match self.client.as_mut() {
             Some(_)
                 if self.st.connected
-                    && (expected_ecu_id != RAM_SNAPSHOT_ECU
-                        || self.st.ecu_id != expected_ecu_id) =>
+                    && (expected_ecu_id.is_empty() || self.st.ecu_id != expected_ecu_id) =>
+            {
+                Err(Error::Other(format!(
+                    "RAM snapshot expected ECU {expected_ecu_id}, but {} is connected",
+                    self.st.ecu_id
+                )))
+            }
+            // other ECUs may not answer A8 RAM reads: require the evidence
+            // behind "Dynamic RAM tuning — Verified" on this connection
+            Some(_)
+                if self.st.connected
+                    && self.st.ecu_id != RAM_SNAPSHOT_ECU
+                    && !(self.rt.for_connection(&self.st) && self.rt.directory_verified()) =>
             {
                 Err(Error::Other(
-                    "RAM snapshot requires the identified A2TB000N ECU (52125A5007)".into(),
+                    "RAM snapshot requires A2TB000N or an ECU whose dynamic RAM tuning is \
+                     verified; open its ROM and run ramtune_sync first"
+                        .into(),
                 ))
             }
             Some(_) if self.st.connected && self.push2.negotiating() => Err(Error::Other(

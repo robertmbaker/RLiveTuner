@@ -457,7 +457,46 @@ fn tables_in_ram(rs: &RomState, snap: &RamTuneSnapshot) -> Vec<(String, u32, Vec
     out
 }
 
+/// One line for the app log: which file was compared with the ECU, and what
+/// was found.
+fn sync_log_line(file: &str, rom: &RomIdentity, ecu: Option<u32>, result: &str) -> String {
+    let id = String::from_utf8_lossy(&rom.id.1);
+    let sums = |sums: &[u32]| match sums {
+        [] => "none".into(),
+        _ => {
+            let sums: Vec<_> = sums.iter().map(|c| format!("{c:08X}")).collect();
+            sums.join("/")
+        }
+    };
+    let ecu = ecu.map_or("not compared".into(), |c| format!("{c:08X}"));
+    format!(
+        "ROM check: {result} | {file} | ID {id} | accepted checksum {} | ECU checksum {ecu}",
+        sums(&rom.checksums)
+    )
+}
+
 pub(super) fn ramtune_sync(s: &Session) -> Result<Value, String> {
+    let opened = s.rom.lock().unwrap().as_ref().and_then(|rs| {
+        let file = rs.doc.path.as_ref()?.display().to_string();
+        Some((file, open_rom_identity(rs).ok()?))
+    });
+    let mut ecu = None;
+    let result = sync_with_ecu(s, &mut ecu);
+    if let Some((file, rom)) = opened {
+        let outcome = match &result {
+            Ok(v) => match (v["status"].as_str(), v["rom_check"].as_str()) {
+                (Some(status), Some(check)) => format!("{status}, matched by {check}"),
+                (status, _) => status.unwrap_or_default().into(),
+            },
+            Err(e) => format!("failed: {e}"),
+        };
+        log::info!("{}", sync_log_line(&file, &rom, ecu, &outcome));
+    }
+    result
+}
+
+/// `ecu_checksum` gets the checksum that was read from the ECU.
+fn sync_with_ecu(s: &Session, ecu_checksum: &mut Option<u32>) -> Result<Value, String> {
     let st = s.worker.status.load_full();
     if !st.connected {
         return Err("no ECU connected (call connect first)".into());
@@ -490,6 +529,7 @@ pub(super) fn ramtune_sync(s: &Session) -> Result<Value, String> {
     {
         return Err("ECU connection changed during RAM sync; refresh again".into());
     }
+    *ecu_checksum = snap.rom_checksum;
     let check = {
         let g = s.rom.lock().unwrap();
         g.as_ref().and_then(|rs| rom_check(rs, &snap))
@@ -582,7 +622,7 @@ pub(super) fn read_ram_snapshot(s: &Session, args: &Value) -> Result<Value, Stri
         .and_then(|n| usize::try_from(n).ok())
         .ok_or("invalid length")?;
     let wire_address = ram_snapshot_wire_address(address, length)
-        .ok_or("RAM snapshot span must be within A2TB000N RAM (1–64 bytes)")?;
+        .ok_or("RAM snapshot span must be within on-chip RAM (1–64 bytes)")?;
     let ecu = args["expected_ecu_id"]
         .as_str()
         .ok_or("expected_ecu_id is required")?;
@@ -642,6 +682,25 @@ fn ram_snapshot_for_rom(
         return Err("The stored RAM values are not known to belong to the open ROM. Repeat with a fresh pull".into());
     }
     Ok(rt)
+}
+
+#[cfg(test)]
+#[test]
+fn sync_log_names_the_file_and_both_checksums() {
+    let mut rom = RomIdentity {
+        id: (0x2000, b"A2TBAM16".to_vec()),
+        checksums: vec![0x7935_A8F6, 1],
+    };
+    assert_eq!(
+        sync_log_line("a.bin", &rom, Some(0x4B7C_D275), "revision_mismatch"),
+        "ROM check: revision_mismatch | a.bin | ID A2TBAM16 | \
+         accepted checksum 7935A8F6/00000001 | ECU checksum 4B7CD275"
+    );
+    rom.checksums.clear();
+    assert!(
+        sync_log_line("a.bin", &rom, None, "rom_mismatch")
+            .ends_with("accepted checksum none | ECU checksum not compared")
+    );
 }
 
 #[cfg(test)]

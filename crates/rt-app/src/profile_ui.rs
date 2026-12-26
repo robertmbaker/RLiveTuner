@@ -356,6 +356,11 @@ fn loaded_text(v: &Value) -> String {
             text.push_str(&format!(" ({names}{})", if missing > 3 { "…" } else { "" }));
         }
     }
+    if let Some(n @ 1..) = v["push_slowed_to_20_hz"].as_u64() {
+        text.push_str(&format!(
+            ". Slowed to 20 Hz, over this ECU's 100 Hz limit: {n}"
+        ));
+    }
     if let Some(n @ 1..) = v["push_polled_instead"].as_u64() {
         text.push_str(&format!(". Push channels polled instead: {n}"));
     }

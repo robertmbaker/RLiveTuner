@@ -7,10 +7,7 @@ use crossbeam_channel::{Receiver, bounded};
 use egui::{Color32, Ui};
 use rt_agent::{hub::Session, registry};
 use rt_comms::worker::WorkerCommand;
-use rt_core::{
-    dynamic_push_v2::{MAX_FAST, MAX_SLOW},
-    snapshot::WorkerStatus,
-};
+use rt_core::{dynamic_push_v2::MAX_SLOW, snapshot::WorkerStatus};
 use serde_json::json;
 
 use crate::theme;
@@ -87,6 +84,8 @@ pub(crate) fn pushed_now(status: &WorkerStatus, name: &str) -> Option<Source> {
 pub(crate) struct PushDraft {
     connection_epoch: u64,
     catalog_mismatches: u64,
+    /// this ECU's limit at 100 Hz
+    max_fast: u32,
     catalog: Vec<(String, u8)>,
     base: Vec<(String, u8)>,
     selected: Vec<(String, u8)>,
@@ -114,6 +113,7 @@ impl PushDraft {
         if !available(status) {
             return;
         }
+        self.max_fast = push.max_fast;
         if let Some(result) = self.pending.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.pending = None;
             self.error = result;
@@ -151,7 +151,7 @@ impl PushDraft {
     }
 
     pub fn has_room(&self, hz: u8) -> bool {
-        self.count(hz) < if hz == 100 { MAX_FAST } else { MAX_SLOW }
+        self.count(hz) < if hz == 100 { self.max_fast } else { MAX_SLOW }
     }
 
     /// Stage a rate, or with `None` no Push. `stop` also ends collection of a
@@ -262,7 +262,7 @@ impl PushDraft {
         // Each message carries up to three channels of one rate.
         let (fast, slow) = (self.count(100), self.count(20));
         let (fast_load, slow_load) = (fast.div_ceil(3) * 100, slow.div_ceil(3) * 20);
-        let full = MAX_FAST.div_ceil(3) * 100 + MAX_SLOW.div_ceil(3) * 20;
+        let full = self.max_fast.div_ceil(3) * 100 + MAX_SLOW.div_ceil(3) * 20;
         ui.horizontal(|ui| {
             ui.label("Push load");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -281,7 +281,7 @@ impl PushDraft {
             x = end;
         }
         ui.horizontal(|ui| {
-            for (count, cap, hz) in [(fast, MAX_FAST, 100), (slow, MAX_SLOW, 20)] {
+            for (count, cap, hz) in [(fast, self.max_fast, 100), (slow, MAX_SLOW, 20)] {
                 let color = Source::from_hz(hz).color();
                 ui.colored_label(color, format!("{count}/{cap} at {hz} Hz"));
             }
@@ -315,6 +315,7 @@ mod tests {
             ..Default::default()
         };
         st.dynamic_push_v2.capable = true;
+        st.dynamic_push_v2.max_fast = 12;
         st.dynamic_push_v2.available = vec![("RPM".into(), 1), ("CLT".into(), 4)];
         st.dynamic_push_v2.selected = selected
             .iter()

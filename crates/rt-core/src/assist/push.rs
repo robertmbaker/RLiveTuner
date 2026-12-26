@@ -1,7 +1,6 @@
 //! Push counterparts to the Poll stages. Resolve against the connected
 //! catalog's verified bindings, never a guessed address or a global ID.
 use super::{Profile, Signal::*, Stage};
-use crate::dynamic_push_v2::MAX_FAST;
 use std::collections::BTreeMap;
 
 impl Stage {
@@ -24,7 +23,11 @@ impl Stage {
 impl Profile {
     /// Start from the resolved Poll profile, including configured wideband
     /// inputs. Add stage-specific ECU channels only when they can be pushed.
-    pub fn into_push(mut self, available: &[(String, u8)]) -> (Self, BTreeMap<String, u8>) {
+    pub fn into_push(
+        mut self,
+        available: &[(String, u8)],
+        max_fast: u32,
+    ) -> (Self, BTreeMap<String, u8>) {
         let stage = Stage::by_key(self.stage).expect("built-in tuning stage");
         self.name = stage.push_name();
         let eligible = |name: &str| available.iter().any(|(n, _)| n == name);
@@ -100,7 +103,7 @@ impl Profile {
         let rates = ranked
             .into_iter()
             .enumerate()
-            .map(|(i, n)| (n.clone(), if i < MAX_FAST as usize { 100 } else { 20 }))
+            .map(|(i, n)| (n.clone(), if i < max_fast as usize { 100 } else { 20 }))
             .collect();
         (self, rates)
     }

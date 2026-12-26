@@ -90,6 +90,11 @@ fn every_catalog_row_binds_to_its_own_id() {
         60,
     );
     check_rows(
+        v2::CatalogId::A2Ui001LLarge,
+        include_str!("../src/push_v2_a2ui001l_large.tsv"),
+        60,
+    );
+    check_rows(
         v2::CatalogId::Az1G202G,
         include_str!("../src/push_v2_az1g202g.tsv"),
         63,

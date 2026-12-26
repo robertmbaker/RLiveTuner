@@ -77,8 +77,17 @@ pub(super) enum RtOp {
 pub(super) fn ramtune_window(client: &mut SsmCan) -> Result<(u32, u32)> {
     let cal = client.read_consecutive(0x2000, 8)?;
     let (dispatch, handler, expected) = match cal.as_slice() {
-        b"A2TBAM16" => (0x93F4C, 0xEFB00u32, (DEFAULT_START_ADDR, DEFAULT_END_ADDR)),
-        b"A2UIAM16" => (0x8F6BC, 0xFF9E0u32, (0xFFB974, 0xFFBD00)),
+        b"A2TBAM16" => (
+            0x93F4C,
+            0xEFB00u32,
+            &[(DEFAULT_START_ADDR, DEFAULT_END_ADDR)][..],
+        ),
+        b"A2UIAM16" => (
+            0x8F6BC,
+            0xFF9E0u32,
+            // the original 908-byte window, then the enlarged one
+            &[(0xFFB974, 0xFFBD00), (0xFFAEC4, 0xFFBF00)][..],
+        ),
         _ => {
             return Err(Error::Other(
                 "unsupported MerpMod RAM-tune calibration ID".into(),
@@ -97,7 +106,7 @@ pub(super) fn ramtune_window(client: &mut SsmCan) -> Result<(u32, u32)> {
         u32::from_be_bytes(pool[..4].try_into().unwrap()),
         u32::from_be_bytes(pool[4..].try_into().unwrap()),
     );
-    if bounds != expected {
+    if !expected.contains(&bounds) {
         return Err(Error::Other(
             "running B7 RAM window does not match the reviewed profile".into(),
         ));

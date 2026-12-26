@@ -48,8 +48,10 @@ pub(super) fn upgrade_logger_defs_for_ecu(
     *logger = Some(def);
 }
 
-pub(super) fn connection_cal(client: &mut SsmCan, ecu: &str) -> Option<String> {
-    if ecu != "52125A5007" || client.paced() {
+/// The calibration ID picks the logger definitions. Without it, another
+/// ROM's file can win and hide this ROM's MerpMod channels.
+pub(super) fn connection_cal(client: &mut SsmCan) -> Option<String> {
+    if client.paced() {
         return client
             .read_consecutive(0x2000, 8)
             .ok()
@@ -63,10 +65,11 @@ pub(super) fn connection_cal(client: &mut SsmCan, ecu: &str) -> Option<String> {
             Ok(b) if b.len() == 8 && b.iter().all(u8::is_ascii_graphic) => {
                 return String::from_utf8(b).ok();
             }
-            Ok(b) => log::warn!("MerpMod CAL attempt {attempt}: invalid bytes {b:02x?}"),
-            Err(e) => log::warn!("MerpMod CAL attempt {attempt}: {e}"),
+            Ok(b) => log::warn!("CAL attempt {attempt}: invalid bytes {b:02x?}"),
+            Err(e) => log::warn!("CAL attempt {attempt}: {e}"),
         }
     }
+    log::warn!("calibration ID not read; logger definitions may be for another ROM");
     None
 }
 

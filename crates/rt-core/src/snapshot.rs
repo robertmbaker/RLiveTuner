@@ -214,6 +214,8 @@ impl WorkerStatus {
 pub struct DynamicPushV2Status {
     pub capable: bool,
     pub catalog_mismatch: bool,
+    /// Most channels this ECU sends at 100 Hz; 0 before its beacon arrives.
+    pub max_fast: u32,
     pub available: Vec<(String, u8)>,
     pub selected: Vec<(String, u8)>,
     pub fresh: Vec<String>,

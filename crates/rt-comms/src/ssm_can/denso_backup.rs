@@ -111,7 +111,10 @@ impl BackupProfile {
     pub fn spec(&self) -> &'static DensoSpec {
         const EXTERNAL: DensoSpec = DensoSpec {
             name: BackupProfile::NAME_SH7058,
-            ecu_ids: &["52125A5007"],
+            // A2TB000N and A2UI001L. Their first 0x2000 bytes (boot and
+            // programming code), CAN security table and quad checksum rule
+            // are the same.
+            ecu_ids: &["52125A5007", "4B12785207"],
             flash_start: 0,
             flash_len: 0x0010_0000,
             page: 0x400,

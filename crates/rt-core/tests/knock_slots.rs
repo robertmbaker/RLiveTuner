@@ -36,6 +36,7 @@ fn a2tb_knock_slots_follow_the_advertised_catalog() {
         for other in [
             CatalogId::A2Tb000n,
             CatalogId::A2Ui001L,
+            CatalogId::A2Ui001LLarge,
             CatalogId::Az1G202G,
         ] {
             assert!(binding_for(other, def).is_none());

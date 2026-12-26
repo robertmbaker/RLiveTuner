@@ -45,6 +45,29 @@ fn v1_idle_and_sample_do_not_supply_v2_candidate_timing_or_generation_rejects() 
 }
 
 #[test]
+fn beacon_sets_the_100_hz_limit_and_a_new_limit_drops_the_layout() {
+    let mut tr = Translator::new(builtin_param_set());
+    let now = Instant::now();
+    let mut push = DynamicPushV2::default();
+    let wide = wire::CatalogId::default().wide_capability();
+    push.receive(&wide, false, now, &tr);
+    assert!(push.status.capable);
+    assert_eq!(push.status.max_fast, 18);
+    push.configure(vec![("RPM".into(), 100), ("CLT".into(), 20)], &mut tr)
+        .unwrap();
+    // 20 Hz frames follow the six 100 Hz ones.
+    assert_eq!(push.layout.fragment_ids(4), None);
+    assert!(push.layout.fragment_ids(6).is_some());
+    push.receive(&wide, false, now, &tr);
+    assert!(push.selected());
+
+    push.receive(&wire::CAPABILITY, false, now, &tr);
+    assert!(push.status.capable);
+    assert_eq!(push.status.max_fast, 12);
+    assert!(!push.selected());
+}
+
+#[test]
 fn first_valid_sample_confirms_only_before_commit_deadline() {
     let mut tr = Translator::new(builtin_param_set());
     let commit = Instant::now();
@@ -485,7 +508,8 @@ mod a8_transmit_timeout {
         assert_eq!(secs, [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]);
         assert!(!push.streaming());
         push.invalidate(); // Stop, or a new selection
-        push.release = false;
+        push.drive(&mut client, true, Instant::now()); // releases the old attempt
+        push.drive(&mut client, true, push.next_attempt.unwrap());
         assert_eq!(fail(&mut push, &mut client), RENEW);
     }
 
@@ -504,6 +528,29 @@ mod a8_transmit_timeout {
             [wire::BEGIN, wire::RELEASE]
         );
         assert!(!push.negotiating());
+    }
+
+    #[test]
+    fn stopping_is_not_reported_as_a_missing_confirmation() {
+        for (stop, steps) in [(true, 5), (true, 2), (false, 5)] {
+            let (mut push, mut client, trace) = begin_upload();
+            for _ in 0..steps {
+                let due = push.lease.unwrap().tx + Duration::from_millis(10);
+                push.drive(&mut client, true, due);
+            }
+            if stop {
+                push.invalidate();
+            }
+            let later = Instant::now() + Duration::from_secs(5);
+            push.drive(&mut client, !stop, later);
+            assert_eq!(
+                trace.lock().unwrap().traffic.last().unwrap().0,
+                wire::RELEASE
+            );
+            assert!(push.lease.is_none());
+            // still an error while logging
+            assert_eq!(push.status.error.is_none(), stop, "{:?}", push.status.error);
+        }
     }
 
     #[test]

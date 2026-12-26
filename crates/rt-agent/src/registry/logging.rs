@@ -165,9 +165,14 @@ pub(super) fn set_dynamic_push_v2(s: &Session, args: &Value) -> Result<Value, St
         channels: Vec<Channel>,
     }
     let selector: Selector = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
-    use rt_core::dynamic_push_v2::{MAX_FAST, MAX_SLOW};
-    if selector.channels.len() > (MAX_FAST + MAX_SLOW) as usize {
-        return Err("push v2 transport permits at most 60 channels".into());
+    use rt_core::dynamic_push_v2::{MAX_CHANNELS, MAX_FAST, MAX_SLOW};
+    let status = s.worker.status.load();
+    let max_fast = match status.dynamic_push_v2.max_fast {
+        0 => MAX_FAST,
+        n => n,
+    };
+    if selector.channels.len() > MAX_CHANNELS {
+        return Err(format!("Push takes at most {MAX_CHANNELS} channels"));
     }
     let (mut fast, mut slow) = (0, 0);
     for channel in &selector.channels {
@@ -177,8 +182,10 @@ pub(super) fn set_dynamic_push_v2(s: &Session, args: &Value) -> Result<Value, St
             _ => return Err("push v2 rate must be 100 or 20 Hz".into()),
         }
     }
-    if fast > MAX_FAST || slow > MAX_SLOW {
-        return Err("push v2 caps are 12 at 100 Hz and 48 at 20 Hz".into());
+    if fast > max_fast || slow > MAX_SLOW {
+        return Err(format!(
+            "this ECU's Push limits are {max_fast} at 100 Hz and {MAX_SLOW} at 20 Hz"
+        ));
     }
     s.configure_dynamic_push_v2(
         selector
@@ -242,7 +249,10 @@ pub(super) fn list_logging_profiles(s: &Session) -> Result<Value, String> {
             "params":pr.params,"unavailable":pr.missing}),
         );
         if status.push_available() {
-            let (pr, rates) = pr.into_push(&status.dynamic_push_v2.available);
+            let (pr, rates) = {
+                let push = &status.dynamic_push_v2;
+                pr.into_push(&push.available, push.max_fast)
+            };
             push_profiles.push(
                 json!({"name":pr.name,"stage":pr.stage,"built_in":true,"notes":pr.notes,
                 "params":pr.params,"unavailable":pr.missing,"push":rates}),
@@ -283,6 +293,18 @@ pub(super) fn save_logging_profile(s: &Session, args: &Value) -> Result<Value, S
     Ok(json!({"saved": saved.name, "params": saved.params}))
 }
 
+/// An ECU may send fewer channels at 100 Hz than a profile asks for. The
+/// first ones listed in the profile keep 100 Hz; returns how many got 20 Hz.
+fn fit_100_hz(pushed: &mut [(String, u8)], params: &[String], max_fast: usize) -> usize {
+    pushed.sort_by_key(|(n, _)| params.iter().position(|p| p == n));
+    let mut slowed = 0;
+    for (_, hz) in pushed.iter_mut().filter(|c| c.1 == 100).skip(max_fast) {
+        *hz = 20;
+        slowed += 1;
+    }
+    slowed
+}
+
 pub(super) fn apply_logging_profile(s: &Session, args: &Value) -> Result<Value, String> {
     let name = req_str(args, "name")?;
     let columns = s.column_list();
@@ -296,7 +318,7 @@ pub(super) fn apply_logging_profile(s: &Session, args: &Value) -> Result<Value, 
             if !can_push {
                 return Err("Connect a compatible Push ECU to use this profile.".into());
             }
-            p.into_push(&push.available)
+            p.into_push(&push.available, push.max_fast)
         } else {
             // Poll stages clear a previous Push selection.
             (p, Default::default())
@@ -329,9 +351,10 @@ pub(super) fn apply_logging_profile(s: &Session, args: &Value) -> Result<Value, 
     };
     // Push first: selecting params keeps every applied Push channel enabled.
     let rates = pr.push.clone().unwrap_or_default();
-    let (pushed, polled): (Vec<_>, Vec<_>) = rates
+    let (mut pushed, polled): (Vec<_>, Vec<_>) = rates
         .into_iter()
         .partition(|(n, _)| can_push && push.available.iter().any(|(a, _)| a == n));
+    let slowed = fit_100_hz(&mut pushed, &pr.params, push.max_fast as usize);
     if (can_push || !push.selected.is_empty() && Stage::builtin(name).is_some())
         && pr.push.is_some()
     {
@@ -347,6 +370,7 @@ pub(super) fn apply_logging_profile(s: &Session, args: &Value) -> Result<Value, 
         "push": pushed.len(),
         "push_100_hz": pushed.iter().filter(|(_, hz)| *hz == 100).count(),
         "push_20_hz": pushed.iter().filter(|(_, hz)| *hz == 20).count(),
+        "push_slowed_to_20_hz": slowed,
         "push_polled_instead": polled.len(),
     }))
 }
@@ -474,4 +498,25 @@ pub(super) fn read_csv_log(args: &Value) -> Result<Value, String> {
         "stats": stats,
         "rows": rows,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn profile_over_the_100_hz_limit_keeps_its_first_channels_fast() {
+        let params: Vec<String> = ["z", "y", "b", "a"].map(String::from).into();
+        let rates = || {
+            vec![
+                ("a".into(), 100),
+                ("b".into(), 20),
+                ("y".into(), 100),
+                ("z".into(), 100),
+            ]
+        };
+        let mut pushed: Vec<(String, u8)> = rates();
+        assert_eq!(super::fit_100_hz(&mut pushed, &params, 2), 1);
+        let hz: Vec<_> = pushed.iter().map(|(n, hz)| (n.as_str(), *hz)).collect();
+        assert_eq!(hz, [("z", 100), ("y", 100), ("b", 20), ("a", 20)]);
+        assert_eq!(super::fit_100_hz(&mut rates(), &params, 3), 0);
+    }
 }

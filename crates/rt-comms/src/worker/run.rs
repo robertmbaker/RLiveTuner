@@ -264,7 +264,7 @@ impl Worker {
         self.last_identify = Some(Instant::now());
         record_identity(&mut self.st, client);
         let ecu = self.st.ecu_id.clone();
-        let cal = connection_cal(client, &ecu);
+        let cal = connection_cal(client);
         self.st.vehicle_info = client.vehicle_info();
         upgrade_logger_defs_for_ecu(&mut self.logger, &ecu, cal.as_deref());
         apply_logger_defs(

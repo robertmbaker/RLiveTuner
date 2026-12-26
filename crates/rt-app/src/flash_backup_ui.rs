@@ -140,7 +140,7 @@ impl FlashBackupPanel {
         }
         let matched = Choice::bundled_read(status);
         if matched.is_some() {
-            ui.label("2008 Legacy 2.5 GT Limited bench profile · SH7058 · ISO 15765 · 1 MiB");
+            ui.label("Legacy GT bench profile (A2TB000N, A2UI001L) · SH7058 · ISO 15765 · 1 MiB");
         } else {
             ui.label("Browse only. Connect a recognized physical ECU and adapter to enable an operation.");
         }
@@ -199,7 +199,7 @@ impl FlashBackupPanel {
                         }
                         if matches(
                             Choice::External.label(),
-                            "2008 Legacy 2.5 GT Limited 52125A5007",
+                            "2008 Legacy 2.5 GT Limited 52125A5007 2007 Legacy GT spec.B 4B12785207",
                         ) && ui
                             .selectable_value(
                                 &mut choice,

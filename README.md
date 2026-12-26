@@ -44,7 +44,7 @@ Run `cargo test --locked --workspace -- --test-threads=1` for the default suite.
 
 ## Choose a flash kernel
 
-Open **Diagnostics > Subaru ECU flash kernel**. On the matching A2TB000N bench ECU, the app prefers the verified local read/write kernel when available and otherwise selects the bundled read kernel. Connecting alone never starts a read or write. A new connection resets the confirmations and rechecks compatibility.
+Open **Diagnostics > Subaru ECU flash kernel**. On a matching A2TB000N or A2UI001L ECU, the app prefers the verified local read/write kernel when available and otherwise selects the bundled read kernel. Connecting alone never starts a read or write. A new connection resets the confirmations and rechecks compatibility.
 
 While disconnected you can filter the catalog by vehicle example, ECU processor or transport. Model and year are only clues. The A2TB000N bench ECU uses ISO 15765. The similarly named SH7058 raw CAN kernel did not respond on this ECU.
 
@@ -56,7 +56,7 @@ While disconnected you can filter the catalog by vehicle example, ECU processor 
 
 The desktop source package excludes MerpMod firmware, vehicle ROM images, definition packs and proprietary utilities. No such files are needed to compile the application.
 
-- **Push channels.** Separate channel lists for [A2TB000N](crates/rt-core/src/push_v2_a2tb000n.tsv), [A2UI001L](crates/rt-core/src/push_v2_a2ui001l.tsv) and [AZ1G202G](crates/rt-core/src/push_v2_az1g202g.tsv) are built in. The A2TB000N list was compiled for this app from parameters found in the RomRaider and EcuFlash definitions, and the others are based on it. The ECU’s Push v2 beacon selects the matching list. Push needs compatible MerpMod firmware. Four channels work without logger definitions. The others need logger definitions that list them.
+- **Push channels.** Separate channel lists for [A2TB000N](crates/rt-core/src/push_v2_a2tb000n.tsv), [A2UI001L](crates/rt-core/src/push_v2_a2ui001l.tsv) ([larger RAM window](crates/rt-core/src/push_v2_a2ui001l_large.tsv)) and [AZ1G202G](crates/rt-core/src/push_v2_az1g202g.tsv) are built in. The A2TB000N list was compiled for this app from parameters found in the RomRaider and EcuFlash definitions, and the others are based on it. The ECU’s Push v2 beacon selects the matching list. Push needs compatible MerpMod firmware. Four channels work without logger definitions. The others need logger definitions that list them.
 - **Definitions.** Supply your own compatible definitions folder via `--defs` or `RLIVETUNER_DEFS`. A ROM can be opened separately. [SubaruDefs](https://github.com/Merp/SubaruDefs) and [RomRaider](https://www.romraider.com/) are reference projects. Check the terms covering your specific files.
 - **Live RAM tuning.** Requires compatible modified [MerpMod](https://github.com/Shamtam/MerpMod/tree/aijmod) firmware. The public upstream branch alone does not reproduce the tested Legacy setup. No compatible firmware release is included or promised.
 - **AI.** Optional services may receive the information you send to them. Review provider terms before sending vehicle or personal data. The MCP listener defaults to loopback.

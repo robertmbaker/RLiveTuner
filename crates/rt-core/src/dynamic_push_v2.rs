@@ -17,6 +17,9 @@ pub enum CatalogId {
     A2Tb000n,
     A2Tb000nKnock,
     A2Ui001L,
+    /// A2UI001L builds with the enlarged RAM-tune window; the MerpMod
+    /// variables moved, so the addresses differ from `A2Ui001L`.
+    A2Ui001LLarge,
     Az1G202G,
 }
 
@@ -25,6 +28,9 @@ pub enum CatalogId {
 /// drift test pins this constant to the include_str! bytes.
 const A2UI_KEY: [u8; 4] = 0xF876749Eu32.to_be_bytes();
 const A2UI_CATALOG: &str = include_str!("push_v2_a2ui001l.tsv");
+
+const A2UI_LARGE_KEY: [u8; 4] = 0xD16AFA24u32.to_be_bytes();
+const A2UI_LARGE_CATALOG: &str = include_str!("push_v2_a2ui001l_large.tsv");
 
 const STI_KEY: [u8; 4] = 0xF583A24Bu32.to_be_bytes();
 const STI_CATALOG: &str = include_str!("push_v2_az1g202g.tsv");
@@ -36,10 +42,11 @@ const KNOCK_CATALOG: &str = concat!(
 );
 
 impl CatalogId {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::A2Tb000n,
         Self::A2Tb000nKnock,
         Self::A2Ui001L,
+        Self::A2Ui001LLarge,
         Self::Az1G202G,
     ];
 
@@ -48,6 +55,7 @@ impl CatalogId {
             Self::A2Tb000n => KEY,
             Self::A2Tb000nKnock => KNOCK_KEY,
             Self::A2Ui001L => A2UI_KEY,
+            Self::A2Ui001LLarge => A2UI_LARGE_KEY,
             Self::Az1G202G => STI_KEY,
         }
     }
@@ -55,17 +63,26 @@ impl CatalogId {
         let k = self.key();
         [0xD3, b'R', b'L', 0x82, k[0], k[1], k[2], k[3]]
     }
+    /// The beacon of builds that send up to [`MAX_FAST`] channels at 100 Hz.
+    pub fn wide_capability(self) -> [u8; 8] {
+        let mut beacon = self.capability();
+        beacon[3] = 0x83;
+        beacon
+    }
     fn catalog(self) -> &'static str {
         match self {
             Self::A2Tb000n => CATALOG,
             Self::A2Tb000nKnock => KNOCK_CATALOG,
             Self::A2Ui001L => A2UI_CATALOG,
+            Self::A2Ui001LLarge => A2UI_LARGE_CATALOG,
             Self::Az1G202G => STI_CATALOG,
         }
     }
     /// The ECU idle beacon names its catalog by key; unknown keys match none.
     pub fn known(data: &[u8]) -> Option<Self> {
-        Self::ALL.into_iter().find(|c| data == c.capability())
+        Self::ALL
+            .into_iter()
+            .find(|c| data == c.capability() || data == c.wide_capability())
     }
 }
 
@@ -149,9 +166,14 @@ fn binding_in(tsv: &str, def: &ParamDef) -> Option<Binding> {
     None
 }
 
-pub const MAX_FAST: u32 = 12;
+/// Most 100 Hz channels any build sends. Builds with the 0x82 beacon stop
+/// at [`MAX_FAST_OLD`]; the connected ECU's own limit is in its status.
+pub const MAX_FAST: u32 = 18;
+pub const MAX_FAST_OLD: u32 = 12;
 pub const MAX_SLOW: u32 = 48;
 pub const MAX_IDS: usize = 64;
+/// Channels in each known catalog.
+pub const MAX_CHANNELS: usize = 60;
 pub const MAX_GENERATIONS: u8 = 64;
 pub const BEGIN: u8 = 0xD6;
 pub const CHUNK: u8 = 0xD7;
@@ -187,12 +209,22 @@ fn fingerprint_binary(bytes: &[u8]) -> u32 {
 pub struct Layout {
     fast: u64,
     slow: u64,
+    /// Frame indices this build uses for 100 Hz; 20 Hz ones follow.
+    fast_frames: u8,
 }
 impl Layout {
     /// Transport validation only. Production selects IDs via verified Bindings.
     pub fn new(fast: u64, slow: u64) -> Option<Self> {
-        (fast & slow == 0 && fast.count_ones() <= MAX_FAST && slow.count_ones() <= MAX_SLOW)
-            .then_some(Self { fast, slow })
+        Self::with_max_fast(fast, slow, MAX_FAST_OLD)
+    }
+    /// `max_fast` is the ECU's limit, from its beacon.
+    pub fn with_max_fast(fast: u64, slow: u64, max_fast: u32) -> Option<Self> {
+        (fast & slow == 0 && fast.count_ones() <= max_fast && slow.count_ones() <= MAX_SLOW)
+            .then_some(Self {
+                fast,
+                slow,
+                fast_frames: max_fast.div_ceil(3) as u8,
+            })
     }
     pub fn is_empty(self) -> bool {
         self.fast | self.slow == 0
@@ -233,10 +265,9 @@ impl Layout {
         }
     }
     pub fn fragment_ids(self, index: u8) -> Option<[u8; 3]> {
-        let (mut mask, offset) = match index {
-            0..=3 => (self.fast, index),
-            4..=19 => (self.slow, index - 4),
-            _ => return None,
+        let (mut mask, offset) = match index.checked_sub(self.fast_frames) {
+            None => (self.fast, index),
+            Some(slow) => (self.slow, slow),
         };
         if mask.count_ones() <= u32::from(offset) * 3 {
             return None;
@@ -269,6 +300,7 @@ pub enum SharedDataKind {
     /// The ECU announced push v2; `None` means its catalog key is unknown.
     V2Idle {
         catalog: Option<CatalogId>,
+        max_fast: u32,
     },
     V2Candidate(SampleMetadata),
     InvalidLength,
@@ -284,9 +316,10 @@ pub fn classify_shared_data(data: &[u8]) -> SharedDataKind {
         return SharedDataKind::V1Idle;
     }
     // Preserve detection of the unsupported compact capability and mismatched catalogs.
-    if data.starts_with(&[0xD3, b'R', b'L', 0x82]) || data.starts_with(&[0xD3, b'R', b'L', 2]) {
+    if let [0xD3, b'R', b'L', tag @ (2 | 0x82 | 0x83), ..] = data {
         return SharedDataKind::V2Idle {
             catalog: CatalogId::known(data),
+            max_fast: if *tag == 0x83 { MAX_FAST } else { MAX_FAST_OLD },
         };
     }
     let [hi, lo, a, _, _, b, _, _] = *data else {
@@ -303,7 +336,7 @@ pub fn classify_shared_data(data: &[u8]) -> SharedDataKind {
         }
     }
     let fragment_index = hi >> 3;
-    if fragment_index > 19 {
+    if u32::from(fragment_index) >= (MAX_FAST + MAX_SLOW) / 3 {
         return SharedDataKind::OutsideV2Index;
     }
     SharedDataKind::V2Candidate(SampleMetadata {
@@ -437,6 +470,10 @@ mod tests {
             fingerprint_binary(A2UI_CATALOG.as_bytes()),
             u32::from_be_bytes(A2UI_KEY)
         );
+        assert_eq!(
+            fingerprint_binary(A2UI_LARGE_CATALOG.as_bytes()),
+            u32::from_be_bytes(A2UI_LARGE_KEY)
+        );
     }
 
     #[test]
@@ -454,6 +491,8 @@ mod tests {
         let a2ui = CatalogId::A2Ui001L.capability();
         assert_eq!(CatalogId::known(&a2ui), Some(CatalogId::A2Ui001L));
         assert_eq!(a2ui, [0xD3, b'R', b'L', 0x82, 0xF8, 0x76, 0x74, 0x9E]);
+        let large = CatalogId::A2Ui001LLarge;
+        assert_eq!(CatalogId::known(&large.capability()), Some(large));
         let mut wrong = a2ui;
         wrong[7] ^= 1;
         assert_eq!(CatalogId::known(&wrong), None);
@@ -486,19 +525,31 @@ mod tests {
         assert_eq!(
             classify_shared_data(&CAPABILITY),
             SharedDataKind::V2Idle {
-                catalog: Some(CatalogId::A2Tb000n)
+                catalog: Some(CatalogId::A2Tb000n),
+                max_fast: MAX_FAST_OLD,
             }
         );
         assert_eq!(
             classify_shared_data(&CatalogId::A2Ui001L.capability()),
             SharedDataKind::V2Idle {
-                catalog: Some(CatalogId::A2Ui001L)
+                catalog: Some(CatalogId::A2Ui001L),
+                max_fast: MAX_FAST_OLD,
+            }
+        );
+        assert_eq!(
+            classify_shared_data(&CatalogId::A2Ui001LLarge.wide_capability()),
+            SharedDataKind::V2Idle {
+                catalog: Some(CatalogId::A2Ui001LLarge),
+                max_fast: MAX_FAST,
             }
         );
         // Unsupported compact capability: recognized shape, unknown catalog.
         assert_eq!(
             classify_shared_data(&[0xD3, b'R', b'L', 2]),
-            SharedDataKind::V2Idle { catalog: None }
+            SharedDataKind::V2Idle {
+                catalog: None,
+                max_fast: MAX_FAST_OLD,
+            }
         );
     }
 }

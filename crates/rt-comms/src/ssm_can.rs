@@ -275,10 +275,9 @@ impl SsmCan {
     }
 
     /// `A8` variant returning the full payload without a length check —
-    /// used by [`SsmCan::read_consecutive`] to observe the ECU's actual
-    /// response-buffer cap (bench A2TB000N + A8 RAM-read patch answers
-    /// at most 68 bytes/request, the classic `0x44` SSM response buffer,
-    /// even when PyRRhic's `_max_read_payload` 82 addresses were asked).
+    /// used by [`SsmCan::read_consecutive`], which accepts a short reply.
+    /// The 68-byte cap once blamed on the ECU was the OpenPort splitting
+    /// long replies; the bench ECU answers all 84 addresses.
     pub fn read_addresses_raw(&mut self, addrs: &[u32]) -> Result<Vec<u8>> {
         self.read_addresses_raw_with_phase(addrs, &mut "transmit")
     }
@@ -370,10 +369,8 @@ impl SsmCan {
     /// `A8` read of a contiguous byte range: one address per byte,
     /// chunked to [`MAX_READ_PAYLOAD`] addresses/request, and
     /// self-adapting: if the ECU answers with fewer bytes than requested
-    /// (bench A2TB000N + A8 RAM-read patch caps at 68 — the classic
-    /// `0x44` SSM response buffer), the chunk size shrinks to that cap
-    /// and the offset continues from what was actually returned, never
-    /// trusting truncated data. This is the PyRRhic window-pull
+    /// the chunk size shrinks to that cap and the offset continues from
+    /// what was actually returned, never trusting truncated data. This is the PyRRhic window-pull
     /// primitive (`generate_livetune_query` uses `func =
     /// 'read_addresses'`, ssm.py:575). Unlike `A0` (`read_block`), this
     /// service is answered by the CAN-SSM handler and is the only way to

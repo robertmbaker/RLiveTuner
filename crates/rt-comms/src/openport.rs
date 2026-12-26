@@ -43,7 +43,9 @@
 //! 'a' 'r' <proto-digit> <len> <RxStatus:1> <Timestamp:4BE us> <ID:4BE> <data..>
 //! ```
 //!
-//! with `len` counting every byte after itself. A frame is *not*
+//! with `len` counting every byte after itself. A channel 6 message over
+//! 69 data bytes comes in several records: full ones with RxStatus 0x00,
+//! then the last with 0x40 (bench 2026-12-24, A2UI001L). A frame is *not*
 //! delivered until a matching filter exists on the channel. `att`'s
 //! budget_us must be nonzero or the firmware never puts the frame on the
 //! bus.
@@ -400,12 +402,16 @@ pub fn transmit_budget_us(timeout_ms: u32) -> u64 {
     }
 }
 
+/// Data bytes in a full receive record; a longer message continues in the next.
+const RX_RECORD_DATA: usize = 69;
+
 /// Serial command/reply engine for one OpenPort 2.0. Generic over the
 /// transport so unit tests can drive a scripted fake cable.
 pub struct AtEngine<T: OpenportTransport> {
     t: T,
     buf: VecDeque<u8>,
     rx: VecDeque<OpenportMsg>,  // received OpenportMsg queue
+    long: Option<OpenportMsg>,  // ISO15765 message still missing its last record
     last_reply: Option<String>, // most recent ASCII reply line
     seq: u32,
     version: Option<String>,
@@ -417,6 +423,7 @@ impl<T: OpenportTransport> AtEngine<T> {
             t: transport,
             buf: VecDeque::new(),
             rx: VecDeque::new(),
+            long: None,
             last_reply: None,
             seq: 0,
             version: None,
@@ -540,13 +547,30 @@ impl<T: OpenportTransport> AtEngine<T> {
                 log::debug!("OpenPort RX status {rx_status:#04x} skipped");
                 return true;
             }
-            self.rx.push_back(OpenportMsg {
+            let mut msg = OpenportMsg {
                 proto: third - b'0',
                 rx_status,
                 timestamp_us,
                 can_id,
                 data: rec[9..].to_vec(),
-            });
+            };
+            if msg.proto == proto::ISO15765 {
+                let more = rx_status == 0 && msg.data.len() == RX_RECORD_DATA;
+                // 0x80 starts a new message: an unfinished one is lost
+                if let Some(mut long) = self.long.take()
+                    && long.can_id == can_id
+                    && rx_status & 0x80 == 0
+                {
+                    long.data.append(&mut msg.data);
+                    long.rx_status = rx_status;
+                    msg = long;
+                }
+                if more {
+                    self.long = Some(msg);
+                    return true;
+                }
+            }
+            self.rx.push_back(msg);
             true
         } else if ASCII_TYPES.contains(&third) {
             let nl = match self.buf.iter().position(|&b| b == b'\n') {
@@ -734,6 +758,7 @@ impl<T: OpenportTransport> AtEngine<T> {
     pub fn reset_state(&mut self) {
         self.buf.clear();
         self.rx.clear();
+        self.long = None;
     }
 
     /// Move every complete frame currently on the wire into the queue.
@@ -2163,6 +2188,39 @@ mod tests {
         eng.transport_mut().out.extend_from_slice(&rec[5..]);
         assert!(eng.fill(0));
         assert_eq!(eng.rx.len(), 1);
+    }
+
+    #[test]
+    fn rx_joins_the_records_of_a_long_message() {
+        // record sizes and statuses of 68-, 69- and 84-address A8 replies
+        // and a three-record one, as the cable sends them
+        for len in [69usize, 70, 85, 138, 200] {
+            let reply: Vec<u8> = std::iter::once(0xE8).chain(1..len as u8).collect();
+            let mut eng = AtEngine::new(FakeCable::new());
+            let mut stream = rx_record(6, 0x80, 1, 0x7E8, &[]);
+            let last = (len - 1) / 69;
+            for (i, part) in reply.chunks(69).enumerate() {
+                let status = if i == last { 0x40 } else { 0x00 };
+                stream.extend(rx_record(6, status, 2, 0x7E8, part));
+            }
+            eng.transport_mut().out.extend_from_slice(&stream);
+            eng.pump_rx();
+            let got: Vec<_> = eng.rx.iter().filter(|m| !m.data.is_empty()).collect();
+            assert_eq!(got.len(), 1, "{len}");
+            assert_eq!(got[0].data, reply, "{len}");
+        }
+    }
+
+    #[test]
+    fn rx_drops_a_long_message_cut_off_by_a_new_one() {
+        let mut eng = AtEngine::new(FakeCable::new());
+        let mut stream = rx_record(6, 0x00, 1, 0x7E8, &[0xE8; 69]);
+        stream.extend(rx_record(6, 0x80, 2, 0x7E8, &[]));
+        stream.extend(rx_record(6, 0x40, 3, 0x7E8, &[0xE8, 1]));
+        eng.transport_mut().out.extend_from_slice(&stream);
+        eng.pump_rx();
+        assert_eq!(eng.rx.back().unwrap().data, vec![0xE8, 1]);
+        assert!(eng.rx.iter().all(|m| m.data.len() < 69));
     }
 
     #[test]

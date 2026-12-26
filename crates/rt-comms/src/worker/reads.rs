@@ -26,7 +26,7 @@ pub(super) fn read_ram_block(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     let address = ram_snapshot_wire_address(address, length).ok_or_else(|| {
-        Error::Other("RAM snapshot span must be within A2TB000N RAM (1–64 bytes)".into())
+        Error::Other("RAM snapshot span must be within on-chip RAM (1–64 bytes)".into())
     })?;
     let mut bytes = Vec::with_capacity(length);
     for offset in (0..length).step_by(15) {

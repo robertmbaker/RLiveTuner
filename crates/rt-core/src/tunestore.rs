@@ -415,16 +415,17 @@ pub struct Store {
 
 impl Store {
     /// RLIVETUNER_MANAGER_ROOT override, else the configured root, else
-    /// %USERPROFILE%\Documents\RLiveTuner\Manager (HOME on posix).
+    /// %USERPROFILE%\Documents\RLiveTuner\Manager (HOME on posix). Tests
+    /// have their own.
     pub fn default_root() -> PathBuf {
         if let Ok(r) = std::env::var("RLIVETUNER_MANAGER_ROOT")
             && !r.is_empty()
         {
             return PathBuf::from(r);
         }
-        let home = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
+        let home = crate::fsutil::test_data_dir()
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."));
         home.join("Documents").join("RLiveTuner").join("Manager")
     }
