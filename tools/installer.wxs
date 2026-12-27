@@ -1,0 +1,35 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="RLiveTuner" Manufacturer="RLiveTuner" Version="$(Version)"
+           UpgradeCode="4C9487C6-B7FB-4B46-A27D-E91E8DA24344" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of RLiveTuner is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="RLiveTuner">
+        <Component Id="Application">
+          <File Id="AppExe" Source="target\x86_64-pc-windows-msvc\release\rt-app.exe" KeyPath="yes">
+            <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="RLiveTuner"
+                      WorkingDirectory="INSTALLFOLDER" Advertise="yes" />
+          </File>
+        </Component>
+        <Component Id="Notices" Guid="6F32E150-B635-4682-B625-61626D764C9A">
+          <File Source="LICENSE" KeyPath="yes" />
+          <File Source="THIRD_PARTY.md" />
+          <File Source="target\publication\DEPENDENCY-NOTICES.txt" />
+        </Component>
+        <Directory Id="LicenseFolder" Name="LICENSES">
+          <Component Id="Licenses" Guid="DE948EC7-08ED-4A99-A579-B08F681C73E9">
+            <File Source="LICENSES\Apache-2.0.txt" KeyPath="yes" />
+            <File Source="LICENSES\BSL-1.0.txt" />
+            <File Source="LICENSES\GPL-3.0.txt" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Desktop">
+      <ComponentRef Id="Application" />
+      <ComponentRef Id="Notices" />
+      <ComponentRef Id="Licenses" />
+    </Feature>
+  </Package>
+</Wix>

@@ -61,6 +61,20 @@ The desktop source package excludes MerpMod firmware, vehicle ROM images, defini
 - **Live RAM tuning.** Requires compatible modified [MerpMod](https://github.com/Shamtam/MerpMod/tree/aijmod) firmware. The public upstream branch alone does not reproduce the tested Legacy setup. No compatible firmware release is included or promised.
 - **AI.** Optional services may receive the information you send to them. Review provider terms before sending vehicle or personal data. The MCP listener defaults to loopback.
 
+## Windows installer
+
+Run `python tools/build_installer.py` from a Git checkout on Windows x64 with
+Python 3.11+, the Rust MSVC toolchain, Visual Studio C++ build tools and the
+.NET SDK. The first build installs WiX 5.0.2 locally under `target/wix`.
+The script builds the locked release with a static C runtime and puts the
+versioned MSI, matching source archives and notices in `target/publication`.
+Distribute the unsigned MSI with both ZIPs.
+
+Double-click the MSI and approve the administrator prompt to install for all
+users. Launch **RLiveTuner** from Start. Install hardware drivers separately.
+Use Windows Settings > Apps to uninstall. Increase the workspace version
+before shipping an upgrade.
+
 ## License and source
 
 RLiveTuner is free software. You may redistribute and modify the application under the GNU Affero General Public License as published by the Free Software Foundation, version 3 or any later version. See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY.md) for retained component terms. Each binary release should be accompanied by its matching source package, dependency sources and notices. If you offer a modified version for remote network interaction, provide those users the corresponding source as required by AGPL §13.

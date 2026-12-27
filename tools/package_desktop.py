@@ -86,6 +86,7 @@ def package():
                     raise ValueError(f"Missing license files for {name}")
     files = ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "THIRD_PARTY.md",
              ".gitignore", ".gitattributes", "tools/package_desktop.py",
+             "tools/build_installer.py", "tools/installer.wxs",
              "tools/Korad-Output.ps1", "tools/Relay-Output.ps1",
              "LICENSES/Apache-2.0.txt", "LICENSES/BSL-1.0.txt", "LICENSES/GPL-3.0.txt"]
     # Use only tracked source paths, never a recursive copy of the working directory.
@@ -100,6 +101,10 @@ def package():
                 raise ValueError(f"Unexpected screenshot path in {guide}: {image}")
             screenshots.add(f"docs/guide/{image}")
     files.extend(sorted(screenshots))
+    embedded = {"crates/rt-core/tests/data/mini_logger.xml"}
+    embedded.update(f"crates/rt-core/src/push_v2_{name}.tsv" for name in (
+        "a2tb000n", "a2tb000n_knock", "a2ui001l", "a2ui001l_large", "az1g202g"))
+    files.extend(sorted(embedded))
     files += [p for p in run("git", "ls-files", "--", "crates").splitlines()
               if re.fullmatch(r"crates/rt-(agent|app|comms|core)/(Cargo\.toml|(src|tests)/.+\.rs)", p)]
     if "crates/rt-app/src/main.rs" not in files:
@@ -124,7 +129,13 @@ def package():
             checked = data
             if path == KERNEL_RS:
                 checked = data.replace(b'include_bytes!(concat!("../kernels/fastecu/", $file))', b'', 1)
-            if path.endswith(".rs") and (b"include_bytes!" in checked or b"include_str!" in checked
+            if path.endswith(".rs"):
+                for ref in re.findall(rb'include_str!\("([^"]+)"\)', checked):
+                    target = (source.parent / ref.decode()).resolve().relative_to(ROOT)
+                    if target.as_posix() not in embedded:
+                        raise ValueError(f"Review embedded file {target} in {path}")
+                checked = re.sub(rb'include_str!\("[^"]+"\)', b'', checked)
+            if path.endswith(".rs") and (re.search(rb"include_(bytes|str)!\s*[(\[{]", checked)
                                          or b":\\users\\" in checked.lower()):
                 raise ValueError(f"Review external file reference in {path}")
             src.writestr(path, data)
