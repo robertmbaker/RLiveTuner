@@ -13,6 +13,9 @@ coverage/
 *.mot
 # ...unless a defs fixture is deliberately force-added (git add -f)
 
+# ---- website demo video (17 MB; add it when deploying, see html/README.md) ----
+html/assets/rlivetuner-demo.mp4
+
 # ---- runtime state / secrets ----
 .env
 .env.*

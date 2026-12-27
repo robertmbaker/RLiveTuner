@@ -36,6 +36,9 @@ p+p{margin-top:1em}
 .actions{gap:14px;margin-top:32px;flex-wrap:wrap}
 .strip{border-block:1px solid var(--line);min-height:78px;color:#bccae0;gap:12px}
 section{padding-block:clamp(64px,7.2vw,115px)}
+.demo{padding-bottom:0}
+.demo p{max-width:65ch}
+.demo video{display:block;width:100%;height:auto;aspect-ratio:16/9;margin-top:36px;background:#090f1d;border:1px solid #243249;border-radius:15px}
 .split,.tools{display:grid;grid-template-columns: .92fr 1.08fr;gap:8%;align-items:center}
 h2{font-size:clamp(2.25rem,3.7vw,3.75rem);margin:18px 0 24px}
 figure{background:linear-gradient(140deg,#111e32,#090f1d);padding:5%;border:1px solid #243249;border-radius:15px}
