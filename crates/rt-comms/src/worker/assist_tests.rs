@@ -98,9 +98,20 @@ impl Rig {
         }
         for (addr, word) in [
             (0x83b4, 0xef100u32),
-            (0xef100, 0x2fe64f22),
-            (0xef2f4, 0xe5414),
-            (0xef39c, 0xe5fa0),
+            // mov.l r1; mov.l @r1,r1; jsr @r1; nop
+            (0xef100, 0xd1076112),
+            (0xef104, 0x410b0009),
+            // three RAM addresses, the next call, rts
+            (0xef108, 0xd206d207),
+            (0xef10c, 0xd207d107),
+            (0xef110, 0x410b0009),
+            (0xef114, 0x000b0009),
+            (0xef120, 0xefa70),
+            (0xef124, 0xffffafb4),
+            (0xef128, 0xffff6a74),
+            (0xef12c, 0xffff6e48),
+            (0xef130, 0xea4cc),
+            (0xefa70, 0x20ac),
         ] {
             ecu.set_fixture_bytes(addr, &word.to_be_bytes());
         }
@@ -143,7 +154,15 @@ impl Rig {
         w.st.ecu_id = client.ecu_id.clone().unwrap();
         w.st.connected = true;
         w.st.connection_epoch = 7;
-        w.st.merpmod = patch_catalog::MerpModProbe::read(&w.st, Some("A2TBAM16"), |a| {
+        let hook = rt_core::rom_hooks::Hook {
+            address: 0x83b4,
+            stock: 0x20ac,
+        };
+        let hooks = rt_core::rom_hooks::RomHooks {
+            ecu_id: 0xd3440,
+            hooks: [("Speed Density Maf Subroutine Hook".into(), hook)].into(),
+        };
+        w.st.merpmod = patch_catalog::MerpModProbe::read(&w.st, Some(&hooks), |a| {
             client.read_addresses(a).ok()
         });
         w.running = true;

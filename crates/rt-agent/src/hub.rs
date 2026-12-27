@@ -721,16 +721,7 @@ fn fresh_csv_path() -> std::io::Result<PathBuf> {
     unreachable!()
 }
 
-/// %APPDATA%/RLiveTuner (SPEC.md §9); ./AppData/RLiveTuner fallback. Tests
-/// have their own.
-pub fn app_dir() -> PathBuf {
-    let dir = rt_core::fsutil::test_data_dir()
-        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("./AppData"))
-        .join("RLiveTuner");
-    std::fs::create_dir_all(&dir).ok();
-    dir
-}
+pub use rt_core::fsutil::app_dir;
 
 /// %APPDATA%/RLiveTuner/config.json (SPEC.md §9). Never holds API keys;
 /// the `ai` block selects base_url/model for local or cloud providers.

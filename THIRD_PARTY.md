@@ -18,10 +18,14 @@ PyRRhic is free software under the GNU Affero General Public License, version 3 
 
 Eight unmodified Subaru ECU flash images from [FastECU-kernels](https://github.com/miikasyvanen/FastECU-kernels/tree/686043e2b11ef0d9097dbdc3ad96231dc07fff5b) are included under GPL v3. See [provenance and copyright notices](crates/rt-comms/kernels/PROVENANCE.md) and [corresponding source with build instructions](crates/rt-comms/kernels/fastecu/source.zip).
 
+## SharpTune
+
+[SharpTune](https://github.com/Merp/SharpTune) by Merrill A. Myers III and contributors. RLiveTuner's patch tools are a Rust reimplementation, made in December 2026, of the RomMod and EcuMapTools features at [revision ecabea8](https://github.com/Merp/SharpTune/tree/ecabea89615132dac2de37c05f72adae16d966d1). They are in `crates/rt-core/src/patching/`, `crates/rt-app/src/patch_cli.rs` and `crates/rt-app/src/patching_ui.rs`. SharpTune is licensed under GPL version 3 or later. SharpTune-derived code retains its [GNU GPL v3 terms](LICENSES/GPL-3.0.txt), or any later version. No SharpTune program file is included.
+
 ## Related projects
 
 - [MerpMod](https://github.com/Merp/MerpMod) and [AijMod / Shamtam fork](https://github.com/Shamtam/MerpMod/tree/aijmod). Copyright (C) 2012–2013 Merrill A. Myers III. Contributions include Johnny Lloyd Wall, Adrian Pistritto and Shamit Som. The fork identifies GPL v3 or later in its source license. Its firmware has separate distribution notices. This desktop package contains no MerpMod firmware or firmware patch.
-- [SharpTune](https://github.com/Merp/SharpTune), [RomRaider](https://www.romraider.com/), [SubaruDefs](https://github.com/Merp/SubaruDefs) and [EcuFlash](https://www.tactrix.com/) are related tools or definition sources. RLiveTuner uses compatible formats and technical signal mappings. Rights to external tools, OEM images and definition sets are not granted by this project.
+- [RomRaider](https://www.romraider.com/), [SubaruDefs](https://github.com/Merp/SubaruDefs) and [EcuFlash](https://www.tactrix.com/) are related tools or definition sources. RLiveTuner uses compatible formats and technical signal mappings. Rights to external tools, OEM images and definition sets are not granted by this project.
 
 ## Rust dependencies and assets
 

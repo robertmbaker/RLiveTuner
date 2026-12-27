@@ -506,9 +506,7 @@ mod tests {
             push_hz: 100.0,
             ..Default::default()
         };
-        let probe = rt_core::patch_catalog::MerpModProbe::read(&st, Some("A2TBAM16"), |a| {
-            Some(vec![0; a.len()])
-        });
+        let probe = rt_core::patch_catalog::MerpModProbe::read(&st, None, |_| None);
         assert_ne!(probe, Default::default());
         st.merpmod = probe;
         clear_link(&mut st);

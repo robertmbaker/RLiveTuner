@@ -666,6 +666,26 @@ id it was filed under (`rom_id`/`ecu_id`) as provenance. Refusals
 render **red** in the manager note line (not muted) so a blocked
 filing is never mistaken for a no-op.
 
+### Patching tab and patch commands
+
+`rt_core::patching` replaces SharpTune: S-record patches, the MerpMod
+metadata, original content ("baselines"), definitions and target headers.
+The Patching tab applies and removes patches and remembers the definitions.
+Builds are command line only: `rommod` and `ecumaptool` of the same program
+(`patch_cli.rs`, handled before logging and the window start).
+
+- **No questions.** The definitions folder and the two RomRaider base files
+  come from the command line, else from `patching` in `config.json`
+  (`defs_root`, `logger_base`, `ecu_base`). A missing choice is an error that
+  lists the possible files.
+- **Nothing is half done.** A build is checked and finished in memory,
+  including removal of the patch, before the first file is written. The ROM
+  is written last.
+- **Same output.** For real MerpMod builds, ROM, patch and definitions equal
+  SharpTune's byte for byte. The flash writer corrects the checksum, not this.
+
+See [the guide](docs/guide/patching.md).
+
 ## 9. Logging & artifacts
 [CSV recording](crates/rt-comms/src/worker/log_csv.rs) uses OpenPort-style
 `sample,time` followed by channel columns. The row index starts at one.
@@ -958,11 +978,14 @@ Firmware work and additional application features are tracked separately below.
    `ecu_patch_catalog`. A Push v2 beacon is advertised; a validated
    current stream is verified. A matching firmware profile and successful
    window read verify dynamic RAM tuning, not the ECU's other patch
-   features. On identification, four independent read-only ROM signatures
-   check flex fuel, SI-Drive-style maps, speed density and RAM persistence.
+   features. On identification, read-only checks follow the
+   ECU's code from the hooks that patch files name, for flex fuel,
+   SI-Drive-style maps, speed density and RAM persistence. The hooks are
+   remembered from each patch that is built, applied or checked, so the app
+   has no list of ROMs and new targets need no update.
    `verified` identifies installed support, not current operating mode;
-   `not_detected` requires a stock signature. Mixed, unrecognized, incomplete
-   or stale evidence stays `unknown`. See [probe evidence and tests](docs/merpmod-detection.md).
+   `not_detected` requires stock values or code that leaves the feature off.
+   Mixed, unrecognized, incomplete or stale evidence stays `unknown`. See [probe evidence and tests](docs/merpmod-detection.md).
    The Editor and `tune_state` show allocated, active and pending rows
    and remaining packed-window bytes only when the layout can be sized.
    Refresh through the ROM-matched `ramtune_sync` workflow to adopt

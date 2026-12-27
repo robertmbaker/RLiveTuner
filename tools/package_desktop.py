@@ -15,7 +15,7 @@ TARGET = "x86_64-pc-windows-msvc"
 KERNEL_DIR = "crates/rt-comms/kernels/fastecu"
 KERNEL_RS = "crates/rt-comms/src/kernels.rs"
 GUIDES = ("README", "start", "vehicles", "logging", "telemetry", "wideband",
-          "diagnostics", "editor", "bench", "tuning", "sd", "automation", "troubleshooting")
+          "diagnostics", "editor", "patching", "bench", "tuning", "sd", "automation", "troubleshooting")
 
 
 def kernel_inputs():

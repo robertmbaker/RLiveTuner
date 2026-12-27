@@ -31,6 +31,17 @@ fn test_data_dir_of(exe: &Path) -> Option<PathBuf> {
     Some(build.with_file_name("test-data"))
 }
 
+/// %APPDATA%/RLiveTuner (SPEC.md §9); ./AppData/RLiveTuner fallback. Tests
+/// have their own.
+pub fn app_dir() -> PathBuf {
+    let dir = test_data_dir()
+        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("./AppData"))
+        .join("RLiveTuner");
+    fs::create_dir_all(&dir).ok();
+    dir
+}
+
 /// Write `bytes` to a new file beside `path`, then rename it into place.
 /// After a failure or a power cut, `path` holds its old or its new content.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {

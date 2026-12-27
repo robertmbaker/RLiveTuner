@@ -280,7 +280,7 @@ impl Worker {
             .store(Arc::new(active_switches(self.logger.as_ref(), &ecu)));
         self.push_rx = subscribe_push_v2(client);
         self.st.connection_epoch += 1;
-        probe_merpmod(client, &mut self.st, cal.as_deref());
+        probe_merpmod(client, &mut self.st);
         self.external
             .sync(&self.io.wideband, &mut self.translator, &self.st);
         self.publish_layout();

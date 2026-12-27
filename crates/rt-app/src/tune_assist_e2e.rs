@@ -134,6 +134,7 @@ fn logger_navigation_and_global_revert_work_across_tabs() {
             Tab::Telemetry,
             Tab::Manager,
             Tab::Editor,
+            Tab::Patching,
             Tab::Diagnostics,
             Tab::LogCfg,
         ] {

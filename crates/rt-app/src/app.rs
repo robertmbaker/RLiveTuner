@@ -57,6 +57,8 @@ mod marker_ui;
 #[cfg(test)]
 #[path = "marker_ui_e2e.rs"]
 mod marker_ui_e2e;
+#[path = "patching_ui.rs"]
+mod patching_ui;
 #[path = "profile_ui.rs"]
 mod profile_ui;
 #[path = "rom_compare_ui.rs"]
@@ -84,6 +86,7 @@ pub enum Tab {
     Logger,
     Telemetry,
     Editor,
+    Patching,
     Diagnostics,
     LogCfg,
 }
@@ -125,6 +128,7 @@ pub struct RtApp {
     defs_dirty: bool,
     editor_note: String,
     rom_compare: rom_compare_ui::ComparePanel,
+    patching: patching_ui::PatchingPanel,
     diagnostics: diagnostics_ui::DiagnosticsPanel,
     flash_backup: flash_backup_ui::FlashBackupPanel,
     workflow: tuning_workflow::Workflow,
@@ -288,6 +292,7 @@ impl RtApp {
             "editor" => Tab::Editor,
             "logger" => Tab::Logger,
             "telemetry" => Tab::Telemetry,
+            "patching" => Tab::Patching,
             "diagnostics" => Tab::Diagnostics,
             "logcfg" | "sd" => Tab::LogCfg,
             _ => Tab::Manager,
@@ -341,6 +346,7 @@ impl RtApp {
             defs_dirty: false,
             editor_note: "open a ROM image (.hex/.bin) and its MeRp/RomRaider defs (a defs repo folder or a single XML)".into(),
             rom_compare: Default::default(),
+            patching: Default::default(),
             diagnostics: Default::default(),
             flash_backup: Default::default(),
             workflow: Default::default(),
@@ -412,9 +418,11 @@ impl RtApp {
                 (Tab::Editor, "Editor"),
                 (Tab::Diagnostics, "Diagnostics"),
                 (Tab::LogCfg, "SD LogCfg"),
+                (Tab::Patching, "Patching"),
             ] {
                 let hover = match t {
                     Tab::Manager => "ROM / tune manager: vehicles, revisions, logs".to_string(),
+                    Tab::Patching => "Apply or remove MerpMod patches".to_string(),
                     Tab::LogCfg => {
                         "Generate OpenPort 2.0 standalone microSD logcfg.txt".to_string()
                     }
@@ -758,7 +766,7 @@ impl RtApp {
             self.active_dtcs.cancel_prompt();
         }
         let mut frame = egui::Frame::central_panel(ui.style());
-        if !matches!(self.tab, Tab::Editor | Tab::LogCfg) {
+        if !matches!(self.tab, Tab::Editor | Tab::Patching | Tab::LogCfg) {
             // These tabs are made of panels with margins of their own.
             frame = frame.inner_margin(0.0);
         }
@@ -772,6 +780,7 @@ impl RtApp {
                 Tab::Logger => self.logger_tab(ui),
                 Tab::Telemetry => self.telemetry_tab(ui),
                 Tab::Editor => self.editor_tab(ui),
+                Tab::Patching => self.patching_tab(ui),
                 Tab::Diagnostics => {
                     let epoch = self.session.set_dtc_vehicle(self.mgr_vehicle.as_deref());
                     self.active_dtcs

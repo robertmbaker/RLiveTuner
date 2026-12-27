@@ -74,43 +74,30 @@ pub(super) fn connection_cal(client: &mut SsmCan) -> Option<String> {
 }
 
 /// Capture immutable ROM evidence once per identification, never on UI repaint.
-pub(super) fn probe_merpmod(client: &mut SsmCan, st: &mut WorkerStatus, cal: Option<&str>) {
+pub(super) fn probe_merpmod(client: &mut SsmCan, st: &mut WorkerStatus) {
     use rt_core::patch_catalog::{MerpModProbe, catalog};
     st.merpmod = Default::default();
-    if st.simulated_diagnostics || st.ecu_id != "52125A5007" {
+    if st.simulated_diagnostics {
         return;
     }
-    log::info!("MerpMod epoch {} CAL {cal:?}", st.connection_epoch);
-    let deadline = Instant::now() + Duration::from_millis(1200);
-    st.merpmod = MerpModProbe::read(st, cal, |addresses| {
-        let mut bytes = Vec::with_capacity(addresses.len());
-        for part in addresses.chunks(8) {
-            let ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(150) as u32;
-            if ms == 0 {
-                log::warn!("MerpMod probe deadline at {:#08x}", part[0]);
-                return None;
-            }
-            match client.read_addresses_bounded(part, ms) {
-                Ok(data) if data.len() == part.len() => bytes.extend(data),
-                Ok(data) => {
-                    log::warn!(
-                        "MerpMod {:#08x}: expected 8 bytes, got {}",
-                        part[0],
-                        data.len()
-                    );
-                    return None;
-                }
-                Err(e) => {
-                    log::warn!("MerpMod {:#08x}: {e}", part[0]);
-                    return None;
-                }
-            }
-        }
-        Some(bytes)
+    let hooks = rt_core::rom_hooks::load(&st.ecu_id).unwrap_or_else(|e| {
+        log::warn!("the hooks from patch files cannot be read: {e}");
+        None
     });
+    let start = Instant::now();
+    // The time for all reads of a ROM with every feature, with a margin.
+    let deadline = start + Duration::from_secs(5);
+    let mut chunk = rt_core::merpmod_features::BLOCK;
+    st.merpmod = MerpModProbe::read(st, hooks.as_ref(), |addresses| {
+        read_rom(client, addresses, &mut chunk, deadline)
+            .inspect_err(|e| log::warn!("MerpMod {:#08x}: {e}", addresses[0]))
+            .ok()
+    });
+    log::info!(
+        "MerpMod epoch {}: {} ms, {chunk} bytes at a time",
+        st.connection_epoch,
+        start.elapsed().as_millis()
+    );
     for row in &catalog(st, &RamTuneSnapshot::default())[2..] {
         log::info!(
             "MerpMod {}: {} ({})",
@@ -119,6 +106,42 @@ pub(super) fn probe_merpmod(client: &mut SsmCan, st: &mut WorkerStatus, cal: Opt
             row.evidence
         );
     }
+}
+
+/// Read all `addresses`, `chunk` at a time. The stock ROM of an ECU can only
+/// answer short requests, so `chunk` drops to eight when a longer one fails.
+/// A late answer to that one has another length and is refused.
+fn read_rom(
+    client: &mut SsmCan,
+    addresses: &[u32],
+    chunk: &mut usize,
+    deadline: Instant,
+) -> rt_core::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(addresses.len());
+    while bytes.len() < addresses.len() {
+        let rest = &addresses[bytes.len()..];
+        let part = &rest[..rest.len().min(*chunk)];
+        let ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(150) as u32;
+        if ms == 0 {
+            return Err(rt_core::Error::Timeout);
+        }
+        match client.read_addresses_bounded(part, ms) {
+            Ok(data) if data.len() == part.len() => bytes.extend(data),
+            _ if *chunk > 8 => *chunk = 8,
+            Ok(data) => {
+                return Err(rt_core::Error::BadResponse(format!(
+                    "expected {} bytes, got {}",
+                    part.len(),
+                    data.len()
+                )));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(bytes)
 }
 
 /// Everything the identified ECU and its adapter support.

@@ -10,6 +10,7 @@ mod gauge_ui_e2e;
 mod log_compare_e2e;
 mod log_compare_ui;
 mod marker_timeline;
+pub mod patch_cli;
 #[cfg(test)]
 mod push_ui_e2e;
 #[cfg(test)]

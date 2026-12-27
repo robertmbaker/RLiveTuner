@@ -14,6 +14,7 @@ RLiveTuner is an early Windows alpha for Subaru ECU logging, diagnostics and cal
 | Plot a log or compare two sessions | [Telemetry and comparison](telemetry.md) |
 | Investigate a fault and preserve diagnostic history | [Diagnostics](diagnostics.md) |
 | Open a ROM, change a map or compare revisions | [ROM editor](editor.md) |
+| Apply, remove or build a MerpMod patch | [Patching](patching.md) |
 | Wire a bench ECU and check power, ignition and CAN | [Bench ECU setup](bench.md) |
 | Back up an ECU, capture live tables or review a reflash | [Bench tuning workflow](tuning.md) |
 | Generate an OpenPort microSD configuration | [Standalone logging](sd.md) |

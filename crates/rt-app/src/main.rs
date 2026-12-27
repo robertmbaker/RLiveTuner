@@ -1,4 +1,5 @@
-//! Entry point: `rlivetuner [--driver mock|openport] [--hz 30] [--tab manager|logger|editor|diagnostics] [--open] [--map NAME]`.
+//! Entry point: `rlivetuner [--driver mock|openport] [--hz 30] [--tab manager|logger|editor|patching|diagnostics] [--open] [--map NAME]`.
+//! `rlivetuner rommod ...` and `rlivetuner ecumaptool ...` run without a window.
 
 use std::env;
 
@@ -61,6 +62,9 @@ fn setup_file_logging() -> Option<std::path::PathBuf> {
 }
 
 fn main() -> Result<(), eframe::Error> {
+    if let Some(code) = rt_app::patch_cli::run(env::args().skip(1)) {
+        std::process::exit(code);
+    }
     let log_path = setup_file_logging();
     if let Some(p) = &log_path {
         // logger already initialised with the file tee
