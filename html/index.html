@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#060a12">
   <title>RLiveTuner | Open-source Subaru ECU tuning</title>
-  <meta name="description" content="Log live Subaru ECU data, compare runs and edit calibration tables in one Windows app. RLiveTuner is in early alpha, bench tested with Subaru Legacy ROMs A2TB000N and A2UI001L.">
+  <meta name="description" content="Log live Subaru ECU data, compare runs and edit calibration tables in one Windows app. RLiveTuner is in early alpha, bench tested with Subaru Legacy and Liberty ROMs A2TB000N, A2UI001L and A2UG002T.">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -23,7 +23,7 @@
     <p>Log live engine data, compare runs and edit your Subaru’s tune in one free, open-source Windows app.</p>
     <div class="actions"><a class="button" href="#demo">Watch the demo</a><a class="button secondary" href="#testing">Check compatibility</a></div>
   </div>
-  <div class="wrap strip"><span>Free &amp; open source</span><a href="#testing">Bench tested <b>/</b> A2TB000N &amp; A2UI001L</a></div>
+  <div class="wrap strip"><span>Free &amp; open source</span><a href="#testing">Bench tested <b>/</b> A2TB000N, A2UI001L &amp; A2UG002T</a></div>
 </div>
 
 <section class="wrap demo" id="demo">
@@ -86,13 +86,14 @@
   <div class="wrap split">
     <div>
       <div class="label">Compatibility</div>
-      <h2>Two ROMs tested <br>on the bench.</h2>
-      <p>We’ve tested two Subaru Legacy calibrations. Match your ROM ID before choosing definitions or firmware. The WRX pictured above remains unverified.</p>
+      <h2>Three ROMs tested <br>on the bench.</h2>
+      <p>We’ve tested three Subaru Legacy and Liberty calibrations, all on the same bench ECU. Match your ROM ID before choosing definitions or firmware. The WRX pictured above remains unverified.</p>
       <p>RLiveTuner is an early prototype. Bench testing alone doesn’t establish that a tune is safe to run in a car.</p>
     </div>
     <dl>
       <div><dt>A2TB000N</dt><dd>2008 Legacy 2.5 GT Limited</dd></div>
       <div><dt>A2UI001L</dt><dd>2007 Legacy GT spec.B</dd></div>
+      <div><dt>A2UG002T</dt><dd>2007 Liberty GT (Australia)</dd></div>
       <div><dt>ECU family</dt><dd>Denso SH7058</dd></div>
       <div><dt>Interface</dt><dd>Tactrix OpenPort 2.0</dd></div>
       <div><dt>Platform</dt><dd>64-bit Windows</dd></div>
@@ -113,12 +114,12 @@
   <div id="questions">
     <h3>Frequently asked questions</h3>
     <details><summary>What should I know before testing?</summary><p>RLiveTuner is experimental and comes without warranty to the extent permitted by law. A failed modification can leave an ECU unresponsive or cause engine damage. Start with the simulator and use a bench ECU for hardware testing.</p><p>You’re responsible for complying with local emissions, safety and road-use laws. Off-road use doesn’t automatically make a modification legal.</p></details>
-    <details><summary>What will the download include for ECU flashing?</summary><p>The desktop package includes eight FastECU kernels and their source. Only the SH7058 ISO 15765 build is available for experimental reads on the A2TB000N bench ECU. The other seven are for reference. Writes require a separate bench-tested kernel. Vehicle ROMs, firmware patches and definition packs are excluded. The <a href="https://github.com/Shamtam/MerpMod/tree/aijmod">MerpMod fork</a> is a reference for developers. It doesn’t include our complete bench configuration.</p></details>
+    <details><summary>What will the download include for ECU flashing?</summary><p>The desktop package includes eight FastECU kernels and their source. Only the SH7058 ISO 15765 build is available, for experimental reads of compatible ECUs. The other seven are for reference. Writes require a separate bench-tested kernel. Vehicle ROMs, firmware patches and definition packs are excluded. The <a href="https://github.com/Shamtam/MerpMod/tree/aijmod">MerpMod fork</a> is a reference for developers. It doesn’t include our complete bench configuration.</p></details>
     <details open><summary>Do I need MerpMod to log data?</summary><p>No. You can log data, review trouble codes and edit ROM files without it. Live tuning in RAM requires the project’s modified MerpMod firmware.</p></details>
     <details><summary>Can I use it without AI?</summary><p>Yes. Logging, diagnostics, log comparison and table editing work without an AI account. If you enable chat, you choose your provider. Provider fees may apply.</p></details>
     <details><summary>Can I connect my own AI tools?</summary><p>Yes. The built-in Model Context Protocol (MCP) server lets compatible assistants use the same tools as the in-app chat. You can review tool requests and set permissions.</p></details>
     <details><summary>Where can I download RLiveTuner?</summary><p>RLiveTuner is in early alpha. There’s no release to download yet. We’ll link to the first Windows release on GitHub here when it’s available.</p></details>
-    <details><summary>Can I use another Subaru ECU?</summary><p>Bench testing covers A2TB000N and A2UI001L. Other ROMs remain unverified, even on the same model. Flashing and live tuning have separate requirements.</p><p>We’re looking for Subaru owners who can help test other ECUs on the bench. To participate, you’ll need access to a bench ECU and the tools and experience to recover it yourself if a failed modification leaves it unresponsive.</p></details>
+    <details><summary>Can I use another Subaru ECU?</summary><p>Bench testing covers A2TB000N, A2UI001L and A2UG002T. Other ROMs remain unverified, even on the same model. Flashing and live tuning have separate requirements.</p><p>We’re looking for Subaru owners who can help test other ECUs on the bench. To participate, you’ll need access to a bench ECU and the tools and experience to recover it yourself if a failed modification leaves it unresponsive.</p></details>
   </div>
 </section>
 

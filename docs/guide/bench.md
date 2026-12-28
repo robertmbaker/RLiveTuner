@@ -6,12 +6,13 @@
 
 ## Bench-tested ROMs
 
-| ROM ID | ECU ID | USDM Subaru application |
+| ROM ID | ECU ID | Subaru application |
 |---|---|---|
 | `A2TB000N` | `52125A5007` | 2008 Legacy 2.5 GT Limited |
 | `A2UI001L` | `4B12785207` | 2007 Legacy GT spec.B |
+| `A2UG002T` | `4B52584207` | 2007 Liberty GT (Australia) |
 
-Both ROMs have worked on the bench. Check the exact ROM ID before selecting definitions or firmware. Flashing, Push telemetry and live tuning have separate requirements.
+All three ROMs have worked on the same bench ECU. Check the exact ROM ID before selecting definitions or firmware. Flashing, Push telemetry and live tuning have separate requirements.
 
 ## A2TB000N bench setup
 

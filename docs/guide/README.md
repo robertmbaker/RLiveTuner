@@ -1,6 +1,6 @@
 # RLiveTuner user guide
 
-RLiveTuner is an early Windows alpha for Subaru ECU logging, diagnostics and calibration. Start with the simulator. We have bench tested two ROMs, **A2TB000N** and **A2UI001L**. [Match your ROM and ECU IDs](bench.md#bench-tested-roms) before choosing a workflow. A kernel name, vehicle year or matching connector alone cannot establish compatibility.
+RLiveTuner is an early Windows alpha for Subaru ECU logging, diagnostics and calibration. Start with the simulator. We have bench tested three ROMs, **A2TB000N**, **A2UI001L** and **A2UG002T**. [Match your ROM and ECU IDs](bench.md#bench-tested-roms) before choosing a workflow. A kernel name, vehicle year or matching connector alone cannot establish compatibility.
 
 ## Choose a task
 
