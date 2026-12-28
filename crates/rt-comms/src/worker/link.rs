@@ -77,6 +77,9 @@ pub(super) fn connection_cal(client: &mut SsmCan) -> Option<String> {
 pub(super) fn probe_merpmod(client: &mut SsmCan, st: &mut WorkerStatus) {
     use rt_core::patch_catalog::{MerpModProbe, catalog};
     st.merpmod = Default::default();
+    for problem in rt_core::push_catalogs::load() {
+        log::warn!("{problem}");
+    }
     if st.simulated_diagnostics {
         return;
     }

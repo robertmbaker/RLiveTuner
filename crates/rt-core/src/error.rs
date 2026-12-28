@@ -24,6 +24,9 @@ pub enum Error {
     /// A flash operation ended with other contents than it should have.
     #[error("{0}")]
     FlashDiffers(String),
+    /// The image is for another kind of ECU. Refused before any erase.
+    #[error("{0}")]
+    WrongEcuType(String),
     #[error("{0}")]
     Other(String),
 }

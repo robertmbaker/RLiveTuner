@@ -114,7 +114,7 @@ pub(crate) fn execute_physical(s: &Session, args: &Value) -> Result<Value, Strin
     };
     let (expected_ecu_id, connection_epoch) = flash_target(args)?;
     let status = s.worker.status.load_full();
-    if !status.connected || !profile.matches_target(status.denso_backup, &status.ecu_id) {
+    if !status.connected || !profile.matches_target(status.denso_backup) {
         return Err(
             "unsupported: physical backup requires the matching physical adapter + identified ECU; no backup traffic sent"
                 .into(),

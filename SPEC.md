@@ -327,7 +327,10 @@ The comms worker selects the RAM window from the running image, not the open
 ECUFlash definition or the SSM logger ID. It uses A8 to verify the calibration
 ID, B7 dispatch pointer and the writer's two linked window bounds. Supported
 profiles are A2TBAM16 `[0xFFB124, 0xFFBF90)` and A2UIAM16
-`[0xFFB974, 0xFFBD00)` or, in newer builds, `[0xFFAEC4, 0xFFBF00)`. Unknown or default-off images do not fall back to an
+`[0xFFB974, 0xFFBD00)` or, in newer builds, `[0xFFAEC4, 0xFFBF00)`. For any
+other ROM, the B7 dispatch entry comes from the hooks of a patch file used on
+this PC, and the window from the handler, whose code must have the reviewed
+SHA-256. Unknown or default-off images do not fall back to an
 A2TB window. The profile check is repeated before a B7 push.
 Before RAM commands, RAM-to-ROM copies and Tune Assist proposals, the ECU must
 also be known to run the open ROM. One A8 request reads the internal ID and the
@@ -1207,9 +1210,22 @@ value, and the whole write carries a wall-clock deadline. Extended
 verifying.
 
 ### 14.3 Host image gates (before any bus traffic)
-- The profile accepts ECU IDs `52125A5007` (A2TB000N) and `4B12785207`
-  (A2UI001L). Both ROMs have the same first 0x2000 bytes, CAN security table
-  and quad checksum rule. Entry from A2UI001L is not bench tested yet.
+- `rt_core::flash_method` decides which ECU IDs may start the kernel: the 13
+  ROMs MerpMod is ported to, and any ECU ID that the ECUFlash definitions in
+  use list with `flashmethod` subarucan and `memmodel` SH7058. Definitions that
+  disagree about an ID exclude it. All 13 ROMs have the same CAN security table,
+  upload keys and checksum rule, and their boot code uses the watchdog pin
+  (PB15), flash enable pin (PD8), HCAN0 and mailboxes that the kernel uses.
+  Only entry from `52125A5007` (A2TB000N) and `4B52584207` (A2UG002T) is
+  bench tested, both on one ECU; the UI says so for
+  the others.
+- **Boot code gate:** after the kernel starts and before the first erase, the
+  ECU's first 0x2000 bytes must equal the image's, except 0xFF0..0x1000
+  (production data). The A2/A8DK and the AZ1 ROMs have different boot code and
+  circuit boards. A stock ROM cannot be read before the kernel runs, so this
+  cannot be checked earlier. The ECU's bytes are kept for retries, when the
+  block may already be erased. A refusal leaves the flash alone and needs only
+  an ignition cycle.
 - `worker_status.ecu_backup_profile` identifies the physical profile. The
   write gate separately checks `DensoSpec.writable` and current identity;
   the mock PHY never claims write capability.
@@ -1228,11 +1244,13 @@ verifying.
   reconnect the backup must also be this car's: equal VINs, or the same open
   vehicle when neither side has a VIN. Otherwise the user writes the backup
   file explicitly.
-- **A2TB000N quad-checksum gate + correction:** rt-core recomputes the
-  OEM quad checksum (`0x5AA5A55A − sum32BE(0x2000..FFAF7)` at
+- **Checksum gate + correction:** the table at `0xFFB80` has 17 records
+  (first, last address, checksum): the whole ROM, then single calibration areas.
+  All used ones are checked and corrected; an image without the table is
+  refused. rt-core recomputes the first, (`0x5AA5A55A − sum32BE(0x2000..FFAF7)` at
   `0xFFB88`) over the image. For EDITED ROMs (cal edits break the quad)
-  the store is CORRECTED IN MEMORY by default — one pass suffices since
-  the store sits above the summed range — and the write proceeds: the
+  the stores are CORRECTED IN MEMORY by default — one pass suffices since
+  the stores sit above every summed range — and the write proceeds: the
   result carries `checksum_repair {stored, required}`,
   `image_sha256` is the sha256 of the bytes actually written, and
   `source_image_sha256` keeps the file hash. The on-disk file is never

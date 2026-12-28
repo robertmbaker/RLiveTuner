@@ -83,10 +83,16 @@ fn read(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path.trim()).map_err(|e| format!("Cannot read {}: {e}", path.trim()))
 }
 
-fn check(patch: &str, rom: &str) -> Result<Checked, String> {
-    let patch = Mod::load(Path::new(patch.trim()))?;
+fn check(patch_path: &str, rom: &str) -> Result<Checked, String> {
+    let patch = Mod::load(Path::new(patch_path.trim()))?;
     // For the patch catalog, when an ECU with this ROM is connected.
     if let Err(e) = rt_core::rom_hooks::learn(&patch) {
+        log::warn!("{e}");
+    }
+    let folder = Path::new(patch_path.trim())
+        .parent()
+        .unwrap_or(Path::new(""));
+    if let Err(e) = rt_core::push_catalogs::learn(folder, &patch.initial_cal_id) {
         log::warn!("{e}");
     }
     let rom = (!rom.trim().is_empty()).then(|| read(rom)).transpose()?;

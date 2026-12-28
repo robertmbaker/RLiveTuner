@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rt_core::error::{Error, Result};
-use rt_core::rom_identity::{A2TB_CHECKSUM_STORE, RomIdentity};
+use rt_core::rom_identity::{A2TB_CHECKSUM_STORE, RomIdentity, checksum_errors};
 use rt_core::security::KEYMAT_A2TB000N_CAN;
 use rt_core::snapshot::RamTuneSnapshot;
 use rt_core::tunestore::StoredScan;
@@ -27,7 +27,7 @@ use crate::livatune::{LiveTuneState, RamTable};
 use crate::mock_flash::FlashProfile;
 use crate::phy::Phy;
 use crate::ssm_can::denso_backup::{BackupProfile, BackupProgress};
-use crate::ssm_can::denso_write::{FlashWriteReport, WriteProgress, a2tb_quad_checksum};
+use crate::ssm_can::denso_write::{FlashWriteReport, WriteProgress};
 use crate::ssm_can::{Endpoint, SsmCan};
 
 const FINISH_WRITE_FIRST: &str = "A flash write did not finish. Retry it or restore the backup first, and do not power-cycle the ECU";
@@ -581,14 +581,15 @@ impl Worker {
                         spec.flash_len
                     )))
                 } else {
-                    match a2tb_quad_checksum(&image) {
+                    match checksum_errors(&image).as_deref() {
                         None => Err(Error::Config(
-                            "image too small for the profile checksum rule".into(),
+                            "this image has no Subaru SH7058 checksum table".into(),
                         )),
-                        Some((false, stored, required)) => Err(Error::Config(format!(
-                            "image quad checksum does not close: stored {stored:08X}, required {required:08X}; refusing to write"
+                        Some([e, ..]) => Err(Error::Config(format!(
+                            "image checksum at 0x{:X} is wrong: stored {:08X}, required {:08X}; refusing to write",
+                            e.store, e.stored, e.required
                         ))),
-                        Some((true, _, _)) => {
+                        Some([]) => {
                             // A prior read is NOT required to
                             // write: with no backup on record the
                             // write proceeds (the agent layer
@@ -626,7 +627,9 @@ impl Worker {
         if attempted && !dry_run {
             // Once our kernel ran, some blocks may be erased: the way must
             // stay open for a retry, also after a retry that got no answer.
-            let kernel = self.client.as_ref().is_some_and(SsmCan::kernel_resident);
+            // An image refused for its boot code left the flash alone.
+            let kernel = self.client.as_ref().is_some_and(SsmCan::kernel_resident)
+                && !matches!(result, Err(Error::WrongEcuType(_)));
             self.st.write_unfinished = result.is_err() && (self.st.write_unfinished || kernel);
         }
         // Not even a dry run may leave another flash than it found.

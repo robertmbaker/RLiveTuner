@@ -22,7 +22,8 @@ SH7058D Euro 4 ISO 15765 and SH7059D Euro 5 raw CAN and ISO 15765.
 [FastECU protocol examples](https://github.com/miikasyvanen/FastECU/blob/61df62108bf855cf375473b5bc7b2001449a7ff6/config/protocols.cfg)
 are identification hints only. No bundled build has been bench verified here.
 Only the 4,692-byte SH7058 ISO 15765 image is enabled for experimental
-reads on ECU 52125A5007. It shares its filename and identification text
+reads. It was meant for ECU 52125A5007; the ECUs that may use it now are in
+`rt_core::flash_method`. It shares its filename and identification text
 with the external build below. Neither is sufficient to prove build identity.
 
 ## External bench build (excluded from distribution)

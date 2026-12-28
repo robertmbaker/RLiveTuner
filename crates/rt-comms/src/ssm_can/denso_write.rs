@@ -39,10 +39,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use rt_core::error::{Error, Result};
-pub use rt_core::rom_identity::{
-    A2TB_CHECKSUM_MAGIC, A2TB_CHECKSUM_STORE, A2TB_CHECKSUM_SUM_END, A2TB_CHECKSUM_SUM_START,
-    a2tb_quad_checksum,
-};
 
 use super::SsmCan;
 use super::denso_backup::{BackupProfile, BackupProgress, DensoSpec, KERN_MAGIC, hex_head};
@@ -372,6 +368,14 @@ impl SsmCan {
                 }
             }
         }
+
+        // Also on a retry, against what the ECU had before the first erase.
+        if self.boot_code.is_none() {
+            let boot =
+                self.denso_read_area(0, BOOT_LEN, spec.page, &entry_progress, deadline, true)?;
+            self.boot_code = Some(boot);
+        }
+        check_boot_code(self.boot_code.as_deref().unwrap_or_default(), image)?;
 
         progress.set(W_PHASE_CAPS);
         let max_msg = self.kern_get_u32(SID_MAX_MSG, deadline)?;
@@ -759,21 +763,28 @@ impl SsmCan {
     }
 }
 
-/// Checksum correction for edited ROMs: recompute and patch the quad
-/// at `A2TB_CHECKSUM_STORE` in memory so the rule closes. Returns
-/// (old_quad, new_quad) when a repair was applied; None when the image
-/// already closes or is too small for the rule. The sum range ends at
-/// `A2TB_CHECKSUM_SUM_END` (before the store at 0xFFB88), so one pass
-/// suffices — never rewrite the on-disk file behind the caller's back;
-/// repair the in-memory image and report the written-bytes hash.
-pub fn a2tb_fix_quad_checksum(image: &mut [u8]) -> Option<(u32, u32)> {
-    let (ok, stored, required) = a2tb_quad_checksum(image)?;
-    if ok {
-        return None;
+/// The part of flash that starts the ECU and loads a flash kernel. It belongs
+/// to the circuit board, not to the calibration.
+const BOOT_LEN: u32 = 0x2000;
+/// Production data, different between ROMs of one board.
+const BOOT_DATA: std::ops::Range<usize> = 0xFF0..0x1000;
+
+/// Refuse an image whose boot code is not the ECU's. A ROM for another board
+/// writes and verifies without an error, but then drives the wrong pins, and
+/// the ECU no longer answers over CAN (AZ1G202G on an A2TB000N ECU,
+/// 2026-12-21).
+fn check_boot_code(ecu: &[u8], image: &[u8]) -> Result<()> {
+    let len = BOOT_LEN as usize;
+    let (Some(ecu), Some(image)) = (ecu.get(..len), image.get(..len)) else {
+        return Err(Error::Config("boot code is incomplete".into()));
+    };
+    let differs = |i: &usize| !BOOT_DATA.contains(i) && ecu[*i] != image[*i];
+    match (0..len).filter(differs).count() {
+        0 => Ok(()),
+        n => Err(Error::WrongEcuType(format!(
+            "This ROM is for another type of ECU: its boot code differs from the connected ECU's in {n} bytes. Nothing was erased or written. Turn the ignition off and on to restart the ECU."
+        ))),
     }
-    image[A2TB_CHECKSUM_STORE..A2TB_CHECKSUM_STORE + 4].copy_from_slice(&required.to_be_bytes());
-    debug_assert!(a2tb_quad_checksum(image).is_some_and(|(ok, _, _)| ok));
-    Some((stored, required))
 }
 
 /// Kernel `0x04` program-voltage decode: the reading is the TOP half of the
@@ -789,45 +800,167 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a2tb_quad_rule_self_consistent() {
-        let mut img = vec![0u8; 0x0010_0000];
-        // some cal content below the store address
-        for (i, b) in img
-            .iter_mut()
-            .enumerate()
-            .take(A2TB_CHECKSUM_SUM_END)
-            .skip(A2TB_CHECKSUM_SUM_START)
-        {
-            *b = (i * 7) as u8;
+    fn an_image_for_another_board_is_refused_and_production_data_is_not() {
+        let ecu: Vec<u8> = (0..BOOT_LEN).map(|i| (i % 251) as u8).collect();
+        let mut image = ecu.clone();
+        image.resize(0x10_0000, 0xFF);
+        image[0xFFB] ^= 1; // A2UG002T
+        check_boot_code(&ecu, &image).unwrap();
+        for at in [0, 0xFEF, 0x1000, 0x1FFF] {
+            let mut other = image.clone();
+            other[at] ^= 1;
+            let e = check_boot_code(&ecu, &other).unwrap_err();
+            assert!(matches!(&e, Error::WrongEcuType(_)), "{e}");
         }
-        let (ok, stored, required) = a2tb_quad_checksum(&img).unwrap();
-        assert!(!ok); // zeros at the store do not close the sum
-        img[A2TB_CHECKSUM_STORE..A2TB_CHECKSUM_STORE + 4].copy_from_slice(&required.to_be_bytes());
-        let (ok, stored2, _) = a2tb_quad_checksum(&img).unwrap();
-        assert!(ok, "stored {stored:08X} vs {stored2:08X}");
-        // one flipped cal byte breaks it again
-        img[0x3000] ^= 0xFF;
-        let (ok, _, _) = a2tb_quad_checksum(&img).unwrap();
-        assert!(!ok);
+        assert!(check_boot_code(&ecu[..0x1000], &image).is_err());
+        assert!(check_boot_code(&[], &image).is_err());
+    }
+
+    /// A flash kernel on the raw CAN channel that only tells its name and
+    /// reads flash. It lists the other commands it gets and answers none.
+    struct ReadOnlyKernel {
+        flash: Vec<u8>,
+        sdu: Vec<u8>,
+        want: usize,
+        held: Vec<Vec<u8>>,
+        out: Vec<crate::phy::CanFrame>,
+        others: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+    impl ReadOnlyKernel {
+        fn queue(&mut self, data: Vec<u8>) {
+            let id = rt_core::ssm::CAN_RESP_ECU;
+            self.out.push(crate::phy::CanFrame { id, data });
+        }
+        fn command(&mut self, sdu: &[u8]) {
+            let body = match sdu[4] {
+                0x01 => b"\x41FastECU Subaru SH7058 iso15765 Kernel v1.00".to_vec(),
+                0x03 => {
+                    let at = u32::from_be_bytes([0, sdu[6], sdu[7], sdu[8]]) as usize;
+                    let len = u16::from_be_bytes([sdu[9], sdu[10]]) as usize;
+                    [&[0x43], &self.flash[at..at + len]].concat()
+                }
+                other => return self.others.lock().unwrap().push(other),
+            };
+            let mut reply = KERN_MAGIC.to_vec();
+            reply.extend((body.len() as u16).to_be_bytes());
+            reply.extend(body);
+            let mut first = vec![0x10 | (reply.len() >> 8) as u8, reply.len() as u8];
+            first.extend(&reply[..6]);
+            self.held = (1u8..)
+                .zip(reply[6..].chunks(7))
+                .map(|(n, part)| [&[0x20 | (n & 0x0F)], part].concat())
+                .collect();
+            self.queue(first);
+        }
+    }
+    impl crate::phy::Phy for ReadOnlyKernel {
+        fn initialize(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn terminate(&mut self) {}
+        fn framing(&self) -> crate::phy::Framing {
+            crate::phy::Framing::Reassembled
+        }
+        fn supports_bl_handshake(&self) -> bool {
+            true
+        }
+        fn set_bl_capture(&mut self, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn read(&mut self, _: usize, _: u32) -> Vec<crate::phy::CanFrame> {
+            Vec::new()
+        }
+        fn write(&mut self, _: u32, _: &[u8], _: u32) -> Result<()> {
+            panic!("the kernel phase stays on the raw channel")
+        }
+        fn clear_buffers(&mut self) {}
+        fn take_raw(&mut self) -> Vec<crate::phy::CanFrame> {
+            std::mem::take(&mut self.out)
+        }
+        fn send_bl_frame(&mut self, _: u32, f: &[u8; 8]) -> Result<()> {
+            match f[0] >> 4 {
+                0 => self.command(&f[1..]),
+                1 => {
+                    self.want = usize::from(f[0] & 0x0F) << 8 | usize::from(f[1]);
+                    self.sdu = f[2..].to_vec();
+                    self.queue(vec![0x30, 0, 0, 0, 0, 0, 0, 0]);
+                }
+                2 => {
+                    self.sdu.extend_from_slice(&f[1..]);
+                    if self.sdu.len() >= self.want {
+                        let sdu = std::mem::take(&mut self.sdu);
+                        self.command(&sdu);
+                    }
+                }
+                _ => {
+                    for frame in std::mem::take(&mut self.held) {
+                        self.queue(frame);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Write `image` to an ECU whose kernel already runs. Returns the error
+    /// and every command that was not a read.
+    fn write_to(flash: Vec<u8>, boot: Option<Vec<u8>>, image: &[u8]) -> (Error, Vec<u8>) {
+        let others = std::sync::Arc::<std::sync::Mutex<Vec<u8>>>::default();
+        let kernel = ReadOnlyKernel {
+            flash,
+            sdu: vec![],
+            want: 0,
+            held: vec![],
+            out: vec![],
+            others: others.clone(),
+        };
+        let profile = BackupProfile::Sh7058DensoCan1MiB;
+        let mut ecu = SsmCan::new(Box::new(kernel), crate::ssm_can::Endpoint::Ecu);
+        ecu.ecu_id = Some("5A42784207".into());
+        ecu.record_upload(profile, "FastECU Subaru SH7058 iso15765 Kernel v1.00")
+            .unwrap();
+        ecu.boot_code = boot;
+        let progress = WriteProgress::default();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let result = ecu.flash_ecu_image(profile, image, false, false, &progress, deadline);
+        let others = others.lock().unwrap().clone();
+        (result.unwrap_err(), others)
     }
 
     #[test]
-    fn a2tb_fix_repairs_edited_images() {
-        // Same edited-ROM scenario the write gate must repair: cal
-        // edits close the image again in ONE pass because the store
-        // (0xFFB88) sits above the summed range (..0xFFAF8).
-        let mut img = vec![0u8; 0x0010_0000];
-        for (i, b) in img.iter_mut().enumerate().skip(0x3000).take(0x90) {
-            *b = (i * 13) as u8; // simulated table edit
+    fn an_image_for_another_board_gets_no_flash_command() {
+        let flash = vec![0x11; 0x10_0000];
+        let mut other = flash.clone();
+        other[0x20] = 0x22;
+        let (error, commands) = write_to(flash.clone(), None, &other);
+        assert!(matches!(&error, Error::WrongEcuType(_)), "{error}");
+        assert!(commands.is_empty(), "{commands:?}");
+        // The right image goes on to the kernel's limits.
+        let (error, commands) = write_to(flash.clone(), None, &flash);
+        assert!(!matches!(&error, Error::WrongEcuType(_)), "{error}");
+        assert_eq!(commands[0], SID_MAX_MSG);
+        // A retry after an erased boot block is compared with what was there.
+        let boot = flash[..BOOT_LEN as usize].to_vec();
+        let erased = vec![0xFF; 0x10_0000];
+        let (error, _) = write_to(erased.clone(), Some(boot.clone()), &flash);
+        assert!(!matches!(&error, Error::WrongEcuType(_)), "{error}");
+        let (error, commands) = write_to(erased, Some(boot), &other);
+        assert!(matches!(&error, Error::WrongEcuType(_)), "{error}");
+        assert!(commands.is_empty(), "{commands:?}");
+    }
+
+    #[test]
+    #[ignore = "needs RLIVETUNER_TEST_ROMS, a folder of stock SH7058 images"]
+    fn stock_images_fall_into_two_can_boards() {
+        let dir = std::path::PathBuf::from(std::env::var_os("RLIVETUNER_TEST_ROMS").unwrap());
+        let rom = |cal: &str| std::fs::read(dir.join(cal).with_extension("bin")).unwrap();
+        let (a2, az1) = (rom("A2TB000N"), rom("AZ1G202G"));
+        for (_, cal) in rt_core::flash_method::PORTED {
+            let image = rom(cal);
+            let is_az1 = cal.starts_with("AZ1");
+            assert_eq!(check_boot_code(&a2, &image).is_ok(), !is_az1, "{cal}");
+            assert_eq!(check_boot_code(&az1, &image).is_ok(), is_az1, "{cal}");
         }
-        assert!(!a2tb_quad_checksum(&img).unwrap().0);
-        let (old, new) = a2tb_fix_quad_checksum(&mut img).unwrap();
-        assert_ne!(old, new);
-        assert!(a2tb_quad_checksum(&img).unwrap().0);
-        // already-closed images get no pointless patch
-        assert!(a2tb_fix_quad_checksum(&mut img).is_none());
-        // too-small image: rule not applicable
-        assert!(a2tb_fix_quad_checksum(&mut vec![0u8; 0x1000]).is_none());
     }
 
     #[test]
@@ -895,8 +1028,7 @@ mod tests {
     #[test]
     fn resident_readback_checks_every_page_and_stops_on_error() {
         let spec = BackupProfile::Sh7058DensoCan1MiB.spec();
-        let mut image = vec![0x55; spec.flash_len as usize];
-        a2tb_fix_quad_checksum(&mut image).unwrap();
+        let image = vec![0x55; spec.flash_len as usize];
         let progress = WriteProgress::default();
         let read = |addr: u32, len: u32| Ok(image[addr as usize..(addr + len) as usize].to_vec());
         let digest = verify_resident(spec, &image, &progress, read).unwrap();

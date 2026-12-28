@@ -47,7 +47,7 @@ pub static CATALOG: &[Kernel] = &[
         "ssmk_can_tp_sh7058.bin",
         "65efd454c3b1919cea19615f5992983e97bb9cb28c76d42f397135308d2166fe",
         "SH7058 · ISO 15765",
-        "2008 Legacy 2.5 GT Limited (A2TB000N, 52125A5007) and 2007 Legacy GT spec.B (A2UI001L, 4B12785207). Other references include 2008 Impreza WRX STI and 2008–14 Tribeca 3.6.",
+        "2007 and later petrol models with an SH7058 and the subarucan flash method, such as Legacy, Liberty, Forester XT and Impreza WRX and STI. Bench tested on one 2008 Legacy 2.5 GT Limited ECU only (A2TB000N and A2UG002T).",
         Some(BackupProfile::BundledSh7058Read)
     ),
     kernel!(
@@ -119,12 +119,9 @@ mod tests {
                 assert_eq!(kernel.filename, "ssmk_can_tp_sh7058.bin");
                 assert_eq!(profile.kernel().unwrap(), kernel.bytes);
                 assert!(!profile.spec().writable);
-                for id in ["52125A5007", "4B12785207"] {
-                    assert!(profile.matches_target(Some(BackupProfile::NAME_SH7058), id));
-                }
-                assert!(!profile.matches_target(Some(BackupProfile::NAME_SH7058), "52125A5008"));
-                assert!(!profile.matches_target(None, "52125A5007"));
-                assert!(!profile.matches_target(Some("other"), "52125A5007"));
+                assert!(profile.matches_target(Some(BackupProfile::NAME_SH7058)));
+                assert!(!profile.matches_target(None));
+                assert!(!profile.matches_target(Some("other")));
             }
         }
         assert_eq!(seen.len(), 8);

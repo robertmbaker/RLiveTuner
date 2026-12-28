@@ -1,5 +1,5 @@
-//! Push-v2 wire compatibility. Channel catalogs are built in, one per
-//! firmware variant; the ECU's idle beacon identifies which catalog it carries.
+//! Push-v2 wire compatibility. Some channel catalogs are built in, others are
+//! learned from files ([`crate::push_catalogs`]). The ECU's idle beacon identifies which catalog it carries.
 use crate::params::ParamDef;
 
 // The firmware advertises this fixed protocol revision.
@@ -7,6 +7,9 @@ const KEY: [u8; 4] = 0x5FAB1BD5u32.to_be_bytes();
 /// One row per firmware signal, in ID order. The first four rows also name
 /// the matching `builtin_param_set` parameters. It must match the firmware.
 const CATALOG: &str = include_str!("push_v2_a2tb000n.tsv");
+
+/// The column names, in the first line of each catalog.
+pub(crate) const HEADER: &str = "id\tsource\twire_scale\tname\tunit\tgain\tbias\tbuiltin\tbuiltin_unit\tbuiltin_gain\tbuiltin_bias\taddress\tdtype\tbuiltin_address\tbuiltin_dtype";
 
 /// Per-target channel catalog. The firmware embeds its catalog key in the
 /// idle beacon and requires every control frame to echo it back; A2TB000N
@@ -21,6 +24,8 @@ pub enum CatalogId {
     /// variables moved, so the addresses differ from `A2Ui001L`.
     A2Ui001LLarge,
     Az1G202G,
+    /// From a file on this PC.
+    Learned(&'static crate::push_catalogs::Learned),
 }
 
 /// CRC-32 of the embedded A2UI001L catalog text; mirrors the firmware's
@@ -42,7 +47,8 @@ const KNOCK_CATALOG: &str = concat!(
 );
 
 impl CatalogId {
-    const ALL: [Self; 5] = [
+    /// The built-in ones.
+    pub(crate) const ALL: [Self; 5] = [
         Self::A2Tb000n,
         Self::A2Tb000nKnock,
         Self::A2Ui001L,
@@ -57,6 +63,7 @@ impl CatalogId {
             Self::A2Ui001L => A2UI_KEY,
             Self::A2Ui001LLarge => A2UI_LARGE_KEY,
             Self::Az1G202G => STI_KEY,
+            Self::Learned(list) => list.key,
         }
     }
     pub fn capability(self) -> [u8; 8] {
@@ -69,20 +76,23 @@ impl CatalogId {
         beacon[3] = 0x83;
         beacon
     }
-    fn catalog(self) -> &'static str {
+    pub(crate) fn catalog(self) -> &'static str {
         match self {
             Self::A2Tb000n => CATALOG,
             Self::A2Tb000nKnock => KNOCK_CATALOG,
             Self::A2Ui001L => A2UI_CATALOG,
             Self::A2Ui001LLarge => A2UI_LARGE_CATALOG,
             Self::Az1G202G => STI_CATALOG,
+            Self::Learned(list) => &list.tsv,
         }
+    }
+    fn everything() -> impl Iterator<Item = Self> {
+        let learned = crate::push_catalogs::all().into_iter().map(Self::Learned);
+        Self::ALL.into_iter().chain(learned)
     }
     /// The ECU idle beacon names its catalog by key; unknown keys match none.
     pub fn known(data: &[u8]) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|c| data == c.capability() || data == c.wide_capability())
+        Self::everything().find(|c| data == c.capability() || data == c.wide_capability())
     }
 }
 
@@ -122,7 +132,7 @@ impl Binding {
 /// conversion/unit definition is Poll, not an alias with silently wrong units.
 /// For discovery before receiving a beacon. Live sessions use binding_for.
 pub fn binding(def: &ParamDef) -> Option<Binding> {
-    CatalogId::ALL.into_iter().find_map(|c| binding_for(c, def))
+    CatalogId::everything().find_map(|c| binding_for(c, def))
 }
 
 /// Match against one target's catalog only.
@@ -194,7 +204,7 @@ pub fn control_in(catalog: CatalogId, op: u8, token: u8) -> [u8; 8] {
 fn layout_crc(bytes: &[u8; 16]) -> [u8; 4] {
     fingerprint_binary(bytes).to_be_bytes()
 }
-fn fingerprint_binary(bytes: &[u8]) -> u32 {
+pub(crate) fn fingerprint_binary(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in bytes {
         crc ^= u32::from(b);

@@ -115,7 +115,7 @@ pub fn catalog(st: &WorkerStatus, rt: &RamTuneSnapshot) -> [Capability; 6] {
     } else if push.catalog_mismatch {
         (
             Advertised,
-            "Push v2 beacon received, but the ECU catalog does not match the host",
+            "This PC does not have the channel list of this ROM. Choose its .patch file once in Patching, with its push_v2.tsv in the same folder",
         )
     } else {
         (Unknown, "No Push v2 capability beacon for this connection")

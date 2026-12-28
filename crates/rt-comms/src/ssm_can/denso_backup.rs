@@ -44,8 +44,8 @@ const ISO_PENDING: u8 = 0x7F;
 const CODE_PENDING: u8 = 0x78;
 
 /// Verified physical flash layouts eligible for read-only backup.
-/// `ecu_ids` are SSM identify ids (worker `ecu_id`) allowed on the
-/// profile; the kernel upload address is the RAM load address from the
+/// `rt_core::flash_method` decides which ECU IDs may use them; the kernel
+/// upload address is the RAM load address from the
 /// matching ECUFlash calibration XML.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackupProfile {
@@ -58,7 +58,6 @@ pub enum BackupProfile {
 #[derive(Clone, Copy)]
 pub struct DensoSpec {
     pub name: &'static str,
-    pub ecu_ids: &'static [&'static str],
     pub flash_start: u32,
     pub flash_len: u32,
     pub page: u32,
@@ -83,13 +82,10 @@ impl BackupProfile {
 
     pub const BUNDLED_READ: &'static str = "denso-can-sh7058-1m-bundled-read";
 
-    pub fn matches_target(self, detected: Option<&str>, ecu_id: &str) -> bool {
+    /// Both kernels are for the same ECUs. `detected` is the profile that
+    /// the worker found for the connected one.
+    pub fn matches_target(self, detected: Option<&str>) -> bool {
         detected == Some(Self::NAME_SH7058)
-            && self
-                .spec()
-                .ecu_ids
-                .iter()
-                .any(|id| id.eq_ignore_ascii_case(ecu_id))
     }
 
     pub fn kernel_sha256(self) -> &'static str {
@@ -111,10 +107,6 @@ impl BackupProfile {
     pub fn spec(&self) -> &'static DensoSpec {
         const EXTERNAL: DensoSpec = DensoSpec {
             name: BackupProfile::NAME_SH7058,
-            // A2TB000N and A2UI001L. Their first 0x2000 bytes (boot and
-            // programming code), CAN security table and quad checksum rule
-            // are the same.
-            ecu_ids: &["52125A5007", "4B12785207"],
             flash_start: 0,
             flash_len: 0x0010_0000,
             page: 0x400,
@@ -312,17 +304,11 @@ impl SsmCan {
         if !self.phy.supports_bl_handshake() {
             return None;
         }
-        [BackupProfile::Sh7058DensoCan1MiB]
-            .into_iter()
-            .map(|p| p.spec())
-            .find(|s| s.ecu_ids.iter().any(|id| id.eq_ignore_ascii_case(ecu)))
+        rt_core::flash_method::supported(ecu).then(|| BackupProfile::Sh7058DensoCan1MiB.spec())
     }
 
     pub(crate) fn supports_denso_backup(&self, profile: BackupProfile) -> bool {
-        profile.matches_target(
-            self.denso_backup_profile().map(|s| s.name),
-            self.ecu_id.as_deref().unwrap_or_default(),
-        )
+        profile.matches_target(self.denso_backup_profile().map(|s| s.name))
     }
 
     // Both releases return the same identification string. Only reuse an
@@ -946,6 +932,7 @@ impl SsmCan {
     ) -> Result<()> {
         // The application let us in, so no kernel runs until this one starts.
         self.resident_profile = None;
+        self.boot_code = None;
         let spec = profile.spec();
         let start = spec.kernel_start;
 

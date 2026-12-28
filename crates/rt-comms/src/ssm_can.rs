@@ -24,6 +24,8 @@ use crate::phy::{CanFrame, Framing, Phy};
 
 pub struct SsmCan {
     resident_profile: Option<denso_backup::BackupProfile>,
+    /// the ECU's boot code, read before the kernel that runs now erased any
+    boot_code: Option<Vec<u8>>,
     phy: Box<dyn Phy>,
     resp_id: u32,
     deframer: Deframer,
@@ -113,6 +115,7 @@ impl SsmCan {
         Self {
             phy,
             resident_profile: None,
+            boot_code: None,
             resp_id,
             deframer: Deframer::new(),
             ecu_id: None,

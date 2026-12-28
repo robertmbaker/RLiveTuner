@@ -2,7 +2,11 @@
 
 [User guide](README.md) · [Bench wiring and power](bench.md) · [Edit maps](editor.md) · [Troubleshooting](troubleshooting.md)
 
-**This flash workflow covers A2TB000N** (2008 Legacy 2.5 GT Limited, ECU ID `52125A5007`) **and A2UI001L** (2007 Legacy GT spec.B, ECU ID `4B12785207`). It is bench tested starting from A2TB000N. Starting from A2UI001L is enabled because both ROMs share the same boot code, security table and checksum rule, but has not been bench tested yet. The supported layout is a 1 MiB Denso SH7058 using ISO 15765. Use authorized bench equipment and independent recovery capability. A failed transfer can leave the ECU unable to run. Use a stable power supply and a secure adapter connection. Preserve a verified original image before making changes.
+**This flash workflow covers Subaru ECUs with a 1 MiB Denso SH7058 that are flashed over ISO 15765** (ECUFlash calls the method `subarucan`). The 13 ROMs that MerpMod supports work without setup. For any other stock ROM, choose your ECUFlash definitions folder in the Editor first: RLiveTuner looks up the ECU ID there. K-Line ECUs, diesels and the BRZ are not supported.
+
+Only one ECU is bench tested: a 2008 Legacy 2.5 GT Limited, running A2TB000N (ECU ID `52125A5007`) and A2UG002T (ECU ID `4B52584207`). The others use the same method, and RLiveTuner shows a warning for them.
+
+You can write another ROM than the one in the ECU, but only one for the same type of ECU. RLiveTuner compares the boot code before it erases anything and refuses the wrong type. For example, an AZ1 ROM does not work in an A2 ECU. Use authorized bench equipment and independent recovery capability. A failed transfer can leave the ECU unable to run. Use a stable power supply and a secure adapter connection. Preserve a verified original image before making changes.
 
 The screenshots use the RLiveTuner interface with simulated ECU states and a synthetic ROM. The paths, hashes, memory addresses and table values are examples. No ECU was read or programmed to create this guide.
 

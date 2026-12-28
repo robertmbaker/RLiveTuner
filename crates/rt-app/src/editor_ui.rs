@@ -157,8 +157,12 @@ impl RtApp {
 
     /// Remember the definitions folder for the next launch.
     pub(super) fn save_defs_if_changed(&mut self) {
-        if std::mem::take(&mut self.defs_dirty)
-            && let Some(path) = &self.config_path
+        if !std::mem::take(&mut self.defs_dirty) {
+            return;
+        }
+        let defs = self.defs_path_text.trim();
+        rt_core::flash_method::use_definitions((!defs.is_empty()).then(|| defs.into()));
+        if let Some(path) = &self.config_path
             && let Err(e) = save_defs_path(path, &self.defs_path_text)
         {
             self.editor_note = format!("Could not remember definitions: {e}");

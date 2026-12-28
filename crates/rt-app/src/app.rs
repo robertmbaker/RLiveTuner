@@ -342,7 +342,11 @@ impl RtApp {
             logger_setup: false,
             assist: Default::default(),
             rom_path_text: String::new(),
-            defs_path_text: default_defs_path(cfg.as_ref()).unwrap_or_default(),
+            defs_path_text: {
+                let path = default_defs_path(cfg.as_ref());
+                rt_core::flash_method::use_definitions(path.as_ref().map(Into::into));
+                path.unwrap_or_default()
+            },
             defs_dirty: false,
             editor_note: "open a ROM image (.hex/.bin) and its MeRp/RomRaider defs (a defs repo folder or a single XML)".into(),
             rom_compare: Default::default(),

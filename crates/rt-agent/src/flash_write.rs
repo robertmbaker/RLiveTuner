@@ -9,7 +9,8 @@
 //! - image path absolute + exactly the profile flash size;
 //! - caller must echo the image SHA-256, re-hashed from disk at
 //!   execution time (TOCTOU defence);
-//! - the A2TB quad-checksum rule must close over the image.
+//! - every checksum in the image must match (repaired in memory by default).
+//!   The worker then compares the boot code with the ECU before any erase.
 //!
 //! `dry_run` defaults to TRUE. The registry keeps these tools behind
 //! explicit user confirmation under every policy (never unattended).
@@ -21,11 +22,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rt_comms::ssm_can::denso_backup::BackupProfile;
-use rt_comms::ssm_can::denso_write::{
-    PHYSICAL_WRITE_BUDGET, WriteProgress, a2tb_fix_quad_checksum, a2tb_quad_checksum,
-    write_phase_name,
-};
+use rt_comms::ssm_can::denso_write::{PHYSICAL_WRITE_BUDGET, WriteProgress, write_phase_name};
 use rt_comms::worker::WorkerCommand;
+use rt_core::rom_identity::{checksum_errors, fix_checksums};
 use serde_json::{Value, json};
 
 use crate::args::{dry_run, flash_target};
@@ -150,40 +149,37 @@ fn run_write(
     // source file when repaired). fix_checksum=false restores the
     // hard refusal.
     let mut image = image;
-    let mut repair: Option<(u32, u32)> = None;
+    let mut repair: Option<(u32, u32, usize)> = None;
     let mut written_sha = image_sha.to_string();
-    match a2tb_quad_checksum(&image) {
-        None => return Err("image too small for the profile checksum rule".into()),
-        Some((true, _, _)) => {}
-        Some((false, stored, required)) => {
-            if !fix_checksum {
-                record_evidence(
-                    &evidence_dir,
-                    &json!({"gate":"checksum","ok":false,"image_sha256":image_sha,
-                    "checksum_stored":format!("{stored:08X}"),"checksum_required":format!("{required:08X}")}),
-                );
-                return Err(format!(
-                    "image quad checksum does not close: stored {stored:08X}, required {required:08X}; refusing to write (pass fix_checksum=true for in-memory correction)"
-                ));
-            }
-            if a2tb_fix_quad_checksum(&mut image).is_none() {
-                return Err(
-                    "internal: checksum repair reported no progress on a broken quad".into(),
-                );
-            }
-            written_sha = rt_core::sha256_hex(&image);
+    let errors = checksum_errors(&image).ok_or("this image has no Subaru SH7058 checksum table")?;
+    if let Some(first) = errors.first() {
+        let (stored, required) = (first.stored, first.required);
+        if !fix_checksum {
             record_evidence(
                 &evidence_dir,
-                &json!({"gate":"checksum","ok":true,"repaired":true,
-                "source_image_sha256":image_sha,"written_image_sha256":written_sha,
+                &json!({"gate":"checksum","ok":false,"image_sha256":image_sha,
                 "checksum_stored":format!("{stored:08X}"),"checksum_required":format!("{required:08X}")}),
             );
-            log::warn!(
-                "flash write: edited image quad checksum REPAIRED in memory \
-                 {stored:08X} -> {required:08X}; source {image_sha}, bytes written {written_sha}"
-            );
-            repair = Some((stored, required));
+            return Err(format!(
+                "{} image checksums are wrong, first at 0x{:X}: stored {stored:08X}, required {required:08X}; refusing to write (pass fix_checksum=true for in-memory correction)",
+                errors.len(),
+                first.store
+            ));
         }
+        fix_checksums(&mut image);
+        written_sha = rt_core::sha256_hex(&image);
+        record_evidence(
+            &evidence_dir,
+            &json!({"gate":"checksum","ok":true,"repaired":errors.len(),
+            "source_image_sha256":image_sha,"written_image_sha256":written_sha,
+            "checksum_stored":format!("{stored:08X}"),"checksum_required":format!("{required:08X}")}),
+        );
+        log::warn!(
+            "flash write: {} checksums of the edited image REPAIRED in memory, first \
+             {stored:08X} -> {required:08X}; source {image_sha}, bytes written {written_sha}",
+            errors.len()
+        );
+        repair = Some((stored, required, errors.len()));
     }
     let progress = Arc::new(WriteProgress::default());
     *s.denso_write_progress.lock().unwrap() = Some(progress.clone());
@@ -285,10 +281,11 @@ fn run_write(
         "dry_run": dry_run,
         "image_sha256": written_sha,
         "source_image_sha256": image_sha,
-        "checksum_repair": repair.map(|(stored, required)| json!({
+        "checksum_repair": repair.map(|(stored, required, count)| json!({
+            "count": count,
             "stored": format!("{stored:08X}"),
             "required": format!("{required:08X}"),
-            "note": "quad checksum repaired IN MEMORY before write; source file unchanged",
+            "note": "checksums repaired IN MEMORY before write; source file unchanged",
         })),
         "vbat_volts": report.vbat_volts,
         "changed_before": report.changed_before,

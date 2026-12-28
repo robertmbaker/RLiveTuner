@@ -44,6 +44,58 @@ pub fn flashed_checksum(image: &[u8]) -> Option<u32> {
         .map(|(_, _, required)| required)
 }
 
+/// One checksum of an image that does not match its contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChecksumError {
+    pub store: usize,
+    pub stored: u32,
+    pub required: u32,
+}
+
+/// Every checksum that does not match. The table at 0xFFB80 has 17 records:
+/// the first covers nearly the whole ROM, the others single calibration areas,
+/// and unused ones start and end at 0. `None` if the image has no such table.
+pub fn checksum_errors(image: &[u8]) -> Option<Vec<ChecksumError>> {
+    const RECORDS: usize = 17;
+    let table = A2TB_CHECKSUM_STORE - 8;
+    flashed_checksum(image)?;
+    let mut errors = Vec::new();
+    for at in (table..).step_by(12).take(RECORDS) {
+        let (start, last) = (word(image, at)? as usize, word(image, at + 4)? as usize);
+        if (start, last) == (0, 0) {
+            continue;
+        }
+        let end = last + 1;
+        if start >= end || end > table || start % 4 != 0 || end % 4 != 0 {
+            return None;
+        }
+        let sum = image[start..end]
+            .as_chunks()
+            .0
+            .iter()
+            .fold(0u32, |sum, b| sum.wrapping_add(u32::from_be_bytes(*b)));
+        let (stored, required) = (word(image, at + 8)?, A2TB_CHECKSUM_MAGIC.wrapping_sub(sum));
+        if stored != required {
+            errors.push(ChecksumError {
+                store: at + 8,
+                stored,
+                required,
+            });
+        }
+    }
+    Some(errors)
+}
+
+/// Correct all checksums and return what was wrong. No checksum covers
+/// another, so one pass is enough.
+pub fn fix_checksums(image: &mut [u8]) -> Option<Vec<ChecksumError>> {
+    let errors = checksum_errors(image)?;
+    for e in &errors {
+        image[e.store..e.store + 4].copy_from_slice(&e.required.to_be_bytes());
+    }
+    Some(errors)
+}
+
 /// What an ECU must hold to count as running a ROM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RomIdentity {
@@ -87,6 +139,51 @@ mod tests {
         image[0xFFB88..0xFFB8C].copy_from_slice(&1u32.to_be_bytes());
         assert_eq!(flashed_checksum(&image), Some(A2TB_CHECKSUM_MAGIC - 5));
         assert_eq!(flashed_checksum(&image[..0xFFB88]), None);
+    }
+
+    #[test]
+    fn an_edit_in_a_calibration_area_breaks_and_repairs_both_of_its_checksums() {
+        let mut image = vec![0u8; 0x10_0000];
+        for (at, start, last) in [
+            (0xFFB80, 0x2000u32, 0xF_FAF7u32),
+            (0xFFB8C, 0xB_C800, 0xB_CFFF),
+            (0xFFB98, 0xB_D000, 0xB_D7FF),
+        ] {
+            image[at..at + 4].copy_from_slice(&start.to_be_bytes());
+            image[at + 4..at + 8].copy_from_slice(&last.to_be_bytes());
+        }
+        assert_eq!(fix_checksums(&mut image).unwrap().len(), 3);
+        assert_eq!(checksum_errors(&image), Some(vec![]));
+        image[0xB_C900] ^= 1;
+        let stores: Vec<_> = checksum_errors(&image)
+            .unwrap()
+            .iter()
+            .map(|e| e.store)
+            .collect();
+        assert_eq!(stores, [0xFFB88, 0xFFB94]);
+        fix_checksums(&mut image).unwrap();
+        assert_eq!(checksum_errors(&image), Some(vec![]));
+        assert!(a2tb_quad_checksum(&image).unwrap().0);
+        // a range that cannot be right, and an image without the table
+        image[0xFFB90..0xFFB94].copy_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+        assert_eq!(checksum_errors(&image), None);
+        assert_eq!(checksum_errors(&vec![0; 0x10_0000]), None);
+    }
+
+    #[test]
+    #[ignore = "needs RLIVETUNER_TEST_ROMS, a folder of stock SH7058 images"]
+    fn stock_images_have_no_checksum_error() {
+        let dir = std::env::var_os("RLIVETUNER_TEST_ROMS").unwrap();
+        let mut count = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let image = std::fs::read(entry.unwrap().path()).unwrap();
+            if image.len() == 0x10_0000 {
+                assert_eq!(checksum_errors(&image), Some(vec![]));
+                count += 1;
+            }
+        }
+        assert!(count > 0);
+        println!("{count} images");
     }
 
     #[test]

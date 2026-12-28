@@ -1431,6 +1431,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ramtune_window_of_a_new_rom_comes_from_its_patch_and_the_ecu() {
+        // MerpMod's B7 handler (GPL), as in the A2UG002T build.
+        const CODE: &str = "\
+            2f862f962fa62fb62fc62fd62fe64f227ff0684de00538028b52e03c3806894fd5316683e4b7\
+            644cd035400b0009da2e69a4699c491860a4600c390c491860a4600c390c6da46ddc6cd37c01\
+            608370fc30c08b35d02839028b35d02839028932619331cc30128b2ed022290b60a429007901\
+            4c108bfad51de0f72500750125d075ffd11be0022101e4b7644ce602d01d400b0009e4b7644c\
+            d51be608d019400b0009e0b7600c2f02d1116011600d1f01e0001f021f03d015400b64f3a00a\
+            0009e513a0010009e522e4b7644ce602d010400b00097f104f266ef66df66cf66bf66af669f6";
+        const HOOK: u32 = 0x7B210;
+        let code: Vec<u8> = (0..CODE.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&CODE[i..i + 2], 16).unwrap())
+            .collect();
+        let window = |id: &str, handler: u32, code: &[u8], start: u32, end: u32| {
+            let mut sim = EcuSim::with_options(id, false, KEYMAT_A2TB000N_CAN, false);
+            sim.set_ramtune_fixture(b"A2UGAM16", HOOK, handler, start, end);
+            sim.set_fixture_bytes(handler, code);
+            let mut ecu = SsmCan::new(Box::new(MockCanPhy::new(sim)), Endpoint::Ecu);
+            ecu.ecu_init().unwrap();
+            ramtune_window(&mut ecu).map_err(|e| e.to_string())
+        };
+        let (id, handler) = ("4B52584207", 0xF_F9E0);
+        let good = (0xFF_A6E4, 0xFF_BF00);
+
+        let none = window("4B52584299", handler, &code, good.0, good.1);
+        assert!(none.unwrap_err().contains(".patch file"));
+
+        let hook = rt_core::rom_hooks::Hook {
+            address: HOOK,
+            stock: 0x7_AF10,
+        };
+        let hooks = rt_core::rom_hooks::RomHooks {
+            ecu_id: 0,
+            hooks: [("Dynamic RAM Tuning - B7 direct dispatch".into(), hook)].into(),
+        };
+        let path = rt_core::fsutil::app_dir().join("rom-hooks.json");
+        let store = BTreeMap::from([(id, hooks)]);
+        rt_core::fsutil::write_json_atomic(&path, &store).unwrap();
+
+        assert_eq!(window(id, handler, &code, good.0, good.1), Ok(good));
+        let stock = window(id, 0x7AF10, &code, good.0, good.1);
+        assert!(stock.unwrap_err().contains("not installed"));
+        let mut other = code.clone();
+        other[100] ^= 1;
+        let other = window(id, handler, &other, good.0, good.1);
+        assert!(other.unwrap_err().contains("another version"));
+        for (start, end) in [
+            (0xFF_A6E6, good.1),
+            (good.0, 0xFF_C004),
+            (0xFE_FF00, good.1),
+        ] {
+            let bad = window(id, handler, &code, start, end);
+            assert!(bad.unwrap_err().contains("not valid"));
+        }
+    }
+
     /// An ECU that does not answer until `awake` is set.
     struct SleepingEcu {
         ecu: MockCanPhy,

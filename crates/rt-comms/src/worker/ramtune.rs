@@ -77,6 +77,7 @@ pub(super) enum RtOp {
 pub(super) fn ramtune_window(client: &mut SsmCan) -> Result<(u32, u32)> {
     let cal = client.read_consecutive(0x2000, 8)?;
     let (dispatch, handler, expected) = match cal.as_slice() {
+        // These two are known without a patch file.
         b"A2TBAM16" => (
             0x93F4C,
             0xEFB00u32,
@@ -88,11 +89,7 @@ pub(super) fn ramtune_window(client: &mut SsmCan) -> Result<(u32, u32)> {
             // the original 908-byte window, then the enlarged one
             &[(0xFFB974, 0xFFBD00), (0xFFAEC4, 0xFFBF00)][..],
         ),
-        _ => {
-            return Err(Error::Other(
-                "unsupported MerpMod RAM-tune calibration ID".into(),
-            ));
-        }
+        _ => return learned_window(client),
     };
     if client.read_consecutive(dispatch, 4)? != handler.to_be_bytes() {
         return Err(Error::Other(
@@ -112,6 +109,51 @@ pub(super) fn ramtune_window(client: &mut SsmCan) -> Result<(u32, u32)> {
         ));
     }
     Ok(bounds)
+}
+
+const B7_HOOK: &str = "Dynamic RAM Tuning - B7 direct dispatch";
+/// The code of MerpMod's B7 handler, up to its constants. It is the same in
+/// all ROMs. Another version may keep the window somewhere else.
+const B7_CODE: (usize, &str) = (
+    0xE4,
+    "bc12bf09e06378fb052d45c164c3bf43fecee32dc08ec3945124f3359b2ce0c1",
+);
+
+/// For all other ROMs, a patch file tells where the ECU's B7 dispatch entry
+/// is. The window is only taken from a handler with the reviewed code.
+fn learned_window(client: &mut SsmCan) -> Result<(u32, u32)> {
+    let fail = |why: &str| Err(Error::Other(why.into()));
+    let hooks = match &client.ecu_id {
+        Some(id) => rt_core::rom_hooks::load(id)?,
+        None => None,
+    };
+    let Some(hook) = hooks.and_then(|h| h.hooks.get(B7_HOOK).copied()) else {
+        return fail(
+            "no patch file with RAM tuning for this ROM was used on this PC; choose its .patch file once in Patching",
+        );
+    };
+    let word = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap());
+    let handler = word(&client.read_consecutive(hook.address, 4)?);
+    if handler == hook.stock {
+        return fail("MerpMod RAM-tune B7 handler is not installed");
+    }
+    if !(0x2000..0xF_FF00).contains(&handler) || !handler.is_multiple_of(4) {
+        return fail("the B7 dispatch entry is not valid");
+    }
+    let (len, sha256) = B7_CODE;
+    if !rt_core::matches_sha256(&client.read_consecutive(handler, len)?, sha256) {
+        return fail("the ECU has another version of the B7 handler");
+    }
+    let pool = client.read_consecutive(handler + 0xF8, 8)?;
+    let (start, end) = (word(&pool[..4]), word(&pool[4..]));
+    let ram = 0xFF_0000..=0xFF_C000;
+    if !(ram.contains(&start) && ram.contains(&end) && start < end)
+        || !start.is_multiple_of(4)
+        || !end.is_multiple_of(4)
+    {
+        return fail("the RAM window in the B7 handler is not valid");
+    }
+    Ok((start, end))
 }
 
 /// Nothing probed yet, with the default window.

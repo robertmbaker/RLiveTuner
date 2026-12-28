@@ -111,7 +111,7 @@ fn execute(args: &[String], config: Option<&Value>, cwd: &Path) -> Outcome {
         ] => on_rom(command, &at(patch), &at(rom)),
         ["rommod", "hewbuild", patch, rom, config] => {
             let (package, files) = build::hewbuild(&at(patch), &at(rom), config, cwd, &settings)?;
-            Ok(report(&package.info, &files, &package.notes) + "\n\nBuild finished.")
+            Ok(report(&package.info, cwd, &files, &package.notes) + "\n\nBuild finished.")
         }
         [
             "rommod",
@@ -152,10 +152,14 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-fn report(info: &Mod, files: &[PathBuf], notes: &[String]) -> String {
+/// `folder` is where the patch file is, or where the build puts it.
+fn report(info: &Mod, folder: &Path, files: &[PathBuf], notes: &[String]) -> String {
     let mut text = info.summary();
     // For the patch catalog, when an ECU with this ROM is connected.
     if let Err(e) = rt_core::rom_hooks::learn(info) {
+        text.push_str(&format!("\nNote: {e}"));
+    }
+    if let Err(e) = rt_core::push_catalogs::learn(folder, &info.initial_cal_id) {
         text.push_str(&format!("\nNote: {e}"));
     }
     if info.experimental() {
@@ -194,7 +198,10 @@ fn on_rom(command: &str, patch: &Path, rom_path: &Path) -> Outcome {
             }
         },
     };
-    Ok(format!("{}\n\n{done}", report(&info, &[], &[])))
+    Ok(format!(
+        "{}\n\n{done}",
+        report(&info, patch.parent().unwrap_or(patch), &[], &[])
+    ))
 }
 
 fn unfinished(command: &str, mot: &Path, rom: &Path, cwd: &Path, settings: &Settings) -> Outcome {
@@ -213,7 +220,7 @@ fn unfinished(command: &str, mot: &Path, rom: &Path, cwd: &Path, settings: &Sett
         write(&path, &patch)?;
         files.push(path);
     }
-    Ok(report(&info, &files, &notes))
+    Ok(report(&info, cwd, &files, &notes))
 }
 
 fn target_files(files: &[PathBuf; 4], target: &ecumap::Target, force: bool) -> Outcome {

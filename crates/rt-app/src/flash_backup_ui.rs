@@ -23,9 +23,8 @@ impl Choice {
         }
         let mut compatible = CATALOG.iter().enumerate().filter_map(|(i, kernel)| {
             let profile = kernel.profile?;
-            (!profile.spec().writable
-                && profile.matches_target(status.denso_backup, &status.ecu_id))
-            .then_some(Self::Bundled(i))
+            (!profile.spec().writable && profile.matches_target(status.denso_backup))
+                .then_some(Self::Bundled(i))
         });
         let first = compatible.next()?;
         compatible.next().is_none().then_some(first)
@@ -103,7 +102,7 @@ impl FlashBackupPanel {
         (self.selection_error.is_none()
             && status.connected
             && !status.mock_flash_backup
-            && profile.matches_target(status.denso_backup, &status.ecu_id))
+            && profile.matches_target(status.denso_backup))
         .then_some(profile)
     }
 
@@ -121,7 +120,7 @@ impl FlashBackupPanel {
             let local = BackupProfile::Sh7058DensoCan1MiB;
             if status.connected
                 && !status.mock_flash_backup
-                && local.matches_target(status.denso_backup, &status.ecu_id)
+                && local.matches_target(status.denso_backup)
             {
                 self.select_kernel(Some(Choice::External));
                 if self.selection_error.is_none() {
@@ -140,7 +139,7 @@ impl FlashBackupPanel {
         }
         let matched = Choice::bundled_read(status);
         if matched.is_some() {
-            ui.label("Legacy GT bench profile (A2TB000N, A2UI001L) · SH7058 · ISO 15765 · 1 MiB");
+            ui.label("Legacy GT bench profile (A2TB000N, A2UI001L, A2UG002T) · SH7058 · ISO 15765 · 1 MiB");
         } else {
             ui.label("Browse only. Connect a recognized physical ECU and adapter to enable an operation.");
         }
@@ -199,7 +198,7 @@ impl FlashBackupPanel {
                         }
                         if matches(
                             Choice::External.label(),
-                            "2008 Legacy 2.5 GT Limited 52125A5007 2007 Legacy GT spec.B 4B12785207",
+                            "Legacy Liberty Forester Impreza WRX STI A2TB000N 52125A5007",
                         ) && ui
                             .selectable_value(
                                 &mut choice,
@@ -239,6 +238,12 @@ impl FlashBackupPanel {
             Some(Choice::External) => {
                 if self.selection_error.is_none() {
                     ui.label("Bench-tested local kernel verified. Read and write available on the matching ECU.");
+                    if matched.is_some() && !rt_core::flash_method::bench_tested(&status.ecu_id) {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            "Reading or writing this ECU type has not been tested with RLiveTuner. Read the ECU first, then do a dry run, and have another way to recover it.",
+                        );
+                    }
                 }
             }
             None => {
@@ -516,7 +521,7 @@ impl FlashBackupPanel {
             "Writes the whole image over CAN via the DensoCAN kernel (SPEC §14). \
              A backup is recommended for recovery. Real writes include full readback before restart.",
         );
-        self.write_verdict(ui);
+        self.write_verdict(ui, status.write_unfinished);
         ui.separator();
         if write_connection.is_none() {
             ui.label("Writing requires the matching ECU and verified local read/write kernel. Select it above to check the FastECU installation or set RLIVETUNER_KERNEL.");
@@ -565,7 +570,7 @@ impl FlashBackupPanel {
     /// short-circuit to "Not available" — the operator never got to
     /// see whether the operation succeeded (bench 2026-12-04). The
     /// verdict stays up until dismissed or replaced by the next run.
-    fn write_verdict(&mut self, ui: &mut egui::Ui) {
+    fn write_verdict(&mut self, ui: &mut egui::Ui, unfinished: bool) {
         let Some(result) = &self.write_result else {
             return;
         };
@@ -577,10 +582,12 @@ impl FlashBackupPanel {
                     ui.visuals().error_fg_color,
                     egui::RichText::new(error).strong(),
                 );
-                ui.label(
-                    "If the kernel is still resident, do NOT power-cycle: retry or \
-                     restore the fresh backup over the bus first.",
-                );
+                if unfinished {
+                    ui.label(
+                        "If the kernel is still resident, do NOT power-cycle: retry or \
+                         restore the fresh backup over the bus first.",
+                    );
+                }
             }
         }
         if ui.button("Dismiss").clicked() {
@@ -838,7 +845,8 @@ fn write_report(ui: &mut egui::Ui, report: &Value) {
         ui.colored_label(
             ui.visuals().warn_fg_color,
             format!(
-                "quad checksum auto-corrected in memory: {} -> {} (source file unchanged)",
+                "{} checksums corrected in memory, the first from {} to {} (source file unchanged)",
+                repair["count"],
                 repair["stored"].as_str().unwrap_or_default(),
                 repair["required"].as_str().unwrap_or_default(),
             ),
@@ -1064,6 +1072,7 @@ mod kernel_tests {
         assert!(!panel.physical_confirmed && !panel.write_confirmed);
         panel.select_kernel(Some(Choice::Bundled(0)));
         status.ecu_id = "52125A5008".into();
+        status.denso_backup = None;
         panel.sync_target(&status);
         assert!(panel.choice.is_none());
         panel.select_kernel(Some(Choice::Bundled(0)));
