@@ -274,11 +274,22 @@ fn loaded_log_graphs_and_strip_click_moves_window() {
     };
 
     app.start_log_load(path.clone());
-    let mut out = egui::FullOutput::default();
-    for _ in 0..6 {
-        out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
+    let mut frame = || {
+        let mut out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
         out.textures_delta.clear();
+        out
+    };
+    // The file is read on another thread, so wait for it, not for a number
+    // of frames.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while find_text(&frame(), "900 samples").is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    // let the layout settle around the loaded file
+    for _ in 0..5 {
+        frame();
+    }
+    let mut out = frame();
     assert!(
         find_text(&out, "900 samples").is_some(),
         "load note must report the row count"
