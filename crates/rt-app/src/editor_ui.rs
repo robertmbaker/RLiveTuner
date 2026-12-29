@@ -505,7 +505,6 @@ impl RtApp {
     }
 
     pub(super) fn editor_tab(&mut self, ui: &mut Ui) {
-        self.draw_rom_compare(ui.ctx());
         // background open_rom may have finished — drain before painting
         self.poll_rom_open();
         if self.editor_workflow(ui) {

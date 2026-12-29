@@ -82,7 +82,16 @@ fn editor_compares_open_baseline_and_renders_signed_heat_delta() {
         panic!("comparison window not rendered: {labels:?}");
     });
     out = click(run);
-    drop(click);
+    let until = Instant::now() + Duration::from_secs(3);
+    while find(&out, "1 cell").is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+        out = click(Pos2::ZERO);
+    }
+    // The Editor selection must not open a table by itself.
+    assert!(find(&out, "Select a table to see its data.").is_some());
+    assert!(find(&out, "+2.000").is_none());
+    let row = find(&out, "1 cell").expect("changed table in the list");
+    out = click(row);
     let until = Instant::now() + Duration::from_secs(3);
     while find(&out, "+2.000").is_none() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));

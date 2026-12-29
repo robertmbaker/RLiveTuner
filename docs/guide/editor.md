@@ -45,13 +45,17 @@ Log parameters that match the axis names and select **Trace**. The cursor follow
 
 ## Compare revisions or check a limited ECU region
 
-- **Editor → Compare ROM → ROM revisions / definitions** starts with the opened baseline and current edits. You can select files and their respective definitions or use **Vehicles → Tunes → Compare** for an archived pair. Leave the table blank for a summary. Use an exact name or **Use Editor selection** for the grid. Check the scale index, units, dimensions and changed axes before interpreting signed deltas.
+- **Editor → Compare ROM → ROM revisions / definitions** starts with the opened baseline and current edits. You can select files and their respective definitions or use **Vehicles → Tunes → Compare** for an archived pair. Choose **Compare revisions** to list the tables that differ, then select a table to see its data. **Filter tables** shortens the list. The comparison has its own window, which you can maximize or move to another monitor.
 
-  Here the edited copy increased each selected cell by two raw units. The grid shows **After − Before**. Check that the 12 highlighted cells match the original selection and that the surrounding cells show zero.
+  ![ROM comparison window listing 114 tables that differ, with the number of changed cells beside each. The right side says Select a table to see its data.](images/editor-compare-list.png)
 
-  ![ROM comparison showing twelve positive two-unit changes in a four-column by three-row rectangle.](images/editor-compare.png)
+  Check the scale index, units, dimensions and changed axes before interpreting signed deltas.
+
+  Here **Target Boost_** is selected. The grid shows **After − Before** in the units of the table. The second ROM asks for more boost in the 99 red cells. The cells that show zero are the same in both ROMs. Scroll sideways to see the remaining columns, or make the window wider.
+
+  ![Target Boost selected in the list, with its grid on the right. Rows 0 to 3 and columns 0 and 1 show zero, and the other cells show increases in shades of red.](images/editor-compare.png)
 - **Open ROM vs ECU flash** checks the calibration ID, then reads a named table with its addressable axes or a byte span of 1–4,096 bytes. Enter an offset in decimal or prefixed with `0x` and a decimal length. Choose **Read and compare flash**. A match covers only the selected bytes. It does not replace the full backup or verification after programming.
 
-  ![Byte span selected at offset 0x2000 with length 8 and Read and compare flash disabled while disconnected.](images/editor-span.png)
+  ![Byte span selected at offset 0x2000 with length 8, and Read and compare flash available because an ECU is connected.](images/editor-span.png)
 
 Results are snapshots. Repeat a comparison after editing or reconnecting. For compatible firmware, edits in ECU RAM view affect the controller. Read [the live table controls](tuning.md#load-and-run-a-live-table) before editing with an ECU connected.

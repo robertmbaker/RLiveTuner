@@ -803,6 +803,7 @@ impl RtApp {
         }
 
         self.map_windows(ui);
+        self.draw_rom_compare(ui.ctx());
     }
 
     /// Follow the link: re-match the open ROM whenever a new ECU connects.

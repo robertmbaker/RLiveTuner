@@ -1,6 +1,7 @@
 //! The Editor comparison window uses the same tools as the copilot/MCP.
 use super::map_grid_ui::heat_text;
 use super::{RtApp, Session, theme};
+use crate::window_placement::{Placement, available_inner, initial_position};
 use crossbeam_channel::{Receiver, unbounded};
 use egui::{Color32, Context, RichText, Ui};
 use rt_core::tunestore::TuneRev;
@@ -74,18 +75,32 @@ pub(super) struct ComparePanel {
     byte_range: bool,
     before: Source,
     after: Source,
+    /// Table and scale for the ECU flash check.
     table: String,
     scale: usize,
     offset: String,
     length: String,
+    /// Revision sources of the last comparison. Picking a table reuses them,
+    /// even if the form has been edited since.
+    request: Value,
+    /// Table picked from the revision results, and the scale to show it in.
+    picked: Option<String>,
+    picked_scale: usize,
+    filter: String,
     rx: Option<Receiver<Result<Value, String>>>,
-    output: Option<Result<Value, String>>,
+    output: Option<Value>,
+    error: Option<String>,
+    /// None until the window has been given its first size and position.
+    placement: Option<Placement>,
+    focus: bool,
 }
 
 impl ComparePanel {
     pub(super) fn open_archived(&mut self, vid: &str, a: &TuneRev, b: &TuneRev) {
         *self = Self {
             open: true,
+            focus: self.open,
+            placement: self.placement.take(),
             before: Source {
                 archive: Some((vid.into(), a.id.clone(), a.label.clone())),
                 ..Default::default()
@@ -111,7 +126,14 @@ impl ComparePanel {
                 Err("comparison worker exited without a result".into())
             }
         };
-        self.output = Some(result);
+        match result {
+            Ok(v) => {
+                self.output = Some(v);
+                self.error = None;
+            }
+            // A failed table load keeps the list, so another can be picked.
+            Err(e) => self.error = Some(e),
+        }
         self.rx = None;
     }
 
@@ -123,10 +145,14 @@ impl ComparePanel {
         have_rom: bool,
         connected: bool,
     ) -> bool {
+        let mode = self.ecu;
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.ecu, false, "ROM revisions / definitions");
             ui.selectable_value(&mut self.ecu, true, "Open ROM vs ECU flash");
         });
+        if self.ecu != mode {
+            self.clear_result();
+        }
         if self.ecu {
             ui.label(
                 "Read-only A8 check of the chosen span, not a flash operation. A match does not \
@@ -160,16 +186,12 @@ impl ComparePanel {
             self.after
                 .draw(ui, "After", "Current open ROM (including edits)");
         }
-        if !self.ecu || !self.byte_range {
+        if self.ecu && !self.byte_range {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Exact table name");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.table)
-                        .hint_text(if self.ecu {
-                            "Required"
-                        } else {
-                            "Blank = summary only"
-                        })
+                        .hint_text("Required")
                         .desired_width(260.0),
                 );
                 if ui
@@ -199,10 +221,18 @@ impl ComparePanel {
         ui.add_enabled(enabled, egui::Button::new(label)).clicked()
     }
 
+    fn clear_result(&mut self) {
+        self.rx = None;
+        self.output = None;
+        self.error = None;
+        self.picked = None;
+    }
+
     fn start(&mut self, session: Arc<Session>, ctx: &Context, defs: &str) {
-        let table = self.table.trim();
-        let mut args = json!({"scale_idx":self.scale});
+        self.clear_result();
+        let mut args = json!({});
         let tool = if self.ecu {
+            args["scale_idx"] = json!(self.scale);
             if self.byte_range {
                 let offset = self.offset.trim();
                 let offset = match offset
@@ -218,15 +248,15 @@ impl ComparePanel {
                         args["length"] = json!(length);
                     }
                     _ => {
-                        self.output = Some(Err(
+                        self.error = Some(
                             "Enter a decimal or 0x-prefixed file offset and a decimal byte length."
                                 .into(),
-                        ));
+                        );
                         return;
                     }
                 }
             } else {
-                args["table"] = json!(table);
+                args["table"] = json!(self.table.trim());
             }
             "compare_rom_to_ecu_flash"
         } else {
@@ -236,14 +266,24 @@ impl ComparePanel {
             if let Some(after) = self.after.args(defs) {
                 args["after"] = after;
             }
-            if !table.is_empty() {
-                args["table"] = json!(table);
-            }
+            self.request = args.clone();
             "compare_rom_revisions"
         };
+        self.call(session, ctx, tool, args);
+    }
+
+    /// Load the picked table's cells.
+    fn load_picked(&mut self, session: Arc<Session>, ctx: &Context) {
+        let mut args = self.request.clone();
+        args["table"] = json!(self.picked);
+        args["scale_idx"] = json!(self.picked_scale);
+        self.error = None;
+        self.call(session, ctx, "compare_rom_revisions", args);
+    }
+
+    fn call(&mut self, session: Arc<Session>, ctx: &Context, tool: &'static str, args: Value) {
         let (tx, rx) = unbounded();
         let ctx = ctx.clone();
-        self.output = None;
         self.rx = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(rt_agent::registry::call(&session, tool, &args, "ui"));
@@ -266,6 +306,7 @@ impl RtApp {
 
     pub(super) fn open_rom_compare(&mut self) {
         if self.rom_compare.open {
+            self.rom_compare.focus = true;
             return;
         }
         if let Some((table, scale)) = self.selected_comparison_table() {
@@ -282,133 +323,243 @@ impl RtApp {
         let selection = self.selected_comparison_table();
         let connected = self.session.worker.status.load().connected;
         let have_rom = self.session.rom.lock().unwrap().is_some();
+        let session = &self.session;
+        let defs = &self.defs_path_text;
         let p = &mut self.rom_compare;
         p.poll();
-        let mut open = p.open;
-        egui::Window::new("ROM comparison")
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .open(&mut open)
-            .default_width(730.0)
-            .vscroll(true)
-            .show(ctx, |ui| {
-                let busy = p.rx.is_some();
-                let run = ui
-                    .add_enabled_ui(!busy, |ui| {
-                        p.form(ui, selection.as_ref(), have_rom, connected)
-                    })
-                    .inner;
-                if busy {
-                    ui.spinner();
-                    ui.label("Comparing…");
-                }
-                if run {
-                    p.start(self.session.clone(), ctx, &self.defs_path_text);
-                }
-                let Some(output) = &p.output else {
-                    return;
-                };
-                ui.separator();
-                let table = match output {
-                    Err(e) => {
-                        ui.colored_label(theme::BAD, e);
-                        None
-                    }
-                    Ok(v) if v["bytes_compared"].is_number() => {
-                        flash_result(ui, v);
-                        None
-                    }
-                    Ok(v) => revision_result(ui, v),
-                };
-                if let Some(table) = table
-                    && !busy
-                {
-                    p.table = table;
-                    p.ecu = false;
-                    p.start(self.session.clone(), ctx, &self.defs_path_text);
-                }
-            });
-        p.open = open;
+
+        // A native window, so it can be maximized, moved to another monitor
+        // and made larger than the main window.
+        let id = egui::ViewportId::from_hash_of("rom-compare");
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("ROM comparison — RLiveTuner")
+            .with_min_inner_size([640.0, 420.0]);
+        // Only seed geometry when opening. Windows owns it from then on.
+        if p.placement.is_none() {
+            let size = egui::vec2(1180.0, 820.0)
+                .min(available_inner(ctx) - egui::vec2(30.0, 20.0))
+                .max(egui::vec2(640.0, 420.0));
+            builder = builder.with_inner_size(size);
+            if let Some(pos) = initial_position(ctx, size) {
+                builder = builder.with_position(pos);
+            }
+        }
+        if std::mem::take(&mut p.focus) {
+            ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+        }
+        let mut closed = false;
+        ctx.show_viewport_immediate(id, builder, |ui, class| {
+            let placement = p.placement.get_or_insert_default();
+            if class == egui::ViewportClass::Immediate {
+                placement.on_open(ui);
+            }
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::BG).inner_margin(10.0))
+                .show(ui, |ui| {
+                    p.contents(ui, session, defs, selection.as_ref(), have_rom, connected);
+                });
+            closed |= ui.input(|i| i.viewport().close_requested());
+        });
+        if closed {
+            p.open = false;
+            p.placement = None;
+        }
     }
 }
 
-fn revision_result(ui: &mut Ui, v: &Value) -> Option<String> {
-    for (role, key) in [("Before", "before"), ("After", "after")] {
-        let src = &v[key];
-        ui.label(format!(
-            "{role}: {} · {}",
-            text(&src["label"]),
-            text(&src["xmlid"])
-        ));
-    }
-    if !v["detail"].is_null() {
-        ui.strong(text(&v["detail"]["table"]));
-        if v["detail"]["definition_changed"] == true {
-            for (label, key) in [
-                ("Before def", "before_definition"),
-                ("After def", "after_definition"),
-            ] {
-                let d = &v["detail"][key];
-                if !d.is_null() {
-                    ui.label(format!(
-                        "{label}: {}×{} · {} · {} · {} · offset {}",
-                        number(&d["width"]),
-                        number(&d["height"]),
-                        text(&d["storage"]),
-                        text(&d["units"]),
-                        text(&d["formula"]),
-                        d["offset"]
-                            .as_u64()
-                            .map_or("–".into(), |n| format!("{n:#x}"))
-                    ));
+impl ComparePanel {
+    fn contents(
+        &mut self,
+        ui: &mut Ui,
+        session: &Arc<Session>,
+        defs: &str,
+        selection: Option<&(String, usize)>,
+        have_rom: bool,
+        connected: bool,
+    ) {
+        egui::Panel::top("rom_compare_form").show(ui, |ui| {
+            // Loading a picked table leaves the form usable.
+            let busy = self.rx.is_some() && self.picked.is_none();
+            let run = ui
+                .add_enabled_ui(!busy, |ui| self.form(ui, selection, have_rom, connected))
+                .inner;
+            if run {
+                self.start(session.clone(), ui.ctx(), defs);
+            }
+            if !self.ecu
+                && let Some(v) = &self.output
+            {
+                for (role, key) in [("Before", "before"), ("After", "after")] {
+                    let src = &v[key];
+                    let line = format!("{role}: {} · {}", text(&src["label"]), text(&src["xmlid"]));
+                    ui.add(egui::Label::new(RichText::new(line).weak()).truncate());
                 }
             }
+            ui.add_space(4.0);
+        });
+        if self.output.is_none() {
+            egui::CentralPanel::default().show(ui, |ui| {
+                if self.rx.is_some() {
+                    ui.spinner();
+                    ui.label("Comparing…");
+                } else if let Some(e) = &self.error {
+                    ui.colored_label(theme::BAD, e);
+                }
+            });
+        } else if self.ecu {
+            egui::CentralPanel::default().show(ui, |ui| {
+                if let Some(v) = &self.output {
+                    flash_result(ui, v);
+                }
+            });
+        } else {
+            let mut load = egui::Panel::left("rom_compare_tables")
+                .default_size(360.0)
+                .size_range(200.0..=700.0)
+                .show(ui, |ui| self.table_list(ui))
+                .inner;
+            egui::CentralPanel::default().show(ui, |ui| load |= self.table_detail(ui));
+            if load {
+                self.load_picked(session.clone(), ui.ctx());
+            }
         }
-        heat_grid(ui, &v["detail"], "After − before");
     }
-    let mut pick = None;
-    if let Some(tables) = v["tables"].as_array() {
+
+    /// The tables that differ. True when one was picked.
+    fn table_list(&mut self, ui: &mut Ui) -> bool {
+        let Some(tables) = self.output.as_ref().and_then(|v| v["tables"].as_array()) else {
+            return false;
+        };
         if tables.is_empty() {
             ui.label("No table or definition differences found.");
+            return false;
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut self.filter)
+                .hint_text("Filter tables")
+                .desired_width(f32::INFINITY),
+        );
+        let filter = self.filter.trim().to_lowercase();
+        let shown: Vec<&Value> = tables
+            .iter()
+            .filter(|t| text(&t["name"]).to_lowercase().contains(&filter))
+            .collect();
+        ui.weak(if shown.len() == tables.len() {
+            format!("{} tables differ", tables.len())
         } else {
-            ui.strong("Table summary — click a table for the full grid");
-            egui::ScrollArea::vertical()
-                .id_salt("revision-table-summary")
-                .max_height(170.0)
-                .show(ui, |ui| {
-                    for t in tables {
-                        let name = text(&t["name"]);
-                        let status = if let Some(n) = t["changed_cells"].as_u64() {
-                            format!("{n} changed cells")
-                        } else {
-                            text(&t["status"]).replace('_', " ")
-                        };
-                        let def = if t["definition_changed"] == true {
-                            " · definition"
-                        } else {
-                            ""
-                        };
-                        let axes = if t["axes_changed"] == true {
-                            " · axes"
-                        } else {
-                            ""
-                        };
-                        let raw = if t["raw_changed"] == true {
-                            " · bytes"
-                        } else {
-                            ""
-                        };
-                        if ui
-                            .button(format!("{name} — {status}{def}{axes}{raw}"))
-                            .clicked()
-                        {
-                            pick = Some(name.to_owned());
-                        }
+            format!("{} of {} tables that differ", shown.len(), tables.len())
+        });
+        let mut pick = None;
+        let row = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical()
+            .id_salt("rom_compare_table_rows")
+            .auto_shrink(false)
+            .show_rows(ui, row, shown.len(), |ui, rows| {
+                for t in &shown[rows] {
+                    let name = text(&t["name"]);
+                    let changes = changes(t);
+                    let button =
+                        egui::Button::selectable(self.picked.as_deref() == Some(name), name)
+                            .right_text(RichText::new(&changes).weak())
+                            .truncate()
+                            .min_size(egui::vec2(ui.available_width(), row));
+                    if ui
+                        .add(button)
+                        .on_hover_text(format!("{name}\n{changes}"))
+                        .clicked()
+                    {
+                        pick = Some(name.to_owned());
                     }
-                });
+                }
+            });
+        let picked = pick.is_some();
+        if picked {
+            self.picked = pick;
+            self.picked_scale = 0;
+        }
+        picked
+    }
+
+    /// The picked table's cells. True when they must be loaded again.
+    fn table_detail(&mut self, ui: &mut Ui) -> bool {
+        let Some(name) = &self.picked else {
+            if self.output.as_ref().is_some_and(|v| v["table_count"] != 0) {
+                ui.weak("Select a table to see its data.");
+            }
+            return false;
+        };
+        let mut reload = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(name);
+            ui.label("Scale index");
+            reload = ui
+                .add(
+                    egui::DragValue::new(&mut self.picked_scale)
+                        .range(0..=99)
+                        .speed(0.1),
+                )
+                .changed();
+        });
+        let detail = self.output.as_ref().map(|v| &v["detail"]);
+        if let Some(e) = &self.error {
+            ui.colored_label(theme::BAD, e);
+        } else if let Some(d) = detail.filter(|d| d["table"] == name.as_str()) {
+            definition_changes(ui, d);
+            heat_grid(ui, d, name, "After − before");
+        } else {
+            ui.spinner();
+        }
+        reload
+    }
+}
+
+/// What differs in one table of the revision summary.
+fn changes(t: &Value) -> String {
+    let mut parts = Vec::new();
+    match t["changed_cells"].as_u64() {
+        Some(0) => {}
+        Some(1) => parts.push("1 cell".to_owned()),
+        Some(n) => parts.push(format!("{n} cells")),
+        None => parts.push(text(&t["status"]).replace('_', " ")),
+    }
+    for (key, label) in [
+        ("axes_changed", "axes"),
+        ("definition_changed", "definition"),
+    ] {
+        if t[key] == true {
+            parts.push(label.to_owned());
         }
     }
-    pick
+    if parts.is_empty() {
+        parts.push("bytes".to_owned());
+    }
+    parts.join(" · ")
+}
+
+fn definition_changes(ui: &mut Ui, detail: &Value) {
+    if detail["definition_changed"] != true {
+        return;
+    }
+    for (label, key) in [
+        ("Before def", "before_definition"),
+        ("After def", "after_definition"),
+    ] {
+        let d = &detail[key];
+        if !d.is_null() {
+            ui.label(format!(
+                "{label}: {}×{} · {} · {} · {} · offset {}",
+                number(&d["width"]),
+                number(&d["height"]),
+                text(&d["storage"]),
+                text(&d["units"]),
+                text(&d["formula"]),
+                d["offset"]
+                    .as_u64()
+                    .map_or("–".into(), |n| format!("{n:#x}"))
+            ));
+        }
+    }
 }
 
 fn flash_result(ui: &mut Ui, v: &Value) {
@@ -439,10 +590,6 @@ fn flash_result(ui: &mut Ui, v: &Value) {
             ));
         }
     }
-    if !v["detail"].is_null() {
-        ui.strong(text(&v["table"]));
-        heat_grid(ui, &v["detail"], "ECU flash − open ROM");
-    }
     if different > 0 {
         ui.collapsing(
             if v["sample_truncated"] == true {
@@ -451,18 +598,30 @@ fn flash_result(ui: &mut Ui, v: &Value) {
                 "Byte differences"
             },
             |ui| {
-                if let Some(items) = v["mismatches"].as_array() {
-                    for b in items {
-                        ui.monospace(format!(
-                            "{:#08x}: {:02X} ROM → {:02X} ECU",
-                            number(&b["address"]),
-                            number(&b["rom"]),
-                            number(&b["ecu"])
-                        ));
-                    }
-                }
+                let Some(items) = v["mismatches"].as_array() else {
+                    return;
+                };
+                // Leave room for the table grid below.
+                let share = if v["detail"].is_null() { 1.0 } else { 0.4 };
+                egui::ScrollArea::vertical()
+                    .id_salt("rom_compare_bytes")
+                    .max_height(ui.available_height() * share)
+                    .show(ui, |ui| {
+                        for b in items {
+                            ui.monospace(format!(
+                                "{:#08x}: {:02X} ROM → {:02X} ECU",
+                                number(&b["address"]),
+                                number(&b["rom"]),
+                                number(&b["ecu"])
+                            ));
+                        }
+                    });
             },
         );
+    }
+    if !v["detail"].is_null() {
+        ui.strong(text(&v["table"]));
+        heat_grid(ui, &v["detail"], text(&v["table"]), "ECU flash − open ROM");
     }
 }
 
@@ -473,7 +632,7 @@ fn number(value: &Value) -> u64 {
     value.as_u64().unwrap_or(0)
 }
 
-fn heat_grid(ui: &mut Ui, d: &Value, label: &str) {
+fn heat_grid(ui: &mut Ui, d: &Value, table: &str, label: &str) {
     let Some(cells) = d["cells"].as_array() else {
         ui.label(text(&d["status"]).replace('_', " "));
         return;
@@ -505,10 +664,10 @@ fn heat_grid(ui: &mut Ui, d: &Value, label: &str) {
     let max = d["max_abs_delta"].as_f64().unwrap_or(0.0);
     let width = (number(&d["width"]) as usize).max(1);
     egui::ScrollArea::both()
-        .id_salt(label)
-        .max_height(310.0)
+        .id_salt((label, table))
+        .auto_shrink(false)
         .show(ui, |ui| {
-            egui::Grid::new((label, "grid"))
+            egui::Grid::new((label, table, "grid"))
                 .min_col_width(63.0)
                 .show(ui, |ui| {
                     ui.weak("Y / X");
