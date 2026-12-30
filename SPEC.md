@@ -326,7 +326,8 @@ Faithful port of `MockSSMECUCan` + `MockCANDevice` (raw ISO-TP frames):
 The comms worker selects the RAM window from the running image, not the open
 ECUFlash definition or the SSM logger ID. It uses A8 to verify the calibration
 ID, B7 dispatch pointer and the writer's two linked window bounds. Supported
-profiles are A2TBAM16 `[0xFFB124, 0xFFBF90)` and A2UIAM16
+profiles are A2TBAM16 `[0xFFB124, 0xFFBF90)` or, in newer builds,
+`[0xFFB124, 0xFFBF00)`, and A2UIAM16
 `[0xFFB974, 0xFFBD00)` or, in newer builds, `[0xFFAEC4, 0xFFBF00)`. For any
 other ROM, the B7 dispatch entry comes from the hooks of a patch file used on
 this PC, and the window from the handler, whose code must have the reviewed

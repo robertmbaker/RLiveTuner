@@ -81,7 +81,11 @@ pub(super) fn ramtune_window(client: &mut SsmCan) -> Result<(u32, u32)> {
         b"A2TBAM16" => (
             0x93F4C,
             0xEFB00u32,
-            &[(DEFAULT_START_ADDR, DEFAULT_END_ADDR)][..],
+            // the original window, then the one that ends below the boot code's stack
+            &[
+                (DEFAULT_START_ADDR, DEFAULT_END_ADDR),
+                (DEFAULT_START_ADDR, 0xFFBF00),
+            ][..],
         ),
         b"A2UIAM16" => (
             0x8F6BC,
@@ -404,7 +408,7 @@ fn ramtune_push(client: &mut SsmCan, l: &mut MerpModLiveTune) -> Result<usize> {
     let cell = std::cell::RefCell::new(&mut *client);
     let mut write =
         |addr: u32, data: &[u8]| -> Result<()> { write_ram(&mut cell.borrow_mut(), addr, data) };
-    // The preceding profile check uniquely identifies this window as A2TBAM16.
+    // This is the original A2TBAM16 window. Newer builds use the per-write readback.
     // 64 saves an A8 on a 64-byte sparse edit without needing the full
     // 68-byte response capacity. Other firmware keeps per-write readback.
     let mut read = |addr: u32, len: usize| -> Result<Vec<u8>> {

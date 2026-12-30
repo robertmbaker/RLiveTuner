@@ -1339,11 +1339,16 @@ mod tests {
             (b"A2UIAM16", 0xFF9E0, (OLD.0, LARGE.1), false),
             (b"A2UIAM16", 0x8F3BC, OLD, false),
             (b"A2UI001L", 0x8F3BC, OLD, false),
+            (b"A2TBAM16", 0xEFB00, (0xFFB124, 0xFFBF90), true),
+            (b"A2TBAM16", 0xEFB00, (0xFFB124, 0xFFBF00), true),
+            (b"A2TBAM16", 0xEFB00, (0xFFB124, 0xFFBE00), false),
+            (b"A2TBAM16", 0x93C24, (0xFFB124, 0xFFBF00), false),
         ] {
+            let dispatch = if cal == b"A2TBAM16" { 0x93F4C } else { 0x8F6BC };
             let bounds = if supported { window } else { (0, 0) };
             // Intentionally keep the familiar A2TB ECU ID; it is not a cal ID.
             let mut ecu = EcuSim::with_options("52125A5007", false, KEYMAT_A2TB000N_CAN, false);
-            ecu.set_ramtune_fixture(cal, 0x8F6BC, hook, window.0, window.1);
+            ecu.set_ramtune_fixture(cal, dispatch, hook, window.0, window.1);
             let mut ecu = SsmCan::new(Box::new(MockCanPhy::new(ecu)), Endpoint::Ecu);
             ecu.ecu_init().unwrap();
             let mut client = Some(ecu);
