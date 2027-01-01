@@ -33,9 +33,11 @@ Remove-Item Env:RLIVETUNER_OPENPORT_PORT
 
 ## ROM work
 
-**File not found.** Check both the ROM and **Defs** paths before investigating calibration IDs. In this example, `missing.xml` could not be opened. Browse to the correct file or folder and choose **Open ROM** again.
+**File not found.** If the path fields are hidden, click the ROM filename or **Definitions…** in the Editor toolbar. Check both the ROM and **Defs** paths before investigating calibration IDs. In this example, `missing.xml` could not be opened. Browse to the correct file or folder and choose **Open ROM** again.
 
 ![Editor showing a missing definitions path and Windows error 2.](images/troubleshooting-path.png)
+
+**A table is missing.** Choose **All categories**, then **Clear filters**. If the table appears only with **Show tables not in this ROM** checked, verify the ROM and definitions before editing. See [Find a table](editor.md#find-a-table).
 
 **No definitions match.** Confirm the calibration ID and the complete XML inheritance chain. The vehicle's ECU ID is different from the ROM's internal calibration ID. Never change an ID to force a match. A saved read remains usable after you locate matching definitions.
 

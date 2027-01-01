@@ -1,6 +1,6 @@
 # MerpMod capability evidence
 
-Connect, then expand **Editor → ECU patch catalog & RAM window → Patch capability evidence**. The read-only `ecu_patch_catalog` tool uses the same cached results. Reconnect to refresh. The standard mock is not evidence of installed patches.
+Connect and open **Editor**. In the **ECU RAM** sidebar, hover over a row under **Patch capability evidence** to read the details. On narrow windows, expand **ECU RAM & patch evidence** above the table list. The read-only `ecu_patch_catalog` tool uses the same cached results. Reconnect to refresh. The standard mock is not evidence of installed patches.
 
 RLiveTuner checks four features by reading the ROM in the connected ECU: flex fuel, SI-Drive map selection, speed density and RAM persistence. It never writes or unlocks for this, and it does not repeat the check while connected. Evidence belongs to a connection epoch and is discarded after kernel operations. RAM tuning and Push v2 have separate checks.
 

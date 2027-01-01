@@ -4,15 +4,33 @@
 
 ## Open a baseline
 
-To start from the connected ECU, follow [the backup workflow](tuning.md). To work offline, choose **Editor**, browse to a ROM, select a matching definitions XML or folder under **Defs** and click **Open ROM**. RLiveTuner remembers the selected definitions XML or folder across restarts. Use **Browse…** or **Browse folder…** to change it. The file chooser accepts `.bin`, `.hex`, `.smw` and `.sgen`. The loader recognizes raw images and Intel HEX data. A filename extension alone cannot establish compatibility.
+To start from the connected ECU, follow the [backup workflow](tuning.md). To work offline, open **Editor** and follow these steps.
 
-Check the matched calibration ID, table count and editable count. If definitions inherit a base, select a folder containing the complete chain. Use the filter to find a table. **Show tables not in this ROM** helps identify definition entries missing a usable address. Do not assume that an entry visible in the list is editable.
+1. Beside **ROM**, choose **Browse…** and select a working copy of your baseline. The chooser accepts `.bin`, `.hex`, `.smw` and `.sgen`. The loader recognizes raw images and Intel HEX data. A filename extension alone cannot establish compatibility.
+2. Beside **Defs**, choose **Browse…** for a definitions XML or **Browse folder…** for a folder. If the definition inherits a base, select a folder containing the complete chain. RLiveTuner remembers this selection across restarts.
+3. Choose **Open ROM**. Check the matched calibration ID and editable table count below the toolbar. The path fields fold away. Click the filename or **Definitions…** to reveal them again, switch files or choose **Close**.
 
-![Editor matching baseline.bin to demo.xml with one editable table found by filtering for fuel.](images/editor-open.png)
+The example below uses a synthetic ROM with the file controls expanded. You can browse and edit the ROM while **ECU RAM** says **No ECU connected**.
+
+![Editor with baseline.bin and demo.xml open, categories on the left, eight tables in the center and ECU RAM on the right.](images/editor-open.png)
+
+## Find a table
+
+Select a group under **Categories**. The center pane shows only that group's tables, already expanded. Choose **All categories** to browse the whole ROM. In a narrow window, use the category dropdown above the table list.
+
+![Fuel selected on the left. The center lists Demo fuel table, Fuel compensation and Open loop fuel target.](images/editor-category.png)
+
+- **Filter tables…** searches table and category names within the selection. **Clear filters** resets the search and status filter while keeping the category. To search the whole ROM, select **All categories** first.
+- **All tables**, **In RAM**, **Pending** and **Edited** count tables in the selected category before the text search. **In RAM** includes allocated tables even when the ECU still runs the ROM copy. **Pending** covers staged RAM operations. **Edited** tracks changes to the open ROM.
+- **Show tables not in this ROM** includes definition entries without a usable address. Rows marked **Undefined** cannot be opened for editing.
 
 ## Edit and inspect a map
 
 Select a table to open its own resizable window. You can keep several maps visible while changing tabs. Check the address, dimensions, engineering units and selected scaling. Blue through yellow to red represents relative cell magnitude, not a safety assessment.
+
+For a 1×1 switch, choose the value from the dropdown. **Revert table** restores the original setting. **ROM only** means the switch cannot run from ECU RAM.
+
+![Demo switch in its separate 1×1 window with ROM only, Revert table and Enabled selected.](images/editor-switch.png)
 
 For tables with at least two rows and two columns, choose **3D Surface** to inspect the surface. Height and color use the current scaling and ROM or staged RAM values. Rows and columns are evenly spaced even when breakpoints vary. Drag to rotate, scroll to zoom and hover over a point to read its breakpoints and value. **Reset view** restores the camera. Choose **Grid** to edit or trace.
 

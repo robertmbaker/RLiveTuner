@@ -51,13 +51,15 @@ The read screen shows under **Flash kernel** what RLiveTuner detected and the ke
 
 For the FastECU file the app checks `RLIVETUNER_KERNEL` when set. Otherwise it looks under `%LOCALAPPDATA%\FastECU\0.1.0-beta.5\kernels\ssmk_can_tp_sh7058.bin`. An invalid override prevents writing. The newer bundled image has the same filename and version text but different bytes. See [kernel provenance and checksums](../../crates/rt-comms/kernels/PROVENANCE.md).
 
+![Flash kernel showing the bundled SH7058 CAN kernel and the warning that it can only read.](images/tuning-bundled.png)
+
 ## 2. Read and reconnect
 
 1. Stop logging and preserve any live RAM edits. A full read loads code into RAM and suspends the ECU application.
 2. Check the timestamped filename in the open vehicle’s `roms` folder. With no vehicle open the default is `unfiled/roms` under the Manager root. A conflicting ECU ID or VIN stops filing. To export an extra copy, choose **Choose destination** and enter a new absolute path ending in `.ecu-flash.bin`. With a vehicle open, RLiveTuner keeps a copy in its ROM folder too. Use an existing local directory that supports hard links. RLiveTuner refuses to overwrite an existing file.
 3. Confirm the precautions only when they are true. The unchecked box below keeps **Read full ECU flash** disabled. Once ready, check the box, start the read and maintain power until the result appears.
 
-![Read ECU into Editor with a timestamped backup destination and the unchecked confirmation. The wording in the app has changed since.](images/tuning-read.png)
+![Full ECU backup with a timestamped destination, an unchecked confirmation and Read full ECU flash disabled.](images/tuning-read.png)
 
 After a successful read, retain the file and its SHA-256 digest. The Editor opens the backup if definitions are configured and no edits would be replaced. Otherwise preserve any open edits, select matching definitions and choose **Open ROM**. **Read ECU and save** on **Vehicles → Tunes** also lists the backup under the vehicle.
 
@@ -69,9 +71,9 @@ After a successful read, retain the file and its SHA-256 digest. The Editor open
 
 ### Standard reflash
 
-When the calibration matches but the live window is unsupported, the Editor shows **Standard reflash**. [Edit the ROM](editor.md), stop logging and choose **Prepare ROM for write**. Changes remain in the file or editor until a successful flash. Continue to [Review and write](#4-review-and-write).
+When the calibration matches but the live window is unsupported, look for **Standard reflash** at the bottom of the **ECU RAM** sidebar. In a narrow window, expand **ECU RAM & patch evidence** above the table list. [Edit the ROM](editor.md), stop logging and choose **Prepare ROM for write**. Changes remain in the file or editor until a successful flash. Continue to [Review and write](#4-review-and-write).
 
-![Standard reflash toolbar with Prepare ROM for write.](images/tuning-standard.png)
+![Standard reflash panel with Prepare ROM for write.](images/tuning-standard.png)
 
 ### Live tuning
 
@@ -79,7 +81,7 @@ For experimental monitored MAF and VE trials, read the [Tune Assist limits and r
 
 **Live tuning** requires compatible modified MerpMod firmware and a verified RAM window. The patch catalog reports each feature separately. An advertised stream or another verified patch cannot establish live tuning support.
 
-The Editor also checks that the ECU holds the ROM you opened. Look for the result under **ECU patch catalog & RAM window**:
+The Editor also checks that the ECU holds the ROM you opened. In the **ECU RAM** sidebar, check the message below **Patch capability evidence**. In a narrow window, expand **ECU RAM & patch evidence** above the table list.
 
 | Result | Meaning |
 | --- | --- |
@@ -90,15 +92,19 @@ The Editor also checks that the ECU holds the ROM you opened. Look for the resul
 
 **Use this ROM anyway** turns RAM tuning on for another revision until you close the ROM. Use it only if both files are the same firmware build with different map values, for example a tune that you saved but did not write. In another build the tables can be at other addresses, and a RAM edit can change something else. The simulator has its own checksum, so a full ROM image needs this button there.
 
-![Live tuning toolbar with the power-loss warning and Capture RAM and review write button.](images/tuning-live.png)
+In this simulated example, **Ready** indicates a verified RAM window. The gauge reports space used, and **4,088 B free** is the remaining capacity. The ROM check here confirms only the calibration ID.
+
+![ECU RAM sidebar showing Ready, zero active tables, patch evidence and the Live tuning panel with both capture actions.](images/tuning-live.png)
 
 **Power loss or a key cycle can erase RAM edits.** Finish live tuning, capture the tables and write the resulting ROM before ending the session. If writing is unavailable, preserve the file and treat the ECU calibration as unconfirmed.
 
-In **ECU patch catalog & RAM window**, expand **Patch capability evidence** to inspect installed features. Choose **Refresh & adopt RAM tables** and expand **RAM table tree**. Resolve any refresh errors, unknown capacity or unrecognized slots before allocating another table.
+Hover over a row in **Patch capability evidence** to see how RLiveTuner reached its conclusion. A check mark means installed support. **Advertised** means the feature announced itself but has not been verified. **Unknown** means there is insufficient evidence. If the evidence asks for a patch file, follow the [patching guide](patching.md).
 
-![RAM table tree showing one allocated and active demo table, zero pending changes and Capture RAM to file.](images/tuning-tree.png)
+Choose **Refresh & adopt RAM tables** to read the current slots. **RAM table tree** appears when there are allocated, active or pending tables. Resolve refresh errors, unknown capacity or unrecognized slots before allocating another table.
 
-Here, **1 allocated · 1 active · 0 pending** means one table occupies RAM and the ECU is using it. The same table counts toward both totals. Select its name to open the map. Zero pending operations does not mean the changes have been written to flash.
+![Fuel and In RAM selected. Demo fuel table is marked Active in the center and listed under Active in the RAM table tree.](images/tuning-tree.png)
+
+In this example, the **Fuel** category has three tables. Selecting **In RAM** shows the one allocated table. It is also active, so the ECU is using it. Select the table name in either pane to open its map window. **0 pending** does not mean the changes have been written to flash.
 
 ### Load and run a live table
 
@@ -123,8 +129,8 @@ Finish pending edits and stop logging. Choose the action that matches what you w
 | Action | Result |
 | --- | --- |
 | **RAM ▼ → Copy RAM → ROM** in a map | Copies one table into the editor model. Save the image separately to keep it on disk. |
-| **Capture RAM to file** below the RAM tree | Saves a separate revision without programming the ECU. |
-| **Capture RAM & review write** at the top of the Editor | Refreshes allocated tables, merges live cell bytes into the edited image and stages a numbered binary beside the source for review. |
+| **Capture RAM to file** in the **Live tuning** panel | Saves a separate revision without programming the ECU. |
+| **Capture RAM & review write** in the toolbar or **Live tuning** panel | Refreshes allocated tables, merges live cell bytes into the edited image and stages a numbered binary beside the source for review. |
 
 Copying or capturing RAM replaces the cells of those tables in the open ROM, including any changes you made in ROM view. If that would lose ROM edits the RAM copy never had, the app lists the tables and asks first. Choose **No** to stop and keep them.
 

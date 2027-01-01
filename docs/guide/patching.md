@@ -12,7 +12,7 @@ A patched ROM can make an engine unsafe or leave an ECU inoperable. Keep the ori
 
 Every original byte is checked before anything changes. A patch that does not fit lists the places that differ.
 
-RLiveTuner also remembers which places the patch changes. When an ECU with that ROM is connected, **Patch capability evidence** in the Editor uses them to show which MerpMod features the ECU has. If it asks for a patch file, choose the `.patch` file of that ROM here once and reconnect.
+RLiveTuner also remembers which places the patch changes. When an ECU with that ROM is connected, **Patch capability evidence** in the Editor uses them to show which MerpMod features the ECU has. In the **ECU RAM** sidebar, hover over a feature to see the evidence. If it asks for a patch file, choose the `.patch` file of that ROM here once and reconnect.
 
 ## Choose the definitions once
 
