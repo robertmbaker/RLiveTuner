@@ -150,7 +150,7 @@ fn editor_rom_load_enumerates_ecu_ram_tables_and_shows_correct_ui_states() {
     let input = RawInput {
         screen_rect: Some(Rect::from_min_max(
             egui::Pos2::ZERO,
-            egui::pos2(1360.0, 890.0),
+            egui::pos2(1800.0, 1100.0),
         )),
         ..Default::default()
     };
@@ -161,9 +161,11 @@ fn editor_rom_load_enumerates_ecu_ram_tables_and_shows_correct_ui_states() {
         let mut out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
         out.textures_delta.clear();
         if has_text(&out, "ECU RAM: 2 in RAM (1 running)") {
-            assert!(has_text(&out, "ECU patch catalog & RAM window"));
-            assert!(has_text(&out, "2 allocated · 1 active · 0 pending"));
-            assert!(has_text(&out, "bytes remaining"));
+            assert!(has_text(&out, "Patch capability evidence"));
+            assert!(has_text(&out, "2 allocated"));
+            assert!(has_text(&out, "1 active"));
+            assert!(has_text(&out, "0 pending"));
+            assert!(has_text(&out, "B free"));
             break;
         }
         assert!(
@@ -182,7 +184,7 @@ fn editor_rom_load_enumerates_ecu_ram_tables_and_shows_correct_ui_states() {
         let button = texts(&out)
             .into_iter()
             .find(|(s, _)| s == label)
-            .unwrap()
+            .unwrap_or_else(|| panic!("missing {label}: {:?}", texts(&out)))
             .1
             .center();
         for pressed in [true, false] {
@@ -223,8 +225,7 @@ fn editor_rom_load_enumerates_ecu_ram_tables_and_shows_correct_ui_states() {
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    click_text(&mut app, "RAM table tree");
-    // Allow the header's opening animation to expose the lower rows.
+    // The RAM table tree starts expanded.
     let t0 = Instant::now();
     loop {
         let mut out = ctx.run_ui(input.clone(), |ui| app.draw_frame(ui));
@@ -267,7 +268,7 @@ fn editor_rom_load_enumerates_ecu_ram_tables_and_shows_correct_ui_states() {
         assert!(!has_text(&main, "Revert ▼"));
         captured.take().expect("separate map window")
     };
-    click_text(&mut app, "Fuel  (3)");
+    click_text(&mut app, "Fuel");
     // Table In RAM: loaded in RAM, NOT running -> "ECU is using ROM",
     // "Run from RAM" and the ROM / ECU RAM switch (and NOT "Load to RAM")
     click_text(&mut app, "Table In RAM");
@@ -497,7 +498,7 @@ fn another_revision_of_the_ecus_rom_can_be_written_but_not_ram_tuned_until_accep
         let input = RawInput {
             screen_rect: Some(Rect::from_min_max(
                 egui::Pos2::ZERO,
-                egui::pos2(1360.0, 890.0),
+                egui::pos2(1800.0, 1100.0),
             )),
             events,
             ..Default::default()
