@@ -1,6 +1,6 @@
 # RLiveTuner user guide
 
-RLiveTuner is an early Windows alpha for Subaru ECU logging, diagnostics and calibration. Start with the simulator. We have bench tested three ROMs, **A2TB000N**, **A2UI001L** and **A2UG002T**. [Match your ROM and ECU IDs](bench.md#bench-tested-roms) before choosing a workflow. A kernel name, vehicle year or matching connector alone cannot establish compatibility.
+RLiveTuner is an early Windows alpha for Subaru ECU logging, diagnostics and calibration. Start with the simulator. Three ROMs have passed [hardware tests](bench.md#bench-tested-roms): **A2TB000N**, **A2UI001L** and **A2UG002T**. [Other Subaru ECUs](tuning.md#which-ecus) work through your definitions, untested. A kernel name, vehicle year or matching connector alone cannot establish compatibility.
 
 ## Choose a task
 
@@ -16,7 +16,7 @@ RLiveTuner is an early Windows alpha for Subaru ECU logging, diagnostics and cal
 | Open a ROM, change a map or compare revisions | [ROM editor](editor.md) |
 | Apply, remove or build a MerpMod patch | [Patching](patching.md) |
 | Wire a bench ECU and check power, ignition and CAN | [Bench ECU setup](bench.md) |
-| Back up an ECU, capture live tables or review a reflash | [Bench tuning workflow](tuning.md) |
+| Back up an ECU, capture live tables or review a reflash | [Read, tune and write an ECU](tuning.md) |
 | Generate an OpenPort microSD configuration | [Standalone logging](sd.md) |
 | Use the copilot or a local MCP client | [Copilot and automation](automation.md) |
 | Find settings, resolve failures or report a bug | [Troubleshooting](troubleshooting.md) |
@@ -31,6 +31,6 @@ The examples in this guide use the simulator and practice files. The values show
 
 ## Before working with hardware
 
-Use authorized bench equipment, a stable supply and a separate recovery method. Keep a verified original backup outside the working folder. A failed write can leave an ECU inoperable. Never operate the interface while driving. Read the [safety and warranty notice](../../README.md#safety-and-legal-notice) before connecting hardware.
+Work on a car or ECU that you own or are authorized to work on, with a stable supply and a separate recovery method. In a car, connect a battery charger before you flash, and follow [the preparation list](tuning.md#before-you-flash-a-car). Keep a verified original backup outside the working folder. A failed write can leave an ECU inoperable. Never operate the interface while driving. Read the [safety and warranty notice](../../README.md#safety-and-legal-notice) before connecting hardware.
 
 The [project overview](../../README.md) lists optional components, license terms and build instructions. The guide describes the development version. There is no published binary release yet.

@@ -3,7 +3,8 @@
 // FastECU-derived portions remain under GNU GPL v3. No warranty.
 // See LICENSES/GPL-3.0.txt and THIRD_PARTY.md.
 
-//! Full ECU flash backup over the Subaru DensoCAN reflash path.
+//! Full ECU flash backup with a kernel in the RAM of the ECU. The protocol
+//! below is the CAN one; `denso_kline` has what differs on K-Line.
 //!
 //! Protocol ported byte-for-byte from the proven open-source
 //! implementations (FastECU `flash_ecu_subaru_denso_sh705x_densocan.cpp`
@@ -25,14 +26,14 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use rt_core::error::{Error, Result};
+use rt_core::flash_method::{self, Family};
 
-use super::SsmCan;
+use super::{SsmCan, denso_kline};
+use crate::phy::Transport;
 
-/// SHA-256 of the separately supplied ISO-TP kernel used in bench tests.
+/// SHA-256 of the separately supplied ISO-TP kernel, proven on hardware.
 pub const KERNEL_SH7058_SHA256: &str =
     "5fb9cb8973c6a3746e0e6a3afa328e9db57c66dd8d227ab3872cd2f80946b82e";
-
-// BL-phase 8-byte payloads, header byte pair per payload.
 
 // Kernel-phase ISO15765 PDU framing: BE EF <len16> <sid> <params>.
 pub(crate) const KERN_MAGIC: [u8; 2] = [0xBE, 0xEF];
@@ -43,16 +44,28 @@ const RESP_READ_AREA: u8 = 0x43;
 const ISO_PENDING: u8 = 0x7F;
 const CODE_PENDING: u8 = 0x78;
 
-/// Verified physical flash layouts eligible for read-only backup.
-/// `rt_core::flash_method` decides which ECU IDs may use them; the kernel
-/// upload address is the RAM load address from the
-/// matching ECUFlash calibration XML.
+/// A flash layout, the kernel for it and the wire the kernel is loaded over.
+/// `rt_core::flash_method` tells which ECU IDs they are for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackupProfile {
-    /// SH7058 (SH-2E) Denso CAN: 1 MiB flash at 0x000000.
+    /// SH7058 over CAN with the separately installed FastECU kernel, the only
+    /// one proven on hardware.
     Sh7058DensoCan1MiB,
-    /// Explicit bench evaluation only. Never eligible for write or restore.
+    /// SH7058 over CAN with the bundled build. Never for a write or a restore.
     BundledSh7058Read,
+    /// SH7058 over K-Line, bundled kernel.
+    KLineSh7058,
+    /// SH7055 over K-Line, bundled kernel.
+    KLineSh7055,
+}
+
+/// The kernel that fits a detected ECU, picked without asking the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedKernel {
+    /// For reading, and for writing unless `write_blocked`.
+    pub profile: BackupProfile,
+    /// Why this ECU can be read now but not written.
+    pub write_blocked: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +75,7 @@ pub struct DensoSpec {
     pub flash_len: u32,
     pub page: u32,
     pub kernel_start: u32,
+    pub transport: Transport,
     /// Flash WRITE eligibility (SPEC §14.3): true only for layouts
     /// whose block table and kernel command path are verified. Backup
     /// eligibility never implies writability.
@@ -79,49 +93,123 @@ impl DensoSpec {
 
 impl BackupProfile {
     pub const NAME_SH7058: &'static str = "denso-can-sh7058-1m-v1";
-
     pub const BUNDLED_READ: &'static str = "denso-can-sh7058-1m-bundled-read";
+    pub const NAME_KLINE_SH7058: &'static str = "denso-kline-sh7058-1m-v1";
+    pub const NAME_KLINE_SH7055: &'static str = "denso-kline-sh7055-512k-v1";
 
-    /// Both kernels are for the same ECUs. `detected` is the profile that
-    /// the worker found for the connected one.
+    pub const ALL: [Self; 4] = [
+        Self::Sh7058DensoCan1MiB,
+        Self::BundledSh7058Read,
+        Self::KLineSh7058,
+        Self::KLineSh7055,
+    ];
+
+    /// Names of the profiles that can write, as tools list them.
+    pub fn writable_names() -> Vec<&'static str> {
+        let specs = Self::ALL.iter().map(BackupProfile::spec);
+        specs.filter(|s| s.writable).map(|s| s.name).collect()
+    }
+
+    /// The profile that names an ECU of this kind.
+    pub fn of(family: Family) -> Self {
+        match family {
+            Family::CanSh7058 => Self::Sh7058DensoCan1MiB,
+            Family::KLineSh7058 => Self::KLineSh7058,
+            Family::KLineSh7055 => Self::KLineSh7055,
+        }
+    }
+
+    /// Whether this kernel fits the connected ECU. `detected` is the profile
+    /// that the worker found for it.
     pub fn matches_target(self, detected: Option<&str>) -> bool {
-        detected == Some(Self::NAME_SH7058)
+        let target = match self {
+            Self::BundledSh7058Read => Self::NAME_SH7058,
+            other => other.spec().name,
+        };
+        detected == Some(target)
+    }
+
+    /// Pick the kernel for the ECU that the worker detected. The proven CAN
+    /// kernel is a file that may be missing or wrong; then the bundled one
+    /// still reads.
+    pub fn detect_kernel(detected: Option<&str>) -> Option<DetectedKernel> {
+        let profile = Self::from_name(detected?)?;
+        Some(match profile.check_kernel() {
+            Err(e) if profile == Self::Sh7058DensoCan1MiB => DetectedKernel {
+                profile: Self::BundledSh7058Read,
+                write_blocked: Some(e.to_string()),
+            },
+            _ => DetectedKernel {
+                profile,
+                write_blocked: None,
+            },
+        })
     }
 
     pub fn kernel_sha256(self) -> &'static str {
-        match self {
-            Self::Sh7058DensoCan1MiB => KERNEL_SH7058_SHA256,
-            Self::BundledSh7058Read => crate::kernels::for_profile(self).unwrap().sha256,
+        match crate::kernels::for_profile(self) {
+            Some(bundled) => bundled.sha256,
+            None => KERNEL_SH7058_SHA256,
+        }
+    }
+
+    pub fn kernel_file(self) -> &'static str {
+        match crate::kernels::for_profile(self) {
+            Some(bundled) => bundled.filename,
+            None => "ssmk_can_tp_sh7058.bin",
         }
     }
 
     /// Reverse lookup for status names carried on the wire.
     pub fn from_name(name: &str) -> Option<BackupProfile> {
-        match name {
-            Self::BUNDLED_READ => Some(Self::BundledSh7058Read),
-            Self::NAME_SH7058 => Some(BackupProfile::Sh7058DensoCan1MiB),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|p| p.spec().name == name)
     }
 
     pub fn spec(&self) -> &'static DensoSpec {
+        use crate::ssm_can::denso_write::{SH7055_BLOCKS, SH7058_BLOCKS};
         const EXTERNAL: DensoSpec = DensoSpec {
             name: BackupProfile::NAME_SH7058,
             flash_start: 0,
             flash_len: 0x0010_0000,
             page: 0x400,
             kernel_start: 0xFFFF_3000,
+            transport: Transport::Can,
             writable: true,
-            blocks: crate::ssm_can::denso_write::SH7058_BLOCKS,
+            blocks: SH7058_BLOCKS,
         };
         const BUNDLED: DensoSpec = DensoSpec {
             name: BackupProfile::BUNDLED_READ,
             writable: false,
             ..EXTERNAL
         };
+        const KLINE_SH7058: DensoSpec = DensoSpec {
+            name: BackupProfile::NAME_KLINE_SH7058,
+            transport: Transport::KLine,
+            ..EXTERNAL
+        };
+        const KLINE_SH7055: DensoSpec = DensoSpec {
+            name: BackupProfile::NAME_KLINE_SH7055,
+            flash_len: 0x0008_0000,
+            kernel_start: 0xFFFF_6004,
+            blocks: SH7055_BLOCKS,
+            ..KLINE_SH7058
+        };
         match self {
             Self::Sh7058DensoCan1MiB => &EXTERNAL,
             Self::BundledSh7058Read => &BUNDLED,
+            Self::KLineSh7058 => &KLINE_SH7058,
+            Self::KLineSh7055 => &KLINE_SH7055,
+        }
+    }
+
+    /// The name that this kernel gives itself once it runs.
+    fn kernel_id(self) -> &'static str {
+        match self {
+            Self::Sh7058DensoCan1MiB | Self::BundledSh7058Read => {
+                "FastECU Subaru SH7058 iso15765 Kernel v1.00"
+            }
+            Self::KLineSh7058 => "FastECU Subaru SH7058 K-Line Kernel v1.00",
+            Self::KLineSh7055 => "FastECU Subaru SH7055 K-Line Kernel v1.00",
         }
     }
 
@@ -132,10 +220,8 @@ impl BackupProfile {
 
     /// Resolve once per upload, before entering the programming session.
     pub(crate) fn kernel(self) -> Result<Vec<u8>> {
-        if self == Self::BundledSh7058Read {
-            return crate::kernels::for_profile(self)
-                .ok_or_else(|| Error::Config("Bundled kernel missing".into()))?
-                .verified();
+        if let Some(bundled) = crate::kernels::for_profile(self) {
+            return bundled.verified();
         }
         // Explicit configuration is authoritative, even when invalid. Only
         // auto-discover the known FastECU installation, never a working-directory file.
@@ -148,7 +234,7 @@ impl BackupProfile {
                     .then(|| local.join("FastECU/0.1.0-beta.5/kernels/ssmk_can_tp_sh7058.bin"))
             })
             .ok_or_else(|| {
-                Error::Config("Set RLIVETUNER_KERNEL to the verified FastECU bench kernel.".into())
+                Error::Config("Set RLIVETUNER_KERNEL to the verified FastECU kernel.".into())
             })?;
         read_verified_kernel(&path)
     }
@@ -162,7 +248,7 @@ fn read_verified_kernel(path: &std::path::Path) -> Result<Vec<u8>> {
         .and_then(|file| file.take(6429).read_to_end(&mut bytes))
         .map_err(|e| {
             Error::Config(format!(
-                "Cannot read bench kernel at {} ({e}). Check RLIVETUNER_KERNEL.",
+                "The kernel for writing is not at {} ({e}). Install FastECU 0.1.0-beta.5, or set RLIVETUNER_KERNEL to a copy of the file.",
                 path.display()
             ))
         })?;
@@ -212,17 +298,17 @@ pub struct BackupProgress {
 }
 
 impl BackupProgress {
-    fn set(&self, phase: u8) {
+    pub(super) fn set(&self, phase: u8) {
         self.phase.store(phase, Ordering::Release);
     }
 }
 
-fn expected_kernel_id(id: &str) -> bool {
-    id.trim_end_matches('\0') == "FastECU Subaru SH7058 iso15765 Kernel v1.00"
+fn expected_kernel_id(profile: BackupProfile, id: &str) -> bool {
+    id.trim_end_matches('\0') == profile.kernel_id()
 }
 
 fn verified_resident(uploaded: Option<BackupProfile>, selected: BackupProfile, id: &str) -> bool {
-    uploaded == Some(selected) && expected_kernel_id(id)
+    uploaded == Some(selected) && expected_kernel_id(selected, id)
 }
 
 /// Asks the resident kernel for its id; it answers `BE EF len 41 <id>`.
@@ -296,15 +382,29 @@ pub(super) fn hex_head(bytes: &[u8], n: usize) -> String {
 }
 
 impl SsmCan {
-    /// The physical backup profile matching this client, if the PHY can
-    /// actually run the DensoCAN handshake and the identified ECU is on
-    /// the profile list. Capability only: touches no bus state.
-    pub fn denso_backup_profile(&self) -> Option<&'static DensoSpec> {
-        let ecu = self.ecu_id.as_deref()?;
-        if !self.phy.supports_bl_handshake() {
-            return None;
+    /// The flash profile of the identified ECU, or why there is none, in
+    /// words. Capability only: touches no bus state.
+    pub(crate) fn detect_flash(&self) -> std::result::Result<&'static DensoSpec, String> {
+        let Some(ecu) = self.ecu_id.as_deref() else {
+            return Err("The ECU gave no ID.".into());
+        };
+        let detected = flash_method::detect(ecu);
+        let family = detected.family().ok_or_else(|| detected.to_string())?;
+        let spec = BackupProfile::of(family).spec();
+        if self.transport() != spec.transport {
+            return Err(format!(
+                "The definition says {}, but the ECU answered on the other wire.",
+                family.label()
+            ));
         }
-        rt_core::flash_method::supported(ecu).then(|| BackupProfile::Sh7058DensoCan1MiB.spec())
+        if spec.transport == Transport::Can && !self.phy.supports_bl_handshake() {
+            return Err("This adapter cannot flash an ECU.".into());
+        }
+        Ok(spec)
+    }
+
+    pub fn denso_backup_profile(&self) -> Option<&'static DensoSpec> {
+        self.detect_flash().ok()
     }
 
     pub(crate) fn supports_denso_backup(&self, profile: BackupProfile) -> bool {
@@ -335,9 +435,9 @@ impl SsmCan {
     }
 
     pub(crate) fn record_upload(&mut self, profile: BackupProfile, id: &str) -> Result<()> {
-        if !expected_kernel_id(id) {
+        if !expected_kernel_id(profile, id) {
             return Err(Error::BadResponse(format!(
-                "Unexpected SH7058 kernel identity: {id:?}"
+                "Another kernel answered than the one that was sent: {id:?}"
             )));
         }
         self.resident_profile = Some(profile);
@@ -363,6 +463,11 @@ impl SsmCan {
         // as manual ISO-TP over the raw CAN channel, returning an
         // FC(30 00 00) for every kernel FF — what FastECU's byte-count
         // reads get for free. UDS entry + upload stay on proto-6.
+        if self.transport() == Transport::KLine {
+            let out = self.denso_backup_inner(profile, progress, deadline, true);
+            self.kline_back_to_ssm();
+            return out;
+        }
         let raw = self.phy.set_bl_capture(true).is_ok();
         if raw {
             log::info!("denso backup: kernel phase on raw CAN ISO-TP (manual FC)");
@@ -418,7 +523,8 @@ impl SsmCan {
                 }
             }
             log::warn!(
-                "denso backup: kernel stays resident in ECU RAM until an ignition                  cycle — SSM polling will fail until the bench key is cycled"
+                "denso backup: kernel stays resident in ECU RAM until an ignition \
+                 cycle — SSM polling will fail until the ignition is cycled"
             );
         }
 
@@ -443,6 +549,12 @@ impl SsmCan {
     /// resident kernel ignored ours while holding the bus). Some(id)
     /// when the kernel answers 0x41. Two tries, 1.5 s each.
     pub(crate) fn denso_kernel_probe(&mut self, raw: bool) -> Option<String> {
+        if let Some(line) = self.phy.kline()
+            && let Err(e) = line.set_baud(denso_kline::KERNEL_BAUD)
+        {
+            log::warn!("K-Line speed for the kernel not set: {e}");
+            return None;
+        }
         if raw {
             for attempt in 0..4 {
                 if attempt > 0 {
@@ -555,6 +667,11 @@ impl SsmCan {
 
     /// Send one kernel-phase SDU as manual ISO-TP on raw ids 0x7E0.
     pub(crate) fn kern_raw_send_sdu(&mut self, sdu: &[u8]) -> Result<()> {
+        if let Some(line) = self.phy.kline() {
+            // CAN pads the short requests; here the length has to fit.
+            let len = 4 + usize::from(u16::from_be_bytes([sdu[2], sdu[3]]));
+            return line.send_kernel(&sdu[..len]);
+        }
         self.kern_rx.clear(); // left over from the request before
         let req_id = rt_core::ssm::CAN_REQ_PHYSICAL_ECU;
         if sdu.len() <= 7 {
@@ -602,6 +719,9 @@ impl SsmCan {
     /// Receive one kernel ISO-TP SDU: on FF answer FC(30 00 00) and
     /// collect CFs (strict 4-bit sequence). None on timeout.
     pub(crate) fn kern_raw_recv_sdu(&mut self, ms: u64) -> Option<Vec<u8>> {
+        if let Some(line) = self.phy.kline() {
+            return line.recv_kernel(ms as u32);
+        }
         let end = Instant::now() + Duration::from_millis(ms);
         let mut sdu: Option<Vec<u8>> = None;
         let mut want = 0usize;
@@ -652,7 +772,11 @@ impl SsmCan {
     fn denso_kernel_probe_raw(&mut self) -> Option<String> {
         self.phy.take_raw(); // purge stale
         self.kern_raw_send_sdu(&KERNEL_ID_REQUEST).ok()?;
-        let sdu = self.kern_raw_recv_sdu(2000)?;
+        let wait = match self.transport() {
+            Transport::Can => 2000,
+            Transport::KLine => 500,
+        };
+        let sdu = self.kern_raw_recv_sdu(wait)?;
         if sdu.len() >= 5
             && sdu[0] == KERN_MAGIC[0]
             && sdu[1] == KERN_MAGIC[1]
@@ -728,7 +852,15 @@ impl SsmCan {
             if Instant::now() >= deadline {
                 return Err(Error::Timeout);
             }
-            let body = if raw {
+            let body = if self.transport() == Transport::KLine {
+                // One bad byte in minutes of serial data must not cost the
+                // whole read. Asking for a page again is harmless.
+                self.read_page_raw(addr, page, deadline).or_else(|e| {
+                    log::warn!("READ_AREA 0x{addr:06X}: {e}; asking again");
+                    self.phy.clear_buffers();
+                    self.read_page_raw(addr, page, deadline)
+                })?
+            } else if raw {
                 self.read_page_raw(addr, page, deadline)?
             } else {
                 self.read_page_message(addr, page, deadline)?
@@ -784,7 +916,7 @@ impl SsmCan {
 
     /// Send one ISO15765 message, wait for a reply starting with `expect`;
     /// tolerates ISO-TP NRC 0x78 (busy), maps real NRCs to errors.
-    fn denso_iso_xfer(
+    pub(super) fn denso_iso_xfer(
         &mut self,
         payload: &[u8],
         expect: u8,
@@ -846,6 +978,9 @@ impl SsmCan {
         raw: bool,
     ) -> Result<()> {
         progress.set(PHASE_UDS_ENTRY);
+        if self.transport() == Transport::KLine {
+            return self.kline_entry(progress, deadline);
+        }
         let ok03 = self
             .denso_iso_xfer(
                 &[0x10, 0x03],
@@ -935,6 +1070,9 @@ impl SsmCan {
         self.boot_code = None;
         let spec = profile.spec();
         let start = spec.kernel_start;
+        if spec.transport == Transport::KLine {
+            return self.kline_upload(start, &pl, deadline);
+        }
 
         let pl_len = (pl.len() + 3) & !3;
         let maxblocks = pl_len.div_ceil(128);
@@ -946,7 +1084,7 @@ impl SsmCan {
         }
         chk = 0x5AA5_A55Au32.wrapping_sub(chk);
         pl[data_len - 4..].copy_from_slice(&chk.to_be_bytes());
-        let enc = payload_encrypt(&pl);
+        let enc = payload_encrypt(&pl, CAN_EKEY);
 
         let mut req = [0u8; 9];
         req[..3].copy_from_slice(&[0x34, 0x04, 0x33]);
@@ -1016,7 +1154,7 @@ const INDEX_TRANSFORM: [u8; 32] = [
     0x0, 0xF, 0x2, 0xD, 0x9, 0x5, 0xC, 0x1, 0xA, 0x3, 0xD, 0xE, 0x8,
 ];
 
-fn crypt_step(state: u32, ktgi: u16) -> u32 {
+pub(super) fn crypt_step(state: u32, ktgi: u16) -> u32 {
     let w2gi = (state & 0xFFFF) as u16;
     let w2be = (state >> 16) as u16;
     // C keeps `index` in uint32_t: the <<16 half stays live and leaks
@@ -1045,13 +1183,14 @@ pub fn subaru_stock_seed_key(seed: u32) -> u32 {
     (s >> 16).wrapping_add(s.wrapping_shl(16))
 }
 
-/// Keystream the kernel payload is encrypted with before upload.
-fn payload_encrypt(buf: &[u8]) -> Vec<u8> {
-    const EKEY: [u16; 4] = [0xC85B, 0x32C0, 0xE282, 0x92A0];
+/// Keystream the kernel payload is encrypted with before upload over CAN.
+const CAN_EKEY: [u16; 4] = [0xC85B, 0x32C0, 0xE282, 0x92A0];
+
+pub(super) fn payload_encrypt(buf: &[u8], keys: [u16; 4]) -> Vec<u8> {
     let mut out = Vec::with_capacity(buf.len());
     for &word in buf.as_chunks().0 {
         let mut word = u32::from_be_bytes(word);
-        for k in EKEY {
+        for k in keys {
             word = crypt_step(word, k);
         }
         word = (word >> 16).wrapping_add(word.wrapping_shl(16));
@@ -1337,7 +1476,7 @@ mod crypt_tests {
             (0x8000_0000, 0xFB58_9590),
         ] {
             assert_eq!(
-                payload_encrypt(&word.to_be_bytes()),
+                payload_encrypt(&word.to_be_bytes(), CAN_EKEY),
                 enc.to_be_bytes().to_vec(),
                 "word {word:08X}"
             );

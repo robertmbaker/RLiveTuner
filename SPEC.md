@@ -734,7 +734,7 @@ use `%APPDATA%\RLiveTuner\logs\rt-app-<unix-seconds>.log`.
    with the tuned value — the §7.1.1 live-tune workflow in one test
 
 ## 11. Licensing and distribution
-The desktop program is an AGPL-3.0-or-later adaptation of PyRRhic. FastECU-derived portions retain GPL terms. See [third-party notices](THIRD_PARTY.md) and [release review](docs/license-review.md). The desktop export includes eight [Subaru flash kernels and corresponding source](crates/rt-comms/kernels/PROVENANCE.md). Diagnostics permits experimental SH7058 ISO 15765 reads only on the matching Legacy bench profile. The other seven entries are references. Section 14 applies to the separate external bench build. The export excludes MerpMod firmware, vehicle ROMs, patches, external definition packs and the expanded TSV.
+The desktop program is an AGPL-3.0-or-later adaptation of PyRRhic. FastECU-derived portions retain GPL terms. See [third-party notices](THIRD_PARTY.md) and [release review](docs/license-review.md). The desktop export includes eight [Subaru flash kernels and corresponding source](crates/rt-comms/kernels/PROVENANCE.md). The SH7058 ISO 15765 build only reads, and the SH7058 and SH7055 K-Line builds read and write (§14.9). The other five entries are references. CAN writes use the separate external build. The export excludes MerpMod firmware, vehicle ROMs, patches, external definition packs and the expanded TSV.
 
 ## 12. Milestones
 
@@ -1187,8 +1187,8 @@ at all — there is no substitute sensor for the decision. Dry runs only
 warn (DISABLE mode cannot touch flash). The override mechanism
 (`voltage_floor_override`, MCP arg) is retained, based on VBATT: it
 lets a below-floor (or sensorless) real write proceed and logs
-OPERATOR OVERRIDE; the UI does not expose it — it is an operator-
-at-the-bench escape hatch.
+OPERATOR OVERRIDE; the UI does not expose it — it is an escape hatch for
+an operator who has measured the supply.
 The kernel `0x04` reading NEVER gates and is not shown in the UI. The
 reference `write_mem` queries it per block, decodes
 `(at(9)<<8 | at(10)) / 50.0` and applies no threshold; on our bench it
@@ -1211,9 +1211,12 @@ value, and the whole write carries a wall-clock deadline. Extended
 verifying.
 
 ### 14.3 Host image gates (before any bus traffic)
-- `rt_core::flash_method` decides which ECU IDs may start the kernel: the 13
+- **In-vehicle use is a supported case**, not only a bench ECU. Before a kernel
+  starts, the ECU must report zero engine and vehicle speed (SSM 0x0E..0x10); no
+  answer is a refusal. A retry with the kernel resident skips this.
+- `rt_core::flash_method` decides which ECU IDs may start which kernel: the 13
   ROMs MerpMod is ported to, and any ECU ID that the ECUFlash definitions in
-  use list with `flashmethod` subarucan and `memmodel` SH7058. Definitions that
+  use list with one of the method and processor pairs in §14.9. Definitions that
   disagree about an ID exclude it. All 13 ROMs have the same CAN security table,
   upload keys and checksum rule, and their boot code uses the watchdog pin
   (PB15), flash enable pin (PD8), HCAN0 and mailboxes that the kernel uses.
@@ -1230,7 +1233,7 @@ verifying.
 - `worker_status.ecu_backup_profile` identifies the physical profile. The
   write gate separately checks `DensoSpec.writable` and current identity;
   the mock PHY never claims write capability.
-- Image must be exactly the profile romsize (1 MiB); SHA-256 of the file
+- Image must be exactly the profile romsize (1 MiB, or 512 KiB for SH7055); SHA-256 of the file
   at execution time must equal a caller-supplied `expected_image_sha256`
   (defends against wrong file and TOCTOU swap).
 - **Backup is NOT a precondition to write** (operator decision
@@ -1245,7 +1248,8 @@ verifying.
   reconnect the backup must also be this car's: equal VINs, or the same open
   vehicle when neither side has a VIN. Otherwise the user writes the backup
   file explicitly.
-- **Checksum gate + correction:** the table at `0xFFB80` has 17 records
+- **Checksum gate + correction:** the table 0x480 before the end of the image
+  (`0xFFB80`, or `0x7FB80` in 512 KiB) has 17 records
   (first, last address, checksum): the whole ROM, then single calibration areas.
   All used ones are checked and corrected; an image without the table is
   refused. rt-core recomputes the first, (`0x5AA5A55A − sum32BE(0x2000..FFAF7)` at
@@ -1340,4 +1344,31 @@ evidence, with independent comparison outstanding. W4 remains open.
 
 Out of scope for this plan: EEPROM writes (separate `*_eeprom` kernel
 variants exist), 29-bit bootloader/BL-entry path (this ECU never answers
-it), TCU flashing, and K-line ECUs.
+it) and TCU flashing.
+
+### 14.9 Kernel detection and K-Line
+| `flashmethod` / `memmodel` | Profile | Kernel | Load address |
+|---|---|---|---|
+| `subarucan` / SH7058 | `denso-can-sh7058-1m-v1` | external build; bundled build for reads | `0xFFFF3000` |
+| `sti05` / SH7058 | `denso-kline-sh7058-1m-v1` | `ssmk_kline_sh7058.bin` | `0xFFFF3000` |
+| `sti04` / SH7055 | `denso-kline-sh7055-512k-v1` | `ssmk_kline_sh7055.bin` | `0xFFFF6004` |
+
+`BackupProfile::detect_kernel` maps the detected profile to a kernel, and
+`worker_status` reports it as `flash_method` and `flash_kernel`. After upload the
+kernel's own ID text must be the expected one. Any other pair is refused with a
+reason: three real definitions pair `sti05` with SH7055.
+
+Identify goes over CAN first. If nothing answers and no ECU has answered on this
+connection, the OpenPort reopens as ISO 9141 (channel 3, 4800 baud) and SSM
+identify (`BF`) is tried there. The wire that answered stays in use.
+
+K-Line entry, from FastECU `flash_ecu_subaru_denso_sh705x_kline.cpp`: `81`,
+`83 00`, `27 01`/`27 02` (key table `53DA…88F0`), `10 85 02`; at 15625 baud
+`34 <addr3> 04 <len3>`, `36 <addr3>` + 128 bytes, `31 01 01`; then the kernel at
+62500 baud. Kernel messages are those of §14.1 with an 8-bit sum added, and all
+gates of §14.3 apply. 49 stock ROMs confirm the key table, the checksum table
+position and that each K-Line board type has its own boot code.
+
+**Status: simulation only.** `denso_kline.rs` tests identify, entry, upload,
+read, dry run, write and boot-code refusal against a byte-level cable and ECU
+model for both processors. No K-Line ECU has been read or written yet.

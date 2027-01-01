@@ -184,7 +184,7 @@ fn with_instructions(s: &Session, messages: &mut Vec<Value>) {
          Editor & RAM live-tune (open/list/get/edit cells & axes, \
          compare_rom_revisions, compare_rom_to_ecu_flash [bounded read only, no flashing], \
          backup_mock_ecu_flash [synthetic CAN only], \
-         backup_ecu_flash [physical DensoCAN read-only full-ECU backup: bench only; stop logging first, power-cycle the ECU into its bootloader when prompted, and the application returns only after an ignition power-cycle; never writes the ECU], \
+         backup_ecu_flash [physical read-only full-ECU backup, in the car or on a bench: parked, ignition on, engine off; stop logging first; worker_status names the detected kernel; the application returns only after an ignition power-cycle; never writes the ECU], \
          read_ram_block [bounded live RAM snapshot, A2TB000N or verified dynamic RAM tuning, no writes or unlock], \
          wideband_status and wideband_ports inspect sensor and link health. configure_wideband needs approval and vehicle_epoch; analyze and simulate also require connection_epoch. SIM channels are synthetic, never evidence for tuning. Never infer external lambda from ECU AFR or stale data. \
          ecu_patch_catalog evidence (MerpMod signatures indicate installed support, not current mode; unknown is not absence), tune_state window/slots/capacity, \

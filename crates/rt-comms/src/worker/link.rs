@@ -80,8 +80,8 @@ pub(super) fn probe_merpmod(client: &mut SsmCan, st: &mut WorkerStatus) {
     for problem in rt_core::push_catalogs::load() {
         log::warn!("{problem}");
     }
-    if st.simulated_diagnostics {
-        return;
+    if st.simulated_diagnostics || client.transport() == crate::phy::Transport::KLine {
+        return; // MerpMod has no K-Line ROMs
     }
     let hooks = rt_core::rom_hooks::load(&st.ecu_id).unwrap_or_else(|e| {
         log::warn!("the hooks from patch files cannot be read: {e}");
@@ -153,13 +153,25 @@ pub(super) fn record_identity(st: &mut WorkerStatus, client: &mut SsmCan) {
     st.simulated_diagnostics = client.diagnostic_fixture().is_some();
     st.obd_candidate = client.obd_candidate();
     st.mock_flash_backup = client.supports_mock_flash();
-    st.denso_backup = client.denso_backup_profile().map(|s| s.name);
+    (st.denso_backup, st.flash_method) = match client.detect_flash() {
+        Ok(spec) => {
+            let family = rt_core::flash_method::detect(&st.ecu_id);
+            (Some(spec.name), family.to_string())
+        }
+        Err(why) => (None, why),
+    };
+    st.protocol = match client.transport() {
+        _ if client.paced() => st.protocol,
+        crate::phy::Transport::Can => "SSM_CAN",
+        crate::phy::Transport::KLine => "SSM_KLINE",
+    };
 }
 
 /// Forget everything learned about the previous adapter and its ECU.
 pub(super) fn clear_link(st: &mut WorkerStatus) {
     drop_link(st);
     st.ecu_id.clear();
+    st.flash_method.clear();
     st.security_unlocked = false;
     st.merpmod = Default::default();
     st.push_hz = 0.0;

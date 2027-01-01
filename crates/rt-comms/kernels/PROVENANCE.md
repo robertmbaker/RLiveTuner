@@ -20,13 +20,17 @@ for the individual pins.
 The catalog covers SH7055 and SH7058 K-Line and raw CAN, SH7058 ISO 15765,
 SH7058D Euro 4 ISO 15765 and SH7059D Euro 5 raw CAN and ISO 15765.
 [FastECU protocol examples](https://github.com/miikasyvanen/FastECU/blob/61df62108bf855cf375473b5bc7b2001449a7ff6/config/protocols.cfg)
-are identification hints only. No bundled build has been bench verified here.
-Only the 4,692-byte SH7058 ISO 15765 image is enabled for experimental
-reads. It was meant for ECU 52125A5007; the ECUs that may use it now are in
-`rt_core::flash_method`. It shares its filename and identification text
-with the external build below. Neither is sufficient to prove build identity.
+are identification hints only. No bundled build has been verified on hardware
+here. `rt_core::flash_method` decides which ECUs a kernel is for, and
+`BackupProfile::detect_kernel` picks it. Three images are in use:
 
-## External bench build (excluded from distribution)
+- `ssmk_can_tp_sh7058.bin` (4,692 bytes) for reads only. It shares its filename
+  and identification text with the external build below. Neither is sufficient
+  to prove build identity.
+- `ssmk_kline_sh7058.bin` and `ssmk_kline_sh7055.bin` for reads and writes over
+  K-Line, tested with a simulated ECU only.
+
+## External build, tested on hardware (excluded from distribution)
 
 We could not establish the exact source revision for the tested image.
 Set `RLIVETUNER_KERNEL` to a lawfully obtained copy of `ssmk_can_tp_sh7058.bin`.

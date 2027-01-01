@@ -47,6 +47,13 @@ fn f(index: u32) -> u32 {
     ((ek >> 3) + (ek << 13)) & U16
 }
 
+/// Denso ECUs that load a flash kernel over K-Line (SH7055 and SH7058).
+/// Found in every stock ROM of that kind and in none of the CAN ones.
+pub const KEYMAT_SH705X_KLINE: [u16; 16] = [
+    0x53DA, 0x33BC, 0x72EB, 0x437D, 0x7CA3, 0x3382, 0x834F, 0x3608, 0xAFB8, 0x503D, 0xDBA3, 0x9D34,
+    0x3563, 0x6B70, 0x6E74, 0x88F0,
+];
+
 /// Compute the 4-byte security key for a 4-byte big-endian seed
 /// (FastECU/Denso loop, ki = 15..0, explicit u16/u32 truncation).
 pub fn calculate_key_from_seed(seed: [u8; 4], keymat: &[u16; 16]) -> [u8; 4] {

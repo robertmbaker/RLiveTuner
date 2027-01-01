@@ -14,7 +14,7 @@ PyRRhic is free software under the GNU Affero General Public License, version 3 
 
 ## FastECU
 
-[FastECU](https://github.com/miikasyvanen/FastECU) by Miika Syvänen and contributors, including work from the nisprog ecosystem by fenugrec and rimwall. The DensoCAN backup and write modules adapt FastECU protocols in Rust (December 2–3, 2026). FastECU-derived code retains its [GNU GPL v3 terms](LICENSES/GPL-3.0.txt). The combination with AGPLv3 code relies on §13 of both licenses. See also the separate kernel distribution below.
+[FastECU](https://github.com/miikasyvanen/FastECU) by Miika Syvänen and contributors, including work from the nisprog ecosystem by fenugrec and rimwall. The DensoCAN backup and write modules (December 2–3, 2026) and the K-Line modules (December 30, 2026) adapt FastECU protocols in Rust. FastECU-derived code retains its [GNU GPL v3 terms](LICENSES/GPL-3.0.txt). The combination with AGPLv3 code relies on §13 of both licenses. See also the separate kernel distribution below.
 
 Eight unmodified Subaru ECU flash images from [FastECU-kernels](https://github.com/miikasyvanen/FastECU-kernels/tree/686043e2b11ef0d9097dbdc3ad96231dc07fff5b) are included under GPL v3. See [provenance and copyright notices](crates/rt-comms/kernels/PROVENANCE.md) and [corresponding source with build instructions](crates/rt-comms/kernels/fastecu/source.zip).
 

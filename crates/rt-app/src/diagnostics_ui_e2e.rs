@@ -265,27 +265,27 @@ fn kernel_browser_resets_on_mock_connect() {
     app.start_ecu_read(None);
     wait_for_label(&ctx, &mut app, "Choose a kernel…");
     click(&ctx, &mut app, "Choose a kernel…");
-    wait_for_label(&ctx, &mut app, "SH7058 · K-Line · Reference");
+    wait_for_label(&ctx, &mut app, "SH7058 · K-Line · Read and write");
     click(
         &ctx,
         &mut app,
         "Filter by vehicle example, processor or transport",
     );
-    frame(&ctx, &mut app, vec![Event::Text("impreza k-line".into())]);
+    frame(&ctx, &mut app, vec![Event::Text("2006 k-line".into())]);
     assert!(
         label(
             &frame(&ctx, &mut app, vec![]),
-            "SH7055 · K-Line · Reference"
+            "SH7055 · K-Line · Read and write"
         )
         .is_none()
     );
-    click(&ctx, &mut app, "SH7058 · K-Line · Reference");
+    click(&ctx, &mut app, "SH7058 · K-Line · Read and write");
     wait_for_label(&ctx, &mut app, "SH7058 · K-Line");
     s.connect("mock").unwrap();
     wait_for_label(&ctx, &mut app, "Choose a kernel…");
     let args = json!({"profile":rt_comms::ssm_can::denso_backup::BackupProfile::BUNDLED_READ});
     let err = registry::call(&s, "backup_ecu_flash", &args, "mcp").unwrap_err();
-    assert!(err.contains("manual selection"));
+    assert!(err.contains("Editor tab"));
 }
 
 #[test]
@@ -302,7 +302,7 @@ fn startup_opens_vehicles_and_preserves_explicit_choices_without_connecting() {
 }
 
 #[test]
-fn legacy_bench_prefers_verified_local_writes_and_keeps_bundled_reads() {
+fn detected_kernel_prefers_verified_writes_and_keeps_bundled_reads() {
     let s = Session::start(30, None);
     let mut panel = super::flash_backup_ui::FlashBackupPanel::default();
     let ctx = Context::default();

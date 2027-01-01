@@ -42,6 +42,7 @@ use rt_core::error::{Error, Result};
 
 use super::SsmCan;
 use super::denso_backup::{BackupProfile, BackupProgress, DensoSpec, KERN_MAGIC, hex_head};
+use crate::phy::Transport;
 
 // -- flash SIDs (FastECU kernelcomms.h, OpenECU/BEEF set) ----------------
 const SID_CRC: u8 = 0x02;
@@ -93,6 +94,26 @@ pub const SH7058_BLOCKS: &[(u32, u32)] = &[
     (0x000A_0000, 0x2_0000),
     (0x000C_0000, 0x2_0000),
     (0x000E_0000, 0x2_0000),
+];
+
+/// SH7055 flash block table (`fblocks_SH7055`): 512 KiB.
+pub const SH7055_BLOCKS: &[(u32, u32)] = &[
+    (0x0000_0000, 0x1000),
+    (0x0000_1000, 0x1000),
+    (0x0000_2000, 0x1000),
+    (0x0000_3000, 0x1000),
+    (0x0000_4000, 0x1000),
+    (0x0000_5000, 0x1000),
+    (0x0000_6000, 0x1000),
+    (0x0000_7000, 0x1000),
+    (0x0000_8000, 0x8000),
+    (0x0001_0000, 0x1_0000),
+    (0x0002_0000, 0x1_0000),
+    (0x0003_0000, 0x1_0000),
+    (0x0004_0000, 0x1_0000),
+    (0x0005_0000, 0x1_0000),
+    (0x0006_0000, 0x1_0000),
+    (0x0007_0000, 0x1_0000),
 ];
 
 /// Kernel block CRC-32: reflected table, **poly 0x5AA5A55A**, init/final
@@ -314,6 +335,18 @@ impl SsmCan {
                 spec.name,
                 spec.flash_len
             )));
+        }
+        if spec.transport == Transport::KLine {
+            let out = self.denso_write_inner(
+                profile,
+                image,
+                dry_run,
+                allow_low_voltage,
+                progress,
+                deadline,
+            );
+            self.kline_back_to_ssm();
+            return out;
         }
         // Writes REQUIRE the raw manual-ISO-TP channel: proto-6's cable
         // stack cannot carry 521-byte TX SDUs (one FC per FF, proven on
@@ -575,7 +608,7 @@ impl SsmCan {
                     } else if !allow_low_voltage {
                         return Err(Error::Other(format!(
                             "VBATT {v:.3} V below {MIN_VBATT_VOLT} floor; no flash traffic sent \
-                             (fix bench supply at the ECU connector, or set \
+                             (connect a battery charger or maintainer, or set \
                              voltage_floor_override)"
                         )));
                     } else {
@@ -987,22 +1020,20 @@ mod tests {
     }
 
     #[test]
-    fn sh7058_block_table_covers_1mib_exactly() {
-        let mut covered = 0u32;
-        let mut expect = 0u32;
-        for (addr, len) in SH7058_BLOCKS {
-            assert_eq!(*addr, expect, "gap/overlap in block table");
-            expect += len;
-            covered += len;
+    fn block_tables_cover_the_flash_exactly() {
+        for profile in BackupProfile::ALL {
+            let spec = profile.spec();
+            let mut expect = spec.flash_start;
+            for (addr, len) in spec.flash_blocks() {
+                assert_eq!(*addr, expect, "gap/overlap in {}", spec.name);
+                // a whole number of commit chunks and buffer chunks
+                assert_eq!(len % COMMIT_GRANULARITY, 0);
+                expect += len;
+            }
+            assert_eq!(expect, spec.flash_start + spec.flash_len);
+            assert_eq!(spec.flash_blocks().len(), 16);
         }
-        assert_eq!(covered, 0x0010_0000);
-        assert_eq!(SH7058_BLOCKS.len(), 16);
-        // every block is a whole number of commit chunks and buffer chunks
-        for (addr, len) in SH7058_BLOCKS {
-            assert_eq!(len % COMMIT_GRANULARITY, 0);
-            assert_eq!(COMMIT_GRANULARITY % WRITE_CHUNK as u32, 0);
-            let _ = addr;
-        }
+        assert_eq!(COMMIT_GRANULARITY % WRITE_CHUNK as u32, 0);
     }
 
     #[test]

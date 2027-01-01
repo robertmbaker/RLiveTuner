@@ -420,7 +420,7 @@ impl RtApp {
                 ui.selectable_value(&mut view.enabled, true, "3D Surface")
                     .on_hover_text("Rotate, zoom and inspect this map in 3D");
                 ui.separator();
-            } else {
+            } else if gd.sizex > 1 || gd.sizey > 1 {
                 ui.add_enabled(false, egui::Button::new("3D Surface"))
                     .on_disabled_hover_text("Requires at least two rows and two columns");
             }
@@ -443,14 +443,15 @@ impl RtApp {
                             ui.selectable_value(cur, i, s);
                         }
                     });
-            } else {
+            } else if !gd.units.is_empty() {
                 ui.colored_label(theme::MUTED, &gd.units);
             }
             ui.separator();
             if gd.supports_ram {
                 self.ram_controls(ui, gd);
             } else {
-                ui.weak("ROM only")
+                // Allocate the status as one widget, even when the toolbar wraps.
+                ui.add(egui::Label::new(egui::RichText::new("ROM only").weak()).extend())
                     .on_hover_text("RAM tuning requires an ECU lookup axis");
             }
         });

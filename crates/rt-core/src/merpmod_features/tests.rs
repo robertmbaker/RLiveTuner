@@ -298,3 +298,60 @@ fn local_roms() {
         }
     }
 }
+
+#[test]
+#[ignore = "set RT_A2TB_PERSIST_ROM to a local A2TB000N RAM_SETTINGS_CHECK image"]
+fn local_checksum_persistence() {
+    let rom = std::fs::read(std::env::var_os("RT_A2TB_PERSIST_ROM").unwrap()).unwrap();
+    let hooks = hooks();
+    let found = Features::detect(&hooks, |a| read(&rom, a));
+    println!("{found:?}");
+    assert_eq!(found.ram_persist.0, Verified);
+}
+
+#[test]
+fn checksum_persistence_requires_both_guards_and_conditional_reset() {
+    let mut rom = patched(0xE_9000);
+    let init = 0xE_9100;
+    // Relocated InitRamVariables, with the literals just after the return.
+    put_code(
+        &mut rom,
+        init,
+        &[
+            0x2f86, 0x2fe6, 0x4f22, 0x6ef3, 0xd111, 0x5211, 0xd111, 0x6112, 0x3210, 0x8f13, 0x0009,
+            0xd10e, 0x7108, 0x6110, 0x611c, 0x6013, 0x8801, 0x8d0b, 0x0009, 0xd20a, 0x9111, 0x312c,
+            0x5815, 0xd10a, 0x410b, 0x0009, 0x6103, 0x3810, 0x8d03, 0x0009, 0xd107, 0x410b, 0x0009,
+            0x6fe3, 0x4f26, 0x6ef6, 0x68f6, 0x000b, 0x0009, 0x00fc,
+        ],
+    );
+    put(&mut rom, init + 80, &[BASE, 0xF_FB88, 0xE_9800, 0xE_9900]);
+    put(&mut rom, 0xF_FB80, &[0x2000, 0xF_FAF7, 0x1234_5678]);
+    // Clear the variable block then populate defaults.
+    put_code(
+        &mut rom,
+        0xE_9900,
+        &[0xd403, 0xd104, 0x410b, 9, 0xd103, 0x410b, 9, 9],
+    );
+    put(&mut rom, 0xE_9910, &[BASE, 0xE_A000, 0xE_A100]);
+    assert_eq!(detect(&rom).ram_persist.0, Verified);
+    for at in [
+        init + 16,
+        init + 18,
+        init + 34,
+        init + 54,
+        init + 56,
+        init + 62,
+        0xF_FB84,
+        0xE_9910,
+    ] {
+        let mut changed = rom.clone();
+        put_code(&mut changed, at, &[0x0009]);
+        assert_eq!(detect(&changed).ram_persist.0, Unknown, "{at:x}");
+    }
+    let incomplete = Features::detect(&hooks(), |a| {
+        read(&rom, a).filter(|_| !a.contains(&0xE_9900))
+    });
+    assert_eq!(incomplete.ram_persist, UNREADABLE);
+    put(&mut rom, 0x12cdc, &[0xFFFF_BFBB]);
+    assert_eq!(detect(&rom).ram_persist.0, NotDetected);
+}

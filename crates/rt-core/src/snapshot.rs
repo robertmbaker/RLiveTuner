@@ -176,7 +176,9 @@ pub struct WorkerStatus {
     pub obd_candidate: bool,
     /// The identified transport is the in-process flash simulator.
     pub mock_flash_backup: bool,
-    /// Name of the physical DensoCAN backup profile matching this ECU and
+    /// How this ECU is flashed, or why it cannot be, in words.
+    pub flash_method: String,
+    /// Name of the flash profile matching this ECU and
     /// adapter (capability evidence only; the read itself is an explicit
     /// policy-gated action).
     pub denso_backup: Option<&'static str>,
@@ -317,6 +319,7 @@ impl Default for WorkerStatus {
             simulated_diagnostics: false,
             obd_candidate: false,
             mock_flash_backup: false,
+            flash_method: String::new(),
             denso_backup: None,
             denso_last_backup: None,
             write_unfinished: false,

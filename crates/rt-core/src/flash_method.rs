@@ -1,11 +1,11 @@
-//! Which ECUs the SH7058 ISO 15765 flash kernel is for.
+//! How the flash of each ECU is read and written, and so which kernel it needs.
 //!
 //! The ECU IDs of the ROMs MerpMod is ported to are built in. Any other ROM
-//! needs an ECUFlash definition that names the same flash method, so a new
-//! ROM needs a definition and not a new RLiveTuner.
+//! needs an ECUFlash definition, which names the flash method and the
+//! processor. A new ROM therefore needs a definition and not a new RLiveTuner.
 //!
-//! This only decides whether the kernel may start in the ECU's RAM. A write
-//! also compares the boot code of the ECU with the image, before it erases
+//! This only decides which kernel may start in the ECU's RAM. A write also
+//! compares the boot code of the ECU with the image, before it erases
 //! anything.
 
 use std::collections::HashMap;
@@ -31,8 +31,83 @@ pub const PORTED: [(&str, &str); 13] = [
     ("8B32783107", "AZ1N100M"),
 ];
 
-/// Flash writes that started from this ECU ID have passed on the bench.
-pub fn bench_tested(ecu_id: &str) -> bool {
+/// A processor and the link its boot code loads a flash kernel over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// SH7058, 1 MiB, ISO 15765 over CAN.
+    CanSh7058,
+    /// SH7058, 1 MiB, K-Line.
+    KLineSh7058,
+    /// SH7055, 512 KiB, K-Line.
+    KLineSh7055,
+}
+
+impl Family {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CanSh7058 => "SH7058 over CAN",
+            Self::KLineSh7058 => "SH7058 over K-Line",
+            Self::KLineSh7055 => "SH7055 over K-Line",
+        }
+    }
+
+    /// The processor belongs to the method: a definition that pairs them
+    /// differently (three real ones do) is wrong about one of the two.
+    fn of(method: &str, processor: &str) -> Option<Self> {
+        let pair = (method.to_ascii_lowercase(), processor.to_ascii_uppercase());
+        match (pair.0.as_str(), pair.1.as_str()) {
+            ("subarucan", "SH7058") => Some(Self::CanSh7058),
+            ("sti05", "SH7058") => Some(Self::KLineSh7058),
+            ("sti04", "SH7055") => Some(Self::KLineSh7055),
+            _ => None,
+        }
+    }
+}
+
+/// What is known about flashing an ECU ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Detected {
+    Family(Family),
+    /// The definition names a method that has no kernel here.
+    Unsupported {
+        method: String,
+        processor: String,
+    },
+    /// Definitions disagree about this ECU ID.
+    Conflict,
+    /// No definition has this ECU ID and a flash method.
+    Unknown,
+}
+
+impl Detected {
+    pub fn family(&self) -> Option<Family> {
+        match self {
+            Self::Family(family) => Some(*family),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Detected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Family(family) => f.write_str(family.label()),
+            Self::Unsupported { method, processor } => write!(
+                f,
+                "The definition gives flash method {method} on a {processor} processor. RLiveTuner has no kernel for that combination."
+            ),
+            Self::Conflict => f.write_str(
+                "The definitions disagree about the flash method of this ECU ID. Remove or correct the wrong one.",
+            ),
+            Self::Unknown => f.write_str(
+                "No ECUFlash definition with a flash method has this ECU ID. Choose a definitions folder that covers it, then reconnect.",
+            ),
+        }
+    }
+}
+
+/// Flash writes that started from this ECU ID have passed on real hardware.
+pub fn write_tested(ecu_id: &str) -> bool {
     // A2TB000N, and A2UG002T on the same ECU (2026-12-27)
     ["52125A5007", "4B52584207"]
         .iter()
@@ -45,8 +120,8 @@ const HEAD: u64 = 16 * 1024;
 #[derive(Default)]
 struct Definitions {
     root: Option<PathBuf>,
-    /// Whether each ECU ID can use the kernel. Empty until first needed.
-    index: Option<HashMap<String, bool>>,
+    /// What the definitions say of each ECU ID. Empty until first needed.
+    index: Option<HashMap<String, Detected>>,
 }
 
 static DEFINITIONS: Mutex<Definitions> = Mutex::new(Definitions {
@@ -60,13 +135,13 @@ pub fn use_definitions(root: Option<PathBuf>) {
     *d = Definitions { root, index: None };
 }
 
-/// Whether the kernel may start on this ECU.
-pub fn supported(ecu_id: &str) -> bool {
+/// How to flash this ECU.
+pub fn detect(ecu_id: &str) -> Detected {
     if ecu_id.is_empty() {
-        return false;
+        return Detected::Unknown;
     }
     if PORTED.iter().any(|(id, _)| id.eq_ignore_ascii_case(ecu_id)) {
-        return true;
+        return Detected::Family(Family::CanSh7058);
     }
     let mut d = DEFINITIONS.lock().unwrap_or_else(PoisonError::into_inner);
     let Definitions { root, index } = &mut *d;
@@ -77,10 +152,13 @@ pub fn supported(ecu_id: &str) -> bool {
         }
         index
     });
-    index.get(&ecu_id.to_ascii_uppercase()).copied() == Some(true)
+    index
+        .get(&ecu_id.to_ascii_uppercase())
+        .cloned()
+        .unwrap_or(Detected::Unknown)
 }
 
-fn read(path: &Path, depth: usize, index: &mut HashMap<String, bool>) {
+fn read(path: &Path, depth: usize, index: &mut HashMap<String, Detected>) {
     if path.is_dir() {
         for entry in fs::read_dir(path).into_iter().flatten().flatten() {
             if depth < 8 {
@@ -102,15 +180,21 @@ fn read(path: &Path, depth: usize, index: &mut HashMap<String, bool>) {
     {
         return;
     }
-    if let Some((id, fits)) = kernel_fits(&String::from_utf8_lossy(&head)) {
-        // Definitions that disagree about an ECU ID prove nothing.
-        *index.entry(id).or_insert(true) &= fits;
+    if let Some((id, found)) = flash_method(&String::from_utf8_lossy(&head)) {
+        index
+            .entry(id)
+            .and_modify(|known| {
+                if *known != found {
+                    *known = Detected::Conflict;
+                }
+            })
+            .or_insert(found);
     }
 }
 
-/// The ECU ID of a definition, and whether it names this kernel's flash method
-/// and processor. `None` if it names no ECU ID or no flash method.
-fn kernel_fits(xml: &str) -> Option<(String, bool)> {
+/// The ECU ID of a definition and the flash method it names. `None` if one of
+/// them is missing.
+fn flash_method(xml: &str) -> Option<(String, Detected)> {
     let romid = xml.split_once("<romid>")?.1.split_once("</romid>")?.0;
     let field = |name: &str| {
         let value = romid.split_once(&format!("<{name}>"))?.1.split_once('<')?.0;
@@ -118,9 +202,15 @@ fn kernel_fits(xml: &str) -> Option<(String, bool)> {
     };
     let id = field("ecuid")?.to_ascii_uppercase();
     let method = field("flashmethod")?;
-    let fits = method.eq_ignore_ascii_case("subarucan")
-        && field("memmodel").is_some_and(|m| m.eq_ignore_ascii_case("SH7058"));
-    Some((id, fits))
+    let processor = field("memmodel").unwrap_or("unnamed");
+    let found = match Family::of(method, processor) {
+        Some(family) => Detected::Family(family),
+        None => Detected::Unsupported {
+            method: method.to_ascii_lowercase(),
+            processor: processor.to_ascii_uppercase(),
+        },
+    };
+    Some((id, found))
 }
 
 #[cfg(test)]
@@ -135,32 +225,43 @@ mod tests {
     }
 
     #[test]
-    fn an_unported_rom_needs_a_definition_with_the_same_flash_method() {
+    fn definitions_tell_the_flash_method_of_an_unported_rom() {
         let dir = std::env::temp_dir().join(format!("rlt-flash-method-{}", std::process::id()));
         fs::create_dir_all(dir.join("Impreza")).unwrap();
         for (name, text) in [
             ("a.xml", definition("aa00000001", "subarucan", "SH7058")),
             ("b.xml", definition("AA00000002", "sti05", "SH7058")),
-            ("c.xml", definition("AA00000003", "subarucan", "SH7059")),
+            ("c.xml", definition("AA00000003", "sti04", "sh7055")),
             ("d.xml", definition("AA00000004", "subarucan", "SH7058")),
             ("e.xml", definition("AA00000004", "subarubrz", "SH7058")),
             ("f.txt", definition("AA00000005", "subarucan", "SH7058")),
             ("g.xml", "<rom><romid><ecuid>AA00000006".into()),
+            ("h.xml", definition("AA00000007", "sti05", "SH7055")),
+            ("i.xml", definition("AA00000008", "wrx02", "68HC16Y5")),
+            ("j.xml", definition("AA00000001", "SubaruCAN", "SH7058")),
         ] {
             fs::write(dir.join("Impreza").join(name), text).unwrap();
         }
-        assert!(!supported("AA00000001"));
+        assert_eq!(detect("AA00000001"), Detected::Unknown);
         use_definitions(Some(dir.clone()));
-        assert!(supported("AA00000001") && supported("aa00000001"));
-        for other in ["AA00000002", "AA00000003", "AA00000004", "AA00000005", ""] {
-            assert!(!supported(other), "{other}");
+        let family = |id: &str| detect(id).family();
+        assert_eq!(family("AA00000001"), Some(Family::CanSh7058));
+        assert_eq!(family("aa00000001"), Some(Family::CanSh7058));
+        assert_eq!(family("AA00000002"), Some(Family::KLineSh7058));
+        assert_eq!(family("AA00000003"), Some(Family::KLineSh7055));
+        assert_eq!(detect("AA00000004"), Detected::Conflict);
+        for unknown in ["AA00000005", "AA00000006", ""] {
+            assert_eq!(detect(unknown), Detected::Unknown, "{unknown}");
         }
-        assert!(!supported("AA00000006"));
+        for (id, method) in [("AA00000007", "sti05"), ("AA00000008", "wrx02")] {
+            assert_eq!(family(id), None);
+            assert!(detect(id).to_string().contains(method));
+        }
         use_definitions(None);
-        assert!(!supported("AA00000001"));
+        assert_eq!(detect("AA00000001"), Detected::Unknown);
         fs::remove_dir_all(dir).unwrap();
         for (id, _) in PORTED {
-            assert!(supported(id));
+            assert_eq!(family(id), Some(Family::CanSh7058));
         }
     }
 
@@ -171,12 +272,13 @@ mod tests {
         let mut index = HashMap::new();
         read(&root, 0, &mut index);
         for (id, cal) in PORTED {
-            assert_eq!(index.get(id), Some(&true), "{cal}");
+            let family = index.get(id).and_then(Detected::family);
+            assert_eq!(family, Some(Family::CanSh7058), "{cal}");
         }
-        println!(
-            "{} of {} ECU IDs fit",
-            index.values().filter(|fits| **fits).count(),
-            index.len()
-        );
+        for family in [Family::CanSh7058, Family::KLineSh7058, Family::KLineSh7055] {
+            let count = index.values().filter(|d| d.family() == Some(family));
+            println!("{}: {} ECU IDs", family.label(), count.count());
+        }
+        println!("of {} ECU IDs", index.len());
     }
 }

@@ -2,7 +2,7 @@
 
 The **Patching** tab applies MerpMod patches to ROM files and removes them. MerpMod builds are finished from the command line. Together they replace SharpTune. Patching works with files only and never writes to an ECU.
 
-A patched ROM can make an engine unsafe or leave an ECU inoperable. Keep the original ROM, and test on a bench ECU first.
+A patched ROM can make an engine unsafe or leave an ECU inoperable. Keep the original ROM and a way to recover the ECU.
 
 ## Apply or remove a patch
 
@@ -53,4 +53,4 @@ Other commands are `test`, `apply`, `applied`, `remove`, `dump`, `baseline`, `de
 - Changes that overlap stop a build.
 - IDC script conversion is not included.
 
-[Editor](editor.md) · [Bench tuning](tuning.md) · [Guide contents](README.md)
+[Editor](editor.md) · [Read, tune and write](tuning.md) · [Guide contents](README.md)

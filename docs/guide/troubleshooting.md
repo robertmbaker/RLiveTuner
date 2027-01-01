@@ -43,11 +43,11 @@ Remove-Item Env:RLIVETUNER_OPENPORT_PORT
 
 ![Trace warning below the table that X and Y have no live reading.](images/editor-trace.png)
 
-**Backup fails before reading.** Stop logging. Check that the destination is absolute, new, writable, on a file system supporting hard links and ends in `.ecu-flash.bin`. Confirm the supported ECU and adapter. A filename collision needs a new destination.
+**Backup fails before reading.** Stop logging. Check that the destination is absolute, new, writable, on a file system supporting hard links and ends in `.ecu-flash.bin`. If the engine runs, switch it off and turn the ignition back on. If the Editor says that the ECU cannot be read, it also gives the reason, such as a missing definition. A filename collision needs a new destination.
 
 **No live table controls.** After a full read, follow the key-cycle prompt and reconnect to the same ECU. Open the matching ROM and use **Refresh & adopt RAM tables**. A supported connection alone cannot establish the firmware's RAM capabilities. Use standard reflash editing only when the ROM matches.
 
-**Cannot prepare or write.** Finish pending table operations, resolve unmapped cells, verify the image starts at zero and is a full 1 MiB binary, and check that the source folder can accept another revision. The bundled kernel only reads. The exact [verified local image](../../crates/rt-comms/kernels/PROVENANCE.md) is required for writing. Recheck any explicit `RLIVETUNER_KERNEL` override. An image or connection change requires another review.
+**Cannot prepare or write.** Finish pending table operations, resolve unmapped cells, verify the image starts at zero and is a full binary (1 MiB for an SH7058, 512 KiB for an SH7055), and check that the source folder can accept another revision. Over CAN the bundled kernel only reads, and writing needs the exact [FastECU file](../../crates/rt-comms/kernels/PROVENANCE.md). Recheck any explicit `RLIVETUNER_KERNEL` override. An image or connection change requires another review.
 
 **Write failed or verification is uncertain.** Maintain stable power and the adapter link. Do not follow the normal successful-read restart procedure. Preserve the on-screen message and evidence and consult the recovery procedure for that ECU. A dry run or a saved revision is insufficient proof of a successful write.
 

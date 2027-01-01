@@ -48,8 +48,8 @@ Replace both example paths. Without `--open`, the paths just populate the Editor
 | `--defs` | Set the definitions location, overriding `RLIVETUNER_DEFS` |
 | `--rom`, `--open`, `--map "Table name"` | Supply an image, open it at launch and optionally open a named table |
 
-## Connect a bench ECU
+## Connect a car or a bench ECU
 
-Close other utilities using the adapter. Verify the Windows COM port, wiring, supply and intended vehicle record. Select **openport**, then **Connect**. Compare the ECU ID and [ECU-reported VIN](vehicles.md#identify-a-vehicle-with-openport) to your records. If automatic detection fails, see [adapter troubleshooting](troubleshooting.md).
+Close other utilities using the adapter. Plug the adapter into the diagnostic socket and switch the ignition on, or check the [bench wiring and supply](bench.md). Verify the Windows COM port and the vehicle record. Select **openport**, then **Connect**. Compare the ECU ID and [ECU-reported VIN](vehicles.md#identify-a-vehicle-with-openport) to your records. If automatic detection fails, see [adapter troubleshooting](troubleshooting.md).
 
-On a supported connection, **Read ECU into Editor** is the recommended first step. **Open file instead** uses an existing image. Choose **Later** for logging or diagnostics. Read [the bench workflow](tuning.md) before starting a full read. It temporarily stops the ECU application.
+On a supported connection, **Read ECU into Editor** is the recommended first step. **Open file instead** uses an existing image. Choose **Later** for logging or diagnostics. Read [how to read and write an ECU](tuning.md) before starting a full read. It stops the ECU application until you cycle the ignition, so keep the engine off.

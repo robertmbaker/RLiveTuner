@@ -510,6 +510,21 @@ fn loading_to_ram_switches_the_view_and_marks_the_copy_in_use() {
         &["ROM", "▶ ECU RAM", "▶ ECU is using RAM", "Stop RAM run"],
     );
 
+    let editor = Context::default();
+    editor.all_styles_mut(|style| style.animation_time = 0.);
+    app.table_filter = "T".into();
+    let draw_editor = |app: &mut RtApp| {
+        labels(&paint(&editor, egui::vec2(1362., 804.), vec![], |ui| {
+            app.editor_tab(ui)
+        }))
+    };
+    draw_editor(&mut app);
+    let browser = draw_editor(&mut app);
+    assert!(browser.iter().any(|(s, _)| s == "In RAM  1"), "{browser:?}");
+    assert!(browser.iter().any(|(s, _)| s.ends_with(" B free")));
+    assert!(browser.iter().any(|(s, _)| s == "T"));
+    app.table_filter.clear();
+
     // edits and a whole-table revert stay in the copy on screen
     app.sel.insert(0, (0, 0, 0, 0));
     app.edit_step.insert((0, 0), "10".into());
@@ -884,5 +899,139 @@ fn static_rows_switches_and_rom_only_controls() {
         doc.set_bytes(13, &[1, 2, 3, 5]).unwrap();
     }
     assert_eq!(app.grid_snapshot(2).unwrap().cell_edited, [false, true]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn editor_category_limits_maps_and_survives_opening_a_window() {
+    let (mut app, root) = fixture("editor-browser");
+    let ctx = Context::default();
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let frame = |app: &mut RtApp, events| {
+        labels(&paint(&ctx, egui::vec2(1362., 804.), events, |ui| {
+            app.editor_tab(ui)
+        }))
+    };
+    let find = |app: &mut RtApp, text: &str| {
+        let rows = frame(app, vec![]);
+        rows.iter()
+            .find(|(s, _)| s == text)
+            .unwrap_or_else(|| panic!("{text} missing: {rows:?}"))
+            .1
+    };
+    frame(&mut app, vec![]);
+    let left = find(&mut app, "Static");
+    let center = find(&mut app, "Clear filters");
+    let right = find(&mut app, "ECU RAM");
+    find(&mut app, "Patch capability evidence");
+    find(&mut app, "RAM live tuning");
+    find(&mut app, "Push logging");
+    assert_eq!(
+        frame(&mut app, vec![])
+            .iter()
+            .filter(|(s, _)| s == "unknown")
+            .count(),
+        6
+    );
+    assert!(left.x < center.x && center.x < right.x && right.x < 1362.);
+    find(&mut app, "Test Boost");
+    find(&mut app, "Thresholds");
+    click(&mut app, left, frame);
+    find(&mut app, "All tables  3");
+    let map = find(&mut app, "Thresholds");
+    assert!(app.open_maps.is_empty());
+    assert!(
+        !frame(&mut app, vec![])
+            .iter()
+            .any(|(s, _)| s == "Test Boost")
+    );
+    click(&mut app, map, frame);
+    assert_eq!(app.open_maps, vec![4]);
+    assert_eq!(app.editor_category.as_deref(), Some("Static"));
+    app.table_filter = "Boost".into();
+    find(&mut app, "No tables match");
+    click(&mut app, center, frame);
+    find(&mut app, "Thresholds");
+    let pending = find(&mut app, "Pending  0");
+    click(&mut app, pending, frame);
+    find(&mut app, "No tables match");
+    let other = find(&mut app, "uncategorized");
+    click(&mut app, other, frame);
+    find(&mut app, "Test Boost");
+    assert!(
+        !frame(&mut app, vec![])
+            .iter()
+            .any(|(s, _)| s == "Thresholds")
+    );
+    let all = find(&mut app, "All categories");
+    click(&mut app, all, frame);
+    find(&mut app, "Thresholds");
+    find(&mut app, "Test Boost");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn compact_editor_keeps_browsing_and_ram_controls_accessible() {
+    let (mut app, root) = fixture("narrow-editor");
+    app.table_filter = "Boost".into();
+    let ctx = Context::default();
+    ctx.all_styles_mut(|style| style.animation_time = 0.);
+    for width in [620., 900.] {
+        let frame = |app: &mut RtApp| {
+            labels(&paint(&ctx, egui::vec2(width, 570.), vec![], |ui| {
+                app.editor_tab(ui)
+            }))
+        };
+        frame(&mut app);
+        let rows = frame(&mut app);
+        for label in ["ECU RAM & patch evidence", "Test Boost", "Clear filters"] {
+            assert!(
+                rows.iter()
+                    .any(|(s, pos)| s == label && pos.x < width && pos.y < 570.),
+                "{label}: {rows:?}"
+            );
+        }
+        assert!(!rows.iter().any(|(s, _)| s == "● Ready"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn scalar_map_header_keeps_rom_status_clear_of_controls() {
+    let (mut app, root) = fixture("scalar-header");
+    let ctx = Context::default();
+    crate::theme::apply(&ctx);
+    for ti in [3, 0] {
+        let mut gd = app.grid_snapshot(ti).unwrap();
+        gd.name = "(P0107) MAP SENSOR LOW INPUT".into();
+        gd.addr = "0x9405d".into();
+        for width in [620., 420., 320.] {
+            for _ in 0..2 {
+                let out = paint(&ctx, egui::vec2(width, 400.), vec![], |ui| {
+                    app.map_grid(ui, &gd)
+                });
+                let texts: Vec<_> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|cs| match &cs.shape {
+                        Shape::Text(t) if !t.galley.text().is_empty() => {
+                            Some((t.galley.text(), t.galley.rect.translate(t.pos.to_vec2())))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!texts.iter().any(|(s, _)| *s == "3D Surface"));
+                let status = texts.iter().find(|(s, _)| *s == "ROM only").unwrap().1;
+                for (name, rect) in &texts {
+                    if *name != "ROM only" {
+                        assert!(
+                            !status.intersect(*rect).is_positive(),
+                            "{width} {name}: {rect:?} overlaps {status:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
     std::fs::remove_dir_all(root).unwrap();
 }

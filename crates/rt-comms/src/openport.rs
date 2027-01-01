@@ -91,7 +91,9 @@ use std::time::{Duration, Instant};
 
 use rt_core::error::{Error, Result};
 
-use crate::phy::{CanFrame, Framing, Phy};
+use crate::phy::{CanFrame, Framing, Phy, Transport};
+
+pub(crate) mod kline;
 
 // ---------------------------------------------------------------------------
 // Interface discovery
@@ -146,6 +148,7 @@ pub fn find_interfaces() -> Vec<(String, String)> {
 // ---------------------------------------------------------------------------
 
 pub mod proto {
+    pub const ISO9141: u8 = 3;
     pub const CAN: u8 = 5;
     pub const ISO15765: u8 = 6;
 }
@@ -412,6 +415,7 @@ pub struct AtEngine<T: OpenportTransport> {
     buf: VecDeque<u8>,
     rx: VecDeque<OpenportMsg>,  // received OpenportMsg queue
     long: Option<OpenportMsg>,  // ISO15765 message still missing its last record
+    kline_rx: VecDeque<u8>,     // K-Line bytes, without message limits
     last_reply: Option<String>, // most recent ASCII reply line
     seq: u32,
     version: Option<String>,
@@ -424,6 +428,7 @@ impl<T: OpenportTransport> AtEngine<T> {
             buf: VecDeque::new(),
             rx: VecDeque::new(),
             long: None,
+            kline_rx: VecDeque::new(),
             last_reply: None,
             seq: 0,
             version: None,
@@ -531,6 +536,17 @@ impl<T: OpenportTransport> AtEngine<T> {
             }
             let rec: Vec<u8> = self.buf.drain(0..4 + ln).collect();
             let rec = &rec[4..];
+            if third == b'0' + proto::ISO9141 {
+                // <RxStatus:1> <bytes..>. Only plain data counts: 0x10 and
+                // 0x20 are about our own message, 0x40 and 0x80 mark the end
+                // and the start of one and carry a time.
+                if let Some((status, data)) = rec.split_first()
+                    && status & 0xF0 == 0
+                {
+                    self.kline_rx.extend(data);
+                }
+                return true;
+            }
             if ln < 9 {
                 log::debug!("OpenPort short RX record len={ln}");
                 return true;
@@ -759,6 +775,7 @@ impl<T: OpenportTransport> AtEngine<T> {
         self.buf.clear();
         self.rx.clear();
         self.long = None;
+        self.kline_rx.clear();
     }
 
     /// Move every complete frame currently on the wire into the queue.
@@ -819,6 +836,8 @@ pub struct OpenPortIso15765<T: OpenportTransport = SerialTransport> {
     /// the J2534 phy: 0xFFFFFFFF / 0x7E8 / 0x7E0.
     flow_filter: (u32, u32, u32),
     filter_id: Option<u32>,
+    /// The K-Line channel, open in place of the CAN ones.
+    kline: Option<kline::KLineChannel>,
     initialized: bool,
     partial: Option<PartialIsoTp>,
     /// CAN ids of ECU-patch broadcast telemetry (CustomCan mailboxes).
@@ -887,6 +906,7 @@ impl<T: OpenportTransport> OpenPortIso15765<T> {
                 rt_core::ssm::CAN_REQ_PHYSICAL_ECU,
             ),
             filter_id: None,
+            kline: None,
             initialized: false,
             partial: None,
             bc_ids: Vec::new(),
@@ -1208,7 +1228,39 @@ fn send_push_control<T: OpenportTransport>(
 
 impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
     fn supports_vehicle_info(&self) -> bool {
-        true
+        self.kline.is_none()
+    }
+
+    fn transport(&self) -> Transport {
+        match self.kline {
+            Some(_) => Transport::KLine,
+            None => Transport::Can,
+        }
+    }
+
+    fn set_transport(&mut self, transport: Transport) -> Result<bool> {
+        if !self.initialized {
+            return Ok(false);
+        }
+        if transport != self.transport() {
+            match transport {
+                Transport::KLine => {
+                    if let Err(e) = self.open_kline() {
+                        self.open_channel_and_filters()?;
+                        return Err(e);
+                    }
+                }
+                Transport::Can => {
+                    self.close_kline();
+                    self.open_channel_and_filters()?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn kline(&mut self) -> Option<&mut dyn crate::phy::KLine> {
+        self.kline.is_some().then_some(self as _)
     }
 
     fn battery_mv(&mut self) -> Option<u32> {
@@ -1256,7 +1308,9 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
     }
 
     fn terminate(&mut self) {
-        if self.initialized {
+        if self.kline.is_some() {
+            self.close_kline();
+        } else if self.initialized {
             if let (Some(eng), Some(fid)) = (self.eng.as_mut(), self.filter_id.take()) {
                 let _ = eng.stop_filter(proto::ISO15765, fid);
             }
@@ -1286,6 +1340,9 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
         if !self.initialized {
             log::warn!("Read attempted on an uninitialized interface.");
             return Vec::new();
+        }
+        if self.kline.is_some() {
+            return self.kline_read(timeout_ms);
         }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         let mut msgs = Vec::new();
@@ -1337,6 +1394,9 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
     fn write(&mut self, can_id: u32, payload: &[u8], timeout_ms: u32) -> Result<()> {
         if !self.initialized {
             return Err(Error::Other("Interface is not initialized!".to_string()));
+        }
+        if self.kline.is_some() {
+            return self.kline_write(payload, timeout_ms);
         }
         let body = [can_id.to_be_bytes().as_slice(), payload].concat();
         log::debug!("OpenPort Write -> {}", hex_encode(&body));
@@ -1414,7 +1474,7 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
                 "broadcast enable before initialize".to_string(),
             ));
         }
-        if ids.is_empty() {
+        if ids.is_empty() || self.kline.is_some() {
             return Ok(false);
         }
         self.bc_ids = ids.to_vec();
@@ -1439,7 +1499,7 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
     }
 
     fn supports_bl_handshake(&self) -> bool {
-        self.initialized
+        self.initialized && self.kline.is_none()
     }
 
     fn send_bl_frame(&mut self, id: u32, data: &[u8; 8]) -> Result<()> {
@@ -1463,6 +1523,9 @@ impl<T: OpenportTransport> Phy for OpenPortIso15765<T> {
     fn set_bl_capture(&mut self, on: bool) -> Result<()> {
         if !self.initialized {
             return Err(Error::Config("bootloader capture before initialize".into()));
+        }
+        if self.kline.is_some() {
+            return Err(Error::Config("no raw CAN on a K-Line connection".into()));
         }
         if on {
             if self.bl_filter_id.is_some() {

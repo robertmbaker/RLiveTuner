@@ -9,6 +9,7 @@
 //! surfacing, framing-mode-aware receive, seed/key unlock.
 
 pub mod denso_backup;
+mod denso_kline;
 pub mod denso_write;
 mod obd;
 mod vehicle_info;
@@ -20,13 +21,15 @@ use rt_core::isotp::{Deframer, IsoTpPacket};
 use rt_core::ssm::*;
 
 use crate::livatune::MAX_READ_PAYLOAD;
-use crate::phy::{CanFrame, Framing, Phy};
+use crate::phy::{CanFrame, Framing, Phy, Transport};
 
 pub struct SsmCan {
     resident_profile: Option<denso_backup::BackupProfile>,
     /// the ECU's boot code, read before the kernel that runs now erased any
     boot_code: Option<Vec<u8>>,
     phy: Box<dyn Phy>,
+    /// an ECU answered on this connection, so its wire is known
+    wire_known: bool,
     resp_id: u32,
     deframer: Deframer,
     pub ecu_id: Option<String>,
@@ -114,6 +117,7 @@ impl SsmCan {
         };
         Self {
             phy,
+            wire_known: false,
             resident_profile: None,
             boot_code: None,
             resp_id,
@@ -243,9 +247,24 @@ impl SsmCan {
         Err(Error::Timeout)
     }
 
-    /// `AA` identify: caches the ECU id, returns the raw response data.
+    /// The wire in use: CAN, or K-Line for an older ECU.
+    pub fn transport(&self) -> Transport {
+        self.phy.transport()
+    }
+
+    /// `AA` identify: caches the ECU id, returns the raw response data. Until
+    /// an ECU has answered on this connection, silence on CAN is followed by a
+    /// try on K-Line, which ECUs before 2007 use.
     pub fn ecu_init(&mut self) -> Result<Vec<u8>> {
-        let msg = self.request(&[SERVICE_IDENTIFY], RESP_IDENTIFY, 3000)?;
+        let msg = match self.request(&[SERVICE_IDENTIFY], RESP_IDENTIFY, 3000) {
+            Err(e @ (Error::Timeout | Error::OpenPortTimeout))
+                if !self.wire_known && self.resident_profile.is_none() =>
+            {
+                self.identify_on_kline().ok_or(e)?
+            }
+            answer => answer?,
+        };
+        self.wire_known = true;
         // Never retain the previous ID after a short or blank identify reply.
         self.resident_profile = None;
         self.ecu_id = msg
@@ -254,6 +273,52 @@ impl SsmCan {
             .filter(|id| id.iter().any(|&b| b != 0))
             .map(|id| id.iter().map(|b| format!("{b:02X}")).collect());
         Ok(msg.data)
+    }
+
+    /// Leaves the PHY on K-Line only if an ECU answers there.
+    fn identify_on_kline(&mut self) -> Option<IsoTpPacket> {
+        match self.phy.set_transport(Transport::KLine) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                log::warn!("K-Line channel not available: {e}");
+                return None;
+            }
+        }
+        match self.request(&[SERVICE_IDENTIFY], RESP_IDENTIFY, 1000) {
+            Ok(msg) => {
+                log::info!("the ECU answers on K-Line");
+                Some(msg)
+            }
+            Err(e) => {
+                log::debug!("no ECU on K-Line either: {e}");
+                if let Err(e) = self.phy.set_transport(Transport::Can) {
+                    log::warn!("CAN channel not restored: {e}");
+                }
+                None
+            }
+        }
+    }
+
+    /// Refuse to stop an ECU that runs an engine or a moving car: a flash
+    /// kernel ends the application, and with it injection and ignition.
+    pub(crate) fn require_standstill(&mut self) -> Result<()> {
+        // engine speed (rpm x 4, two bytes) and vehicle speed (km/h)
+        let data = self
+            .read_addresses_bounded(&[0x0E, 0x0F, 0x10], 1000)
+            .map_err(|e| {
+                Error::Config(format!(
+                    "The ECU did not confirm that the engine is off ({e}). Nothing was started."
+                ))
+            })?;
+        match data[..] {
+            [0, 0, 0] => Ok(()),
+            [hi, lo, speed] => Err(Error::Config(format!(
+                "The engine runs or the car moves ({} rpm, {speed} km/h). Park, switch the engine off, turn the ignition back on and try again. Nothing was started.",
+                u16::from_be_bytes([hi, lo]) / 4
+            ))),
+            _ => Err(Error::BadResponse("engine speed reply too short".into())),
+        }
     }
 
     /// `A8` read-addresses: returns one byte per requested address.

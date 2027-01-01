@@ -94,7 +94,7 @@ fn destination_with(path: &Path, suffix: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// Physical full-ECU read over the DensoCAN kernel path. Read-only: it
+/// Physical full-ECU read with a flash kernel. Read-only: it
 /// never unlocks, writes or reflashes. The worker re-gates target
 /// identity, epoch and PHY capability; this layer gates policy,
 /// arguments and validated publication.
@@ -102,16 +102,10 @@ pub(crate) fn execute_physical(s: &Session, args: &Value) -> Result<Value, Strin
     if args.as_object().is_none_or(|fields| fields.len() != 4) {
         return Err("supply only profile, path, expected_ecu_id and connection_epoch".into());
     }
-    let profile = match args["profile"].as_str() {
-        Some(BackupProfile::NAME_SH7058) => BackupProfile::Sh7058DensoCan1MiB,
-        Some(BackupProfile::BUNDLED_READ) => BackupProfile::BundledSh7058Read,
-        _ => {
-            return Err(format!(
-                "explicitly select the {} profile",
-                BackupProfile::NAME_SH7058
-            ));
-        }
-    };
+    let profile = args["profile"]
+        .as_str()
+        .and_then(BackupProfile::from_name)
+        .ok_or("pass the flash_kernel profile that worker_status reports")?;
     let (expected_ecu_id, connection_epoch) = flash_target(args)?;
     let status = s.worker.status.load_full();
     if !status.connected || !profile.matches_target(status.denso_backup) {
@@ -203,7 +197,7 @@ pub(crate) fn execute_physical(s: &Session, args: &Value) -> Result<Value, Strin
         });
     }
     Ok(json!({
-        "source": "denso-can-kernel",
+        "source": profile_source(profile),
         "archive_path": archive.filter(|_| archive_error.is_none()),
         "archive_error": archive_error,
         "profile": profile.spec().name,
@@ -215,6 +209,14 @@ pub(crate) fn execute_physical(s: &Session, args: &Value) -> Result<Value, Strin
         "kernel_sha256": profile.kernel_sha256(),
         "ecu_power_cycle": "the ECU application resumes only after an ignition power-cycle",
     }))
+}
+
+/// The wire and method behind a flash image, for reports.
+pub(crate) fn profile_source(profile: BackupProfile) -> &'static str {
+    match profile.spec().transport {
+        rt_comms::phy::Transport::Can => "denso-can-kernel",
+        rt_comms::phy::Transport::KLine => "denso-kline-kernel",
+    }
 }
 
 fn archive_destination(dir: Option<&Path>, path: &Path) -> Result<Option<PathBuf>, String> {

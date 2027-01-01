@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 
+use rt_comms::ssm_can::denso_backup::BackupProfile;
 use rt_comms::worker::WorkerCommand;
 
 use crate::args::{req_bool, req_str};
@@ -50,10 +51,12 @@ const ALWAYS_CONFIRM: &[&str] = &[
 pub fn call(s: &Session, name: &str, args: &Value, caller: &str) -> Result<Value, String> {
     if caller != "ui"
         && name == crate::flash_backup::TOOL_PHYSICAL
-        && args["profile"].as_str()
-            == Some(rt_comms::ssm_can::denso_backup::BackupProfile::BUNDLED_READ)
+        && args["profile"].as_str() == Some(BackupProfile::BUNDLED_READ)
     {
-        return Err("Experimental bundled reads require manual selection in Diagnostics".into());
+        return Err(
+            "This kernel build is untested on hardware. Start its reads by hand in the Editor tab"
+                .into(),
+        );
     }
     let def = tools()
         .into_iter()
@@ -215,6 +218,13 @@ fn exec(s: &Session, name: &str, args: &Value) -> Result<Value, String> {
             "connection_epoch": st.connection_epoch,
             "mock_flash_profile": (st.connected && st.mock_flash_backup).then_some(rt_comms::mock_flash::FlashProfile::NAME),
             "ecu_backup_profile": st.denso_backup,
+            "flash_method": st.flash_method,
+            "flash_kernel": BackupProfile::detect_kernel(st.denso_backup).map(|k| json!({
+                "profile": k.profile.spec().name,
+                "file": k.profile.kernel_file(),
+                "sha256": k.profile.kernel_sha256(),
+                "write_blocked": k.write_blocked,
+            })),
             "write_unfinished": st.write_unfinished,
             "stored_diagnostics": if !st.connected { "disconnected" } else if st.simulated_diagnostics { "mock" } else if st.obd_candidate { "obd_experimental" } else { "unsupported" },
             "poll_errors": st.write_errors, "poll_timeouts": st.poll_timeouts,

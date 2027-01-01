@@ -87,7 +87,7 @@
     <div>
       <div class="label">Compatibility</div>
       <h2>Three ROMs tested <br>on the bench.</h2>
-      <p>We’ve tested three Subaru Legacy and Liberty calibrations, all on the same bench ECU. Match your ROM ID before choosing definitions or firmware. The WRX pictured above remains unverified.</p>
+      <p>We’ve tested three Subaru Legacy and Liberty calibrations, all on the same bench ECU. Match your ROM ID before choosing definitions or firmware. The WRX pictured above remains unverified. Reading and writing also work with other Subaru ECUs that your definitions cover, in the car or on a bench, but we haven’t tested them.</p>
       <p>RLiveTuner is an early prototype. Bench testing alone doesn’t establish that a tune is safe to run in a car.</p>
     </div>
     <dl>
@@ -113,13 +113,13 @@
   </div>
   <div id="questions">
     <h3>Frequently asked questions</h3>
-    <details><summary>What should I know before testing?</summary><p>RLiveTuner is experimental and comes without warranty to the extent permitted by law. A failed modification can leave an ECU unresponsive or cause engine damage. Start with the simulator and use a bench ECU for hardware testing.</p><p>You’re responsible for complying with local emissions, safety and road-use laws. Off-road use doesn’t automatically make a modification legal.</p></details>
-    <details><summary>What will the download include for ECU flashing?</summary><p>The desktop package includes eight FastECU kernels and their source. Only the SH7058 ISO 15765 build is available, for experimental reads of compatible ECUs. The other seven are for reference. Writes require a separate bench-tested kernel. Vehicle ROMs, firmware patches and definition packs are excluded. The <a href="https://github.com/Shamtam/MerpMod/tree/aijmod">MerpMod fork</a> is a reference for developers. It doesn’t include our complete bench configuration.</p></details>
+    <details><summary>What should I know before testing?</summary><p>RLiveTuner is experimental and comes without warranty to the extent permitted by law. A failed modification can leave an ECU unresponsive or cause engine damage. Start with the simulator. Before you flash a car, save its original ROM, connect a battery charger and know how you’d recover the ECU.</p><p>You’re responsible for complying with local emissions, safety and road-use laws. Off-road use doesn’t automatically make a modification legal.</p></details>
+    <details><summary>What will the download include for ECU flashing?</summary><p>The desktop package includes eight FastECU kernels and their source. RLiveTuner detects which one your ECU needs. The two K-Line kernels read and write, tested only with a simulated ECU. Over CAN the bundled kernel reads, and writes need a separate FastECU kernel that we’ve tested on hardware. The other five are for reference. Vehicle ROMs, firmware patches and definition packs are excluded. The <a href="https://github.com/Shamtam/MerpMod/tree/aijmod">MerpMod fork</a> is a reference for developers. It doesn’t include our complete bench configuration.</p></details>
     <details open><summary>Do I need MerpMod to log data?</summary><p>No. You can log data, review trouble codes and edit ROM files without it. Live tuning in RAM requires the project’s modified MerpMod firmware.</p></details>
     <details><summary>Can I use it without AI?</summary><p>Yes. Logging, diagnostics, log comparison and table editing work without an AI account. If you enable chat, you choose your provider. Provider fees may apply.</p></details>
     <details><summary>Can I connect my own AI tools?</summary><p>Yes. The built-in Model Context Protocol (MCP) server lets compatible assistants use the same tools as the in-app chat. You can review tool requests and set permissions.</p></details>
     <details><summary>Where can I download RLiveTuner?</summary><p>RLiveTuner is in early alpha. There’s no release to download yet. We’ll link to the first Windows release on GitHub here when it’s available.</p></details>
-    <details><summary>Can I use another Subaru ECU?</summary><p>Bench testing covers A2TB000N, A2UI001L and A2UG002T. Other ROMs remain unverified, even on the same model. Flashing and live tuning have separate requirements.</p><p>We’re looking for Subaru owners who can help test other ECUs on the bench. To participate, you’ll need access to a bench ECU and the tools and experience to recover it yourself if a failed modification leaves it unresponsive.</p></details>
+    <details><summary>Can I use another Subaru ECU?</summary><p>Yes, if your ECUFlash definitions list it with an SH7058 or SH7055 processor and a CAN or K-Line flash method. That includes many turbo models from 2004 on. Our hardware tests cover only A2TB000N, A2UI001L and A2UG002T. Flashing and live tuning have separate requirements.</p><p>We’re looking for Subaru owners who can help test other ECUs. To participate, you’ll need the tools and experience to recover the ECU yourself if a failed modification leaves it unresponsive.</p></details>
   </div>
 </section>
 

@@ -26,7 +26,37 @@ pub enum Framing {
     Reassembled,
 }
 
+/// The wire a PHY talks over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Can,
+    KLine,
+}
+
+/// What a flash kernel needs of a K-Line channel, besides SSM messages.
+pub trait KLine {
+    /// Change the speed, and drop what arrived at the old one.
+    fn set_baud(&mut self, baud: u32) -> Result<()>;
+    /// Send one kernel message, `BE EF <len16> ..`. The PHY adds the sum.
+    fn send_kernel(&mut self, sdu: &[u8]) -> Result<()>;
+    /// The next kernel message with a good sum, without that sum. A message
+    /// that is not complete yet stays queued for the next call.
+    fn recv_kernel(&mut self, timeout_ms: u32) -> Option<Vec<u8>>;
+}
+
 pub trait Phy: Send + std::any::Any {
+    /// The wire in use now.
+    fn transport(&self) -> Transport {
+        Transport::Can
+    }
+    /// Use the other wire from now on. False if there is none.
+    fn set_transport(&mut self, _transport: Transport) -> Result<bool> {
+        Ok(false)
+    }
+    /// The K-Line channel, while it is the wire in use.
+    fn kline(&mut self) -> Option<&mut dyn KLine> {
+        None
+    }
     /// Physical engine diagnostics over an initialized ISO15765 channel.
     fn supports_vehicle_info(&self) -> bool {
         false

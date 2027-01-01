@@ -78,4 +78,4 @@ Use the returned schemas for arguments. Check both JSON-RPC errors and the tool 
 | Diagnostics | `get_dtc_history` for saved reports, `list_dtcs` for cached Logger state |
 | Standalone logging | `list_logcfg_params`, `generate_logcfg` |
 
-For physical work use the [guided bench workflow](tuning.md). The experimental bundled read requires manual selection in the desktop UI.
+For physical work follow [how to read and write an ECU](tuning.md). `worker_status` reports the detected `flash_method` and `flash_kernel`. A read with the bundled CAN kernel has to be started in the desktop UI.

@@ -1,8 +1,8 @@
 # Set up a Subaru ECU on the bench
 
-[User guide](README.md) · [First session](start.md) · [Bench tuning workflow](tuning.md)
+[User guide](README.md) · [First session](start.md) · [Read, tune and write an ECU](tuning.md)
 
-**RLiveTuner primarily targets CAN bus vehicles.**
+You do not need a bench to use RLiveTuner. It connects to a car through the diagnostic socket, and [reading and writing](tuning.md) work there too. A bench lets you try things on an ECU that no car depends on.
 
 ## Bench-tested ROMs
 

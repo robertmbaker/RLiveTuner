@@ -5,7 +5,7 @@
 **SD LogCfg** generates a configuration for the OpenPort 2.0 to record independently on microSD. The **Record** button and marker triggers in the app are separate.
 
 1. Back up the card's existing configuration. Open **SD LogCfg** and select compatible logger XML if the tab has no definitions.
-2. Choose **Pick ECU**, enter an ECU ID, or use the connected ECU button. Confirm the ECU and protocol. The generator offers **CAN (ssmcan)** and **K-Line (ssmk)**. Generating K-Line text does not establish desktop K-Line flashing support.
+2. Choose **Pick ECU**, enter an ECU ID, or use the connected ECU button. Confirm the ECU and protocol. The generator offers **CAN (ssmcan)** and **K-Line (ssmk)**. This choice is about logging to the card only.
 3. Select **Defogger Switch**, **Engine Running (RPM > 0)** or **Always On**. Verify that the trigger exists for this ECU.
 
    ![Sample logger XML with CAN, Engine Running and three of 60 parameter slots used.](images/sd-settings.png)

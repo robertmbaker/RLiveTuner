@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crossbeam_channel::unbounded;
-use egui::Ui;
+use egui::{Color32, RichText, Ui};
 use serde_json::{Value, json};
 
 use rt_agent::hub::RomState;
@@ -314,8 +314,28 @@ impl RtApp {
         let directory_verified = observed && rt.directory_verified();
         let requires_refresh = observed && rt.requires_refresh;
         let has_rom = self.session.rom.lock().unwrap().is_some();
+        ui.horizontal(|ui| {
+            ui.heading("ECU RAM");
+            if directory_verified && self.workflow.live_matched(&self.session) {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.colored_label(theme::GOOD, "● Ready");
+                });
+            }
+        });
+        ui.add_space(8.);
+        ram_window_summary(ui, &rt, st.connected, directory_verified, requires_refresh);
+        if (directory_verified || requires_refresh)
+            && rt
+                .tables
+                .iter()
+                .any(|t| t.allocated || t.active || t.pending())
+        {
+            egui::CollapsingHeader::new("RAM table tree")
+                .default_open(true)
+                .show(ui, |ui| self.ram_table_tree(ui, &rt, directory_verified));
+        }
+        ui.add_space(8.);
         ui.horizontal_wrapped(|ui| {
-            ui.strong("ECU patch catalog & RAM window");
             let busy = self.rom_loading || self.ram_sync_rx.is_some();
             if ui
                 .add_enabled(
@@ -331,26 +351,14 @@ impl RtApp {
                 ui.spinner();
             }
         });
-        self.rom_check_row(ui);
-        ram_window_summary(ui, &rt, st.connected, directory_verified, requires_refresh);
+
         if observed && let Some(message) = &rt.last_error {
             ui.colored_label(theme::WARN, message);
         }
-        egui::CollapsingHeader::new("Patch capability evidence").show(ui, |ui| {
-            ui.label("MerpMod signatures identify installed features, not the currently selected mode. Reconnect to refresh.");
-            for row in rt_core::patch_catalog::catalog(&st, &rt) {
-                ui.label(format!(
-                    "{} — {}: {}",
-                    row.label,
-                    row.status.label(),
-                    row.evidence
-                ));
-            }
-        });
-        if directory_verified || requires_refresh {
-            egui::CollapsingHeader::new("RAM table tree")
-                .show(ui, |ui| self.ram_table_tree(ui, &rt, directory_verified));
-        }
+        ui.separator();
+        patch_evidence(ui, rt_core::patch_catalog::catalog(&st, &rt));
+        ui.separator();
+        self.rom_check_row(ui);
     }
 
     /// Whether the ECU holds the open ROM, and what to do if it does not.
@@ -360,7 +368,7 @@ impl RtApp {
         };
         let (color, text) = match check {
             RomCheck::Checksum(sum) => (
-                theme::MUTED,
+                theme::GOOD,
                 format!("ROM check passed: same calibration ID and checksum ({sum:08X})"),
             ),
             RomCheck::IdOnly => (
@@ -417,16 +425,14 @@ impl RtApp {
             .max_height(200.0)
             .show(ui, |ui| {
                 for (group, label) in groups.into_iter().enumerate() {
+                    if !rt.tables.iter().any(|t| listed(group, t)) {
+                        continue;
+                    }
                     egui::CollapsingHeader::new(label)
                         .default_open(true)
                         .show(ui, |ui| {
-                            let mut found = false;
                             for table in rt.tables.iter().filter(|t| listed(group, t)) {
-                                found = true;
                                 self.ram_table_row(ui, table, verified);
-                            }
-                            if !found {
-                                ui.label("None");
                             }
                         });
                 }
@@ -478,13 +484,10 @@ impl RtApp {
         let rom = self.session.rom.lock().unwrap();
         let rs = rom.as_ref()?;
         registry::ram_of_open_rom(&self.session, rs)?;
-        rs.store.roms[rs.rom_def_idx].tables.iter().position(|t| {
-            t.name.trim() == table.name
-                && t.supports_ram()
-                && t.fits(&rs.doc)
-                && t.addr.map(|a| (rs.doc.origin + a) & 0x00FF_FFFF) == Some(table.rom_addr)
-                && t.sizex * t.sizey * t.st.size() == table.num_bytes
-        })
+        rs.store.roms[rs.rom_def_idx]
+            .tables
+            .iter()
+            .position(|t| matches_slot(rs, t, table))
     }
 
     pub(super) fn close_map_windows(&mut self) {
@@ -495,6 +498,8 @@ impl RtApp {
     /// Forget what the windows and lists show for the ROM that was open.
     fn reset_map_views(&mut self) {
         self.table_sel = None;
+        self.editor_category = None;
+        self.table_scope = TableScope::All;
         self.close_map_windows();
         self.scale_sel.clear();
         self.edit_step.clear();
@@ -510,16 +515,128 @@ impl RtApp {
         if self.editor_workflow(ui) {
             return;
         }
-        self.rom_path_rows(ui);
-        self.open_close_row(ui);
-        ui.label(egui::RichText::new(&self.editor_note).color(theme::MUTED));
-        self.patch_catalog_and_window(ui);
-        self.save_row(ui);
+        let path = self
+            .session
+            .rom
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|rs| rs.doc.path.clone());
+        let has_rom = path.is_some();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(10., 6.);
+            let name = path
+                .as_ref()
+                .and_then(|p| p.as_ref()?.file_name()?.to_str())
+                .unwrap_or("ROM & definitions");
+            if ui
+                .add(egui::Button::new(RichText::new(format!("▾  {name}")).color(BLUE)).truncate())
+                .on_hover_text("Choose ROM and definitions")
+                .clicked()
+            {
+                self.editor_files_open = !self.editor_files_open;
+            }
+            if matches!(
+                registry::ecu_rom_check(&self.session),
+                Some(RomCheck::Checksum(_))
+            ) {
+                ui.colored_label(theme::GOOD, "✓ ROM matched");
+            }
+            if has_rom {
+                if ui.button("Compare ROM…").clicked() {
+                    self.open_rom_compare();
+                }
+                if ui.button("Definitions…").clicked() {
+                    self.editor_files_open = !self.editor_files_open;
+                }
+                ui.separator();
+                self.save_row(ui);
+            }
+            self.editor_actions(ui, false);
+        });
+        if !has_rom || self.editor_files_open {
+            self.rom_path_rows(ui);
+            self.open_close_row(ui);
+        } else {
+            self.save_defs_if_changed();
+        }
+        if !self.editor_note.is_empty() {
+            ui.colored_label(theme::MUTED, &self.editor_note);
+        }
         ui.separator();
-        // Map contents belong exclusively to their native windows.
-        if let Some(i) = self.table_list(ui) {
+        ui.add_space(7.);
+        let wide = ui.available_width() >= 990.0;
+        if !wide {
+            egui::CollapsingHeader::new("ECU RAM & patch evidence").show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(ui.available_height() * 0.45)
+                    .show(ui, |ui| self.ram_sidebar(ui, 0.));
+            });
+            if self.workflow.live_matched(&self.session) {
+                ui.colored_label(
+                    theme::WARN,
+                    "Power loss erases RAM edits. Capture and write before shutdown.",
+                );
+            }
+        }
+        let size = ui.available_size();
+        let sidebar = if wide {
+            (size.x * 0.245).clamp(295., 350.)
+        } else {
+            0.
+        };
+        let mut clicked = None;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.;
+            let w = size.x
+                - sidebar
+                - if wide {
+                    2. * ui.spacing().item_spacing.x + 6.
+                } else {
+                    0.
+                };
+            column(ui, w, size.y, |ui| clicked = self.table_list(ui));
+            if wide {
+                ui.separator();
+                column(ui, sidebar, size.y, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("ecu_sidebar")
+                        .show(ui, |ui| self.ram_sidebar(ui, size.y));
+                });
+            }
+        });
+        if let Some(i) = clicked {
             self.open_map(ui.ctx(), i);
         }
+    }
+
+    fn ram_sidebar(&mut self, ui: &mut Ui, height: f32) {
+        let top = ui.cursor().top();
+        self.patch_catalog_and_window(ui);
+        let st = self.session.worker.status.load_full();
+        if !self.workflow.live_matched(&self.session)
+            && (!st.connected || st.denso_backup.is_none() || self.workflow.awaiting_key_cycle())
+        {
+            return;
+        }
+        // Leave room for the warning and both capture actions at the foot of the sidebar.
+        let remaining = height - (ui.cursor().top() - top);
+        ui.add_space((remaining - 153.).max(10.));
+        egui::Frame::group(ui.style())
+            .inner_margin(12)
+            .fill(Color32::from_gray(41))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical(|ui| self.editor_actions(ui, true));
+                if self.workflow.live_matched(&self.session)
+                    && ui
+                        .button("Capture RAM to file…")
+                        .on_hover_text("Save a new revision without writing the ECU")
+                        .clicked()
+                {
+                    self.prepare_edited_rom(true, false);
+                }
+            });
     }
 
     fn poll_rom_open(&mut self) {
@@ -550,6 +667,7 @@ impl RtApp {
         } else {
             self.workflow.observe_open(v, &self.session);
         }
+        self.editor_files_open = false;
         self.editor_note = rom_opened_note(v);
         self.reset_map_views();
         let wanted = std::mem::take(&mut self.startup_map);
@@ -682,7 +800,7 @@ impl RtApp {
                 self.reset_map_views();
                 self.editor_note = "ROM closed".into();
             }
-            if ui.button("Compare ROM…").clicked() {
+            if self.session.rom.lock().unwrap().is_none() && ui.button("Compare ROM…").clicked() {
                 self.open_rom_compare();
             }
         });
@@ -700,108 +818,303 @@ impl RtApp {
         let Some((edited_n, unsaved)) = edits else {
             return;
         };
-        ui.horizontal(|ui| {
-            if ui.button("Save ROM").clicked() {
-                self.save_rom_now(None);
-            }
-            if ui.button("Save as…").clicked() {
-                let mut dialog = rfd::FileDialog::new();
-                if let Ok(Some(dir)) = self
-                    .session
-                    .vehicle_rom_dir(&self.session.worker.status.load())
-                {
-                    dialog = dialog.set_directory(dir);
-                }
-                if let Some(p) = dialog
-                    .add_filter("ROM image", &["hex", "bin"])
-                    .set_title("Save ROM as")
-                    .save_file()
-                {
-                    self.save_rom_now(Some(p.display().to_string()));
-                }
-            }
-            if self.workflow.live_matched(&self.session)
-                && ui
-                    .button("Capture RAM to file…")
-                    .on_hover_text("Save a new revision without writing the ECU")
-                    .clicked()
+
+        if ui.button("Save ROM").clicked() {
+            self.save_rom_now(None);
+        }
+        if ui.button("Save as…").clicked() {
+            let mut dialog = rfd::FileDialog::new();
+            if let Ok(Some(dir)) = self
+                .session
+                .vehicle_rom_dir(&self.session.worker.status.load())
             {
-                self.prepare_edited_rom(true, false);
+                dialog = dialog.set_directory(dir);
             }
-            ui.colored_label(
-                if unsaved { theme::WARN } else { theme::MUTED },
-                format!(
-                    "{edited_n} edited location(s){}",
-                    match (unsaved, edited_n) {
-                        (true, _) => " — unsaved",
-                        (false, 0) => "",
-                        (false, _) => " — saved",
-                    }
-                ),
-            );
-        });
+            if let Some(p) = dialog
+                .add_filter("ROM image", &["hex", "bin"])
+                .set_title("Save ROM as")
+                .save_file()
+            {
+                self.save_rom_now(Some(p.display().to_string()));
+            }
+        }
+        ui.colored_label(
+            if unsaved { theme::WARN } else { theme::MUTED },
+            format!(
+                "{edited_n} edited location(s){}",
+                match (unsaved, edited_n) {
+                    (true, _) => " — unsaved",
+                    (false, 0) => "",
+                    (false, _) => " — saved",
+                }
+            ),
+        );
     }
 
     /// The open ROM's tables, grouped by category. Returns the one clicked.
     fn table_list(&mut self, ui: &mut Ui) -> Option<usize> {
-        let mut clicked = None;
-        ui.push_id("map_tables", |ui| {
-            ui.add_sized(
-                [ui.available_width(), 20.0],
-                egui::TextEdit::singleline(&mut self.table_filter).hint_text("filter tables…"),
-            );
-            ui.checkbox(&mut self.show_undefined, "show tables not in this ROM")
-                .on_hover_text(
-                    "the defs list every table any ROM of this family could have;\n\
-                         ones this ROM lacks are hidden unless enabled",
-                );
-            if self.rom_loading {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spinner();
-                    ui.colored_label(theme::MUTED, "loading ROM…");
-                });
-                return;
+        if self.rom_loading {
+            ui.spinner();
+            return None;
+        }
+        let guard = self.session.rom.lock().unwrap();
+        let Some(rs) = guard.as_ref() else {
+            ui.label("Open a ROM to browse its tables.");
+            return None;
+        };
+        let rt = registry::ram_of_open_rom(&self.session, rs);
+        let mut rows = table_rows(rs, self.show_undefined);
+        if let Some(rt) = rt.as_deref() {
+            for row in &mut rows {
+                if let Some(slot) = rt
+                    .tables
+                    .iter()
+                    .find(|slot| matches_slot(rs, row.table, slot))
+                {
+                    row.in_ram = rt.directory_verified() && slot.allocated;
+                    row.active = row.in_ram && slot.active;
+                    row.pending = slot.pending();
+                }
             }
-            let g = self.session.rom.lock().unwrap();
-            let Some(rs) = g.as_ref() else {
-                ui.colored_label(theme::MUTED, "no ROM open");
-                return;
-            };
-            let filter = self.table_filter.to_lowercase();
-            let rows = table_rows(rs, &filter, self.show_undefined);
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for group in rows.chunk_by(|a, b| a.table.category == b.table.category) {
-                        let category = group[0].table.category.as_str();
-                        let name = if category.trim().is_empty() {
-                            "uncategorized"
-                        } else {
-                            category
-                        };
-                        egui::CollapsingHeader::new(format!("{name}  ({})", group.len()))
-                            .id_salt(("catgrp", category))
-                            // collapsed by default for scanning; a
-                            // filter that surfaces rows here forces
-                            // the group open so matches are visible
-                            .default_open(false)
-                            // None = remember per-category state
-                            .open((!filter.is_empty()).then_some(true))
-                            .show(ui, |ui| {
-                                for row in group {
-                                    let selected = self.table_sel == Some(row.index);
-                                    if row.show(ui, selected) {
-                                        clicked = Some(row.index);
-                                    }
+        }
+        // A category may disappear when undefined tables are hidden.
+        if self
+            .editor_category
+            .as_deref()
+            .is_some_and(|cat| !rows.iter().any(|r| r.table.category == cat))
+        {
+            self.editor_category = None;
+        }
+        let mut clicked = None;
+        let size = ui.available_size();
+        ui.horizontal_top(|ui| {
+            let mut selection = None;
+            if size.x >= 660. {
+                let width = (size.x * 0.29).clamp(205., 300.);
+                column(ui, width, size.y, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("Categories");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.weak(format!(
+                                "{} editable",
+                                rows.iter().filter(|r| r.editable).count()
+                            ));
+                        });
+                    });
+                    ui.add_space(6.);
+                    if ui
+                        .selectable_label(self.editor_category.is_none(), "All categories")
+                        .clicked()
+                    {
+                        selection = Some(None);
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("categories")
+                        .max_height((ui.available_height() - 34.).max(0.))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for group in rows.chunk_by(same_category) {
+                                let category = group[0].table.category.as_str();
+                                if category_button(
+                                    ui,
+                                    category,
+                                    group.len(),
+                                    self.editor_category.as_deref() == Some(category),
+                                ) {
+                                    selection = Some(Some(category.to_owned()));
                                 }
+                            }
+                        });
+                    ui.checkbox(&mut self.show_undefined, "Show tables not in this ROM");
+                });
+                ui.separator();
+            }
+            column(ui, ui.available_width(), size.y, |ui| {
+                if size.x < 660. {
+                    egui::ComboBox::from_id_salt("category_picker")
+                        .selected_text(
+                            self.editor_category
+                                .as_deref()
+                                .map(category_name)
+                                .unwrap_or("All categories"),
+                        )
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(self.editor_category.is_none(), "All categories")
+                                .clicked()
+                            {
+                                selection = Some(None);
+                            }
+                            for group in rows.chunk_by(same_category) {
+                                let cat = group[0].table.category.as_str();
+                                if ui
+                                    .selectable_label(
+                                        self.editor_category.as_deref() == Some(cat),
+                                        category_name(cat),
+                                    )
+                                    .clicked()
+                                {
+                                    selection = Some(Some(cat.to_owned()));
+                                }
+                            }
+                        });
+                    ui.checkbox(&mut self.show_undefined, "Show tables not in this ROM");
+                }
+                let mut reset_scroll = selection.is_some();
+                if let Some(category) = selection {
+                    self.editor_category = category;
+                    self.table_filter.clear();
+                    self.table_scope = TableScope::All;
+                }
+                if let Some(category) = &self.editor_category {
+                    rows.retain(|r| &r.table.category == category);
+                }
+                ui.horizontal(|ui| {
+                    reset_scroll |= ui
+                        .add_sized(
+                            [(ui.available_width() - 97.).max(70.), 27.],
+                            egui::TextEdit::singleline(&mut self.table_filter)
+                                .hint_text("Filter tables…"),
+                        )
+                        .changed();
+                    if ui.button("Clear filters").clicked() {
+                        self.table_filter.clear();
+                        self.table_scope = TableScope::All;
+                        reset_scroll = true;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.;
+                    for (scope, name, color) in [
+                        (TableScope::All, "All tables", BLUE),
+                        (TableScope::Ram, "In RAM", theme::GOOD),
+                        (TableScope::Pending, "Pending", theme::WARN),
+                        (TableScope::Edited, "Edited", LILAC),
+                    ] {
+                        let count = rows.iter().filter(|r| scope.includes(r)).count();
+                        let response = ui.add(
+                            egui::Button::new(
+                                RichText::new(format!("{name}  {count}")).color(color),
+                            )
+                            .frame(false),
+                        );
+                        if self.table_scope == scope {
+                            ui.painter().hline(
+                                response.rect.x_range(),
+                                response.rect.bottom(),
+                                egui::Stroke::new(2., color),
+                            );
+                        }
+                        if response.clicked() {
+                            self.table_scope = scope;
+                            reset_scroll = true;
+                        }
+                    }
+                    if ui.available_width() > 205. {
+                        ui.weak("Opens in a separate window");
+                    }
+                });
+                ui.add_space(5.);
+                let filter = self.table_filter.trim().to_lowercase();
+                rows.retain(|r| {
+                    self.table_scope.includes(r)
+                        && (filter.is_empty()
+                            || r.table.name.to_lowercase().contains(&filter)
+                            || r.table.category.to_lowercase().contains(&filter))
+                });
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt("map_tables")
+                    .auto_shrink([false, false]);
+                if reset_scroll {
+                    scroll = scroll.vertical_scroll_offset(0.);
+                }
+                scroll.show(ui, |ui| {
+                    for group in rows.chunk_by(same_category) {
+                        let cat = category_name(&group[0].table.category);
+                        egui::Frame::new()
+                            .fill(Color32::from_gray(48))
+                            .corner_radius(4)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.strong(cat);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.weak(format!(
+                                                "{} {}",
+                                                group.len(),
+                                                if group.len() == 1 { "table" } else { "tables" }
+                                            ));
+                                        },
+                                    );
+                                });
                             });
+                        for row in group {
+                            if row.show(ui, self.table_sel == Some(row.index)) {
+                                clicked = Some(row.index);
+                            }
+                        }
+                        ui.add_space(4.);
                     }
                     if rows.is_empty() {
-                        ui.colored_label(theme::MUTED, "no tables match");
+                        ui.weak("No tables match");
                     }
                 });
+            });
         });
         clicked
+    }
+}
+
+fn patch_evidence(ui: &mut Ui, capabilities: [rt_core::patch_catalog::Capability; 6]) {
+    use rt_core::patch_catalog::Evidence;
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.), egui::Sense::hover());
+        let center = rect.center();
+        let stroke = egui::Stroke::new(1.4, LILAC);
+        ui.painter().rect_stroke(rect.shrink(3.), 2., stroke, egui::StrokeKind::Inside);
+        for side in [-1., 1.] {
+            for offset in [-2., 2.] {
+                for dir in [egui::vec2(side,0.),egui::vec2(0.,side)] {
+                    let pin = center + dir.rot90() * offset;
+                    ui.painter().line_segment([pin+dir*5.,pin+dir*7.],stroke);
+                }
+            }
+        }
+        ui.strong("Patch capability evidence")
+            .on_hover_text("MerpMod signatures identify installed features, not the selected mode. Reconnect to refresh.");
+    });
+    for row in capabilities {
+        let (icon, color, status) = match row.status {
+            Evidence::Verified => ("✓", theme::GOOD, "installed"),
+            Evidence::NotDetected => ("×", theme::MUTED, "not found"),
+            Evidence::Advertised => ("◇", theme::WARN, "advertised"),
+            Evidence::Unknown => ("?", theme::MUTED, "unknown"),
+        };
+        let name = match row.id {
+            "dynamic_ram_tuning" => "RAM live tuning",
+            "dynamic_push_v2" => "Push logging",
+            "si_drive_maps" => "SI-Drive map selection",
+            _ => row.label,
+        };
+        let response = ui
+            .horizontal(|ui| {
+                ui.add_sized(
+                    [16., 22.],
+                    egui::Label::new(RichText::new(icon).color(color).size(16.)),
+                );
+                ui.label(name);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.colored_label(theme::POLL, status);
+                });
+            })
+            .response;
+        response.on_hover_ui(|ui| {
+            ui.strong(format!("{} · {}", row.label, row.status.label()));
+            ui.label(row.evidence);
+        });
     }
 }
 
@@ -825,15 +1138,30 @@ fn ram_window_summary(
     } else if verified {
         let allocated = count(|t| t.allocated);
         let active = count(|t| t.active);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!(
-                "{allocated} allocated · {active} active · {pending} pending"
-            ));
-            ui.label(match (rt.remaining_bytes, rt.window_bytes()) {
-                (Some(free), Some(total)) => format!("{free} / {total} bytes remaining"),
-                _ => "Remaining capacity unknown (layout not verified)".into(),
+        egui::Frame::group(ui.style())
+            .inner_margin(12)
+            .fill(Color32::from_gray(41))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                match (rt.remaining_bytes, rt.window_bytes()) {
+                    (Some(free), Some(total)) if total > 0 && free <= total as usize => {
+                        ui.horizontal(|ui| {
+                            ram_gauge(ui, 1. - free as f32 / total as f32);
+                            ui.vertical(|ui| {
+                                ui.strong(format!("{free} B free"));
+                                ui.weak(format!("{} / {total} B used", total as usize - free));
+                                ui.colored_label(theme::GOOD, format!("{active} active"));
+                                ui.colored_label(theme::WARN, format!("{pending} pending"));
+                            });
+                        });
+                    }
+                    _ => {
+                        ui.weak("Remaining capacity unknown");
+                        ui.label(format!("{active} active · {pending} pending"));
+                    }
+                }
+                ui.weak(format!("{allocated} allocated"));
             });
-        });
     } else {
         ui.colored_label(
             theme::MUTED,
@@ -886,22 +1214,20 @@ struct TableRow<'a> {
     table: &'a TableDef,
     editable: bool,
     modified: bool,
+    in_ram: bool,
+    active: bool,
+    pending: bool,
 }
 
 /// The tables to list, sorted by category then name for easy scanning.
-fn table_rows<'a>(rs: &'a RomState, filter: &str, show_undefined: bool) -> Vec<TableRow<'a>> {
-    let matches = |t: &TableDef| {
-        [&t.name, &t.category]
-            .iter()
-            .any(|s| s.to_lowercase().contains(filter))
-    };
+fn table_rows(rs: &RomState, show_undefined: bool) -> Vec<TableRow<'_>> {
     let mut rows: Vec<TableRow> = rs.store.roms[rs.rom_def_idx]
         .tables
         .iter()
         .enumerate()
         .filter_map(|(index, table)| {
             let editable = table.complete() && table.fits(&rs.doc);
-            if !(editable || show_undefined) || !matches(table) {
+            if !(editable || show_undefined) {
                 return None;
             }
             let modified = RomDoc::table_span(table).iter().any(|(a, len)| {
@@ -915,12 +1241,17 @@ fn table_rows<'a>(rs: &'a RomState, filter: &str, show_undefined: bool) -> Vec<T
                 table,
                 editable,
                 modified,
+                in_ram: false,
+                active: false,
+                pending: false,
             })
         })
         .collect();
     rows.sort_by(|a, b| {
-        let key = |r: &TableRow<'a>| (r.table.category.as_str(), r.table.name.trim());
-        key(a).cmp(&key(b))
+        a.table
+            .category
+            .cmp(&b.table.category)
+            .then_with(|| a.table.name.trim().cmp(b.table.name.trim()))
     });
     rows
 }
@@ -942,7 +1273,80 @@ impl TableRow<'_> {
         } else {
             theme::FG
         };
-        let re = ui.selectable_label(selected, egui::RichText::new(label).color(color).size(12.0));
+        let (rect, re) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 29.), egui::Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return false;
+        }
+        let painter = ui.painter();
+        if selected || re.hovered() {
+            painter.rect_filled(
+                rect,
+                4.,
+                if selected {
+                    ui.visuals().selection.bg_fill
+                } else {
+                    theme::BUTTON
+                },
+            );
+        }
+        let right = rect.right_center();
+        let font = egui::FontId::proportional(13.);
+        let (state, tint) = if self.pending {
+            ("Pending", theme::WARN)
+        } else if self.active {
+            ("Active", theme::GOOD)
+        } else if self.in_ram {
+            ("In RAM", BLUE)
+        } else if self.editable {
+            ("ROM", theme::MUTED)
+        } else {
+            ("Undefined", theme::MUTED)
+        };
+        if self.editable {
+            let tip = right - egui::vec2(9., 4.);
+            let stroke = egui::Stroke::new(1.4, BLUE);
+            for delta in [egui::vec2(-8., 8.), egui::vec2(-6., 0.), egui::vec2(0., 6.)] {
+                painter.line_segment([tip, tip + delta], stroke);
+            }
+        }
+        let mut end = rect.right() - 6.;
+        if rect.width() > 235. {
+            if self.pending || self.in_ram {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(right - egui::vec2(57., 0.), egui::vec2(63., 20.)),
+                    4.,
+                    tint.gamma_multiply(0.14),
+                );
+            }
+            painter.text(
+                right - egui::vec2(57., 0.),
+                egui::Align2::CENTER_CENTER,
+                state,
+                font.clone(),
+                tint,
+            );
+            end -= 87.;
+        }
+        if rect.width() > 355. {
+            painter.text(
+                right - egui::vec2(125., 0.),
+                egui::Align2::CENTER_CENTER,
+                format!("{} × {}", t.sizex, t.sizey),
+                font.clone(),
+                theme::MUTED,
+            );
+            end -= 67.;
+        }
+        let mut clip = rect;
+        clip.max.x = end.min(rect.right() - 24.);
+        painter.with_clip_rect(clip).text(
+            rect.left_center() + egui::vec2(5., 0.),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            color,
+        );
         let re = re.on_hover_text(format!(
             "{}{}\naddr {:?} {}x{} {}",
             t.category,
@@ -958,4 +1362,175 @@ impl TableRow<'_> {
         ));
         re.clicked() && self.editable
     }
+}
+
+const BLUE: Color32 = Color32::from_rgb(119, 199, 255);
+const LILAC: Color32 = Color32::from_rgb(196, 165, 255);
+
+#[derive(Default, PartialEq, Copy, Clone)]
+pub(super) enum TableScope {
+    #[default]
+    All,
+    Ram,
+    Pending,
+    Edited,
+}
+impl TableScope {
+    fn includes(self, r: &TableRow<'_>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Ram => r.in_ram,
+            Self::Pending => r.pending,
+            Self::Edited => r.modified,
+        }
+    }
+}
+
+fn matches_slot(rs: &RomState, t: &TableDef, slot: &RamTableStatus) -> bool {
+    t.name.trim() == slot.name
+        && t.supports_ram()
+        && t.fits(&rs.doc)
+        && t.addr.map(|a| (rs.doc.origin + a) & 0x00FF_FFFF) == Some(slot.rom_addr)
+        && t.sizex * t.sizey * t.st.size() == slot.num_bytes
+}
+
+fn column(ui: &mut Ui, width: f32, height: f32, add: impl FnOnce(&mut Ui)) {
+    let size = egui::vec2(width.max(1.), height.max(1.));
+    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.set_width(size.x);
+        ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+        add(ui);
+    });
+}
+
+fn same_category(a: &TableRow<'_>, b: &TableRow<'_>) -> bool {
+    a.table.category == b.table.category
+}
+fn category_name(cat: &str) -> &str {
+    if cat.trim().is_empty() {
+        "uncategorized"
+    } else {
+        cat
+    }
+}
+
+fn category_button(ui: &mut Ui, cat: &str, count: usize, selected: bool) -> bool {
+    let name = category_name(cat);
+    let (symbol, color) = if name.contains("Fuel") {
+        ("◆", theme::GOOD)
+    } else if name.contains("Ignition") || name.contains("Timing") {
+        ("⚡", theme::WARN)
+    } else if name.contains("Diagnostic") {
+        ("⚠", theme::BAD)
+    } else if name.contains("Boost") {
+        ("◉", BLUE)
+    } else {
+        ("◇", LILAC)
+    };
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if selected || response.hovered() {
+            p.rect_filled(
+                rect,
+                4.,
+                if selected {
+                    ui.visuals().selection.bg_fill
+                } else {
+                    theme::BUTTON
+                },
+            );
+        }
+        let font = egui::FontId::proportional(13.);
+        let center = rect.left_center() + egui::vec2(9., 0.);
+        let stroke = egui::Stroke::new(1.4, color);
+        if name.contains("Boost") {
+            let arc = (0..=20)
+                .map(|n| {
+                    center
+                        + egui::Vec2::angled(std::f32::consts::PI * (0.85 + n as f32 * 0.065)) * 6.
+                })
+                .collect();
+            p.add(egui::Shape::line(arc, stroke));
+            p.line_segment([center, center + egui::vec2(3., -3.)], stroke);
+        } else if name.contains("Fuel") {
+            p.circle_stroke(center + egui::vec2(0., 2.), 4., stroke);
+            p.line_segment(
+                [center + egui::vec2(-3., -1.), center - egui::vec2(0., 6.)],
+                stroke,
+            );
+            p.line_segment(
+                [center + egui::vec2(3., -1.), center - egui::vec2(0., 6.)],
+                stroke,
+            );
+        } else {
+            p.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                symbol,
+                font.clone(),
+                color,
+            );
+        }
+        p.text(
+            rect.right_center() - egui::vec2(5., 0.),
+            egui::Align2::RIGHT_CENTER,
+            count,
+            font.clone(),
+            theme::MUTED,
+        );
+        let mut clip = rect;
+        clip.max.x -= 34.;
+        p.with_clip_rect(clip).text(
+            rect.left_center() + egui::vec2(24., 0.),
+            egui::Align2::LEFT_CENTER,
+            name,
+            font,
+            theme::FG,
+        );
+    }
+    response.on_hover_text(name).clicked()
+}
+
+fn ram_gauge(ui: &mut Ui, used: f32) {
+    use std::f32::consts::PI;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(100., 90.), egui::Sense::hover());
+    let center = rect.center() + egui::vec2(0., 4.);
+    for (fraction, color) in [
+        (1., theme::BUTTON),
+        (
+            used,
+            if used >= 0.9 {
+                theme::WARN
+            } else {
+                theme::GOOD
+            },
+        ),
+    ] {
+        if fraction <= 0. {
+            continue;
+        }
+        let points = (0..=64)
+            .map(|i| {
+                center + egui::Vec2::angled(PI * (0.75 + 1.5 * fraction * i as f32 / 64.)) * 41.
+            })
+            .collect();
+        ui.painter()
+            .add(egui::Shape::line(points, egui::Stroke::new(7., color)));
+    }
+    ui.painter().text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        format!("{:.0}%", used * 100.),
+        egui::FontId::proportional(21.),
+        theme::FG,
+    );
+    ui.painter().text(
+        center + egui::vec2(0., 19.),
+        egui::Align2::CENTER_CENTER,
+        "used",
+        egui::FontId::proportional(12.),
+        theme::MUTED,
+    );
 }

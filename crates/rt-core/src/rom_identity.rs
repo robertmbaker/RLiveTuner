@@ -52,13 +52,29 @@ pub struct ChecksumError {
     pub required: u32,
 }
 
-/// Every checksum that does not match. The table at 0xFFB80 has 17 records:
-/// the first covers nearly the whole ROM, the others single calibration areas,
-/// and unused ones start and end at 0. `None` if the image has no such table.
+/// The checksum table of a Subaru Denso image stands this far before its end,
+/// both in a 1 MiB SH7058 image (0xFFB80) and in a 512 KiB SH7055 one (0x7FB80).
+const TABLE_FROM_END: usize = 0x480;
+/// The first record ends this far before the table.
+const SUM_END_BEFORE_TABLE: usize = 0x88;
+
+/// Every checksum that does not match. The table has 17 records: the first
+/// covers nearly the whole ROM, the others single calibration areas, and
+/// unused ones start and end at 0. `None` if the image has no such table.
 pub fn checksum_errors(image: &[u8]) -> Option<Vec<ChecksumError>> {
     const RECORDS: usize = 17;
-    let table = A2TB_CHECKSUM_STORE - 8;
-    flashed_checksum(image)?;
+    if !matches!(image.len(), 0x8_0000 | 0x10_0000) {
+        return None;
+    }
+    let table = image.len() - TABLE_FROM_END;
+    let whole = (A2TB_CHECKSUM_SUM_START, table - SUM_END_BEFORE_TABLE - 1);
+    if (
+        word(image, table)? as usize,
+        word(image, table + 4)? as usize,
+    ) != whole
+    {
+        return None;
+    }
     let mut errors = Vec::new();
     for at in (table..).step_by(12).take(RECORDS) {
         let (start, last) = (word(image, at)? as usize, word(image, at + 4)? as usize);
@@ -171,13 +187,29 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs RLIVETUNER_TEST_ROMS, a folder of stock SH7058 images"]
+    fn a_512_kib_image_has_its_table_at_its_own_end() {
+        let mut image = vec![0u8; 0x8_0000];
+        image[0x7FB80..0x7FB84].copy_from_slice(&0x2000u32.to_be_bytes());
+        image[0x7FB84..0x7FB88].copy_from_slice(&0x7_FAF7u32.to_be_bytes());
+        image[0x7FAF4..0x7FAF8].copy_from_slice(&5u32.to_be_bytes());
+        let errors = fix_checksums(&mut image).unwrap();
+        assert_eq!((errors.len(), errors[0].store), (1, 0x7FB88));
+        assert_eq!(errors[0].required, A2TB_CHECKSUM_MAGIC - 5);
+        assert_eq!(checksum_errors(&image), Some(vec![]));
+        // the same table in an image of another size means nothing
+        image.resize(0x10_0000, 0);
+        assert_eq!(checksum_errors(&image), None);
+        assert_eq!(checksum_errors(&image[..0x100]), None);
+    }
+
+    #[test]
+    #[ignore = "needs RLIVETUNER_TEST_ROMS, a folder of stock SH7055 and SH7058 images"]
     fn stock_images_have_no_checksum_error() {
         let dir = std::env::var_os("RLIVETUNER_TEST_ROMS").unwrap();
         let mut count = 0;
         for entry in std::fs::read_dir(dir).unwrap() {
             let image = std::fs::read(entry.unwrap().path()).unwrap();
-            if image.len() == 0x10_0000 {
+            if matches!(image.len(), 0x8_0000 | 0x10_0000) {
                 assert_eq!(checksum_errors(&image), Some(vec![]));
                 count += 1;
             }

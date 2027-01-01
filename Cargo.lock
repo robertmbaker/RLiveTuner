@@ -3292,7 +3292,7 @@ dependencies = [
 
 [[package]]
 name = "rt-agent"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -3307,7 +3307,7 @@ dependencies = [
 
 [[package]]
 name = "rt-app"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -3325,7 +3325,7 @@ dependencies = [
 
 [[package]]
 name = "rt-comms"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
@@ -3339,7 +3339,7 @@ dependencies = [
 
 [[package]]
 name = "rt-core"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "quick-xml 0.42.0",
  "serde",

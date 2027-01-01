@@ -105,6 +105,7 @@ struct Rom<'a, F> {
 struct Routine {
     /// Where the calls go, if that is known.
     calls: Vec<Option<u32>>,
+    first_call: Option<u32>,
     /// Constants that are loaded.
     constants: Vec<u32>,
     /// RAM addresses of which one byte is read.
@@ -202,6 +203,7 @@ impl<F: FnMut(&[u32]) -> Option<Vec<u8>>> Rom<'_, F> {
                 }
                 // jsr @Rn
                 _ if op & 0xF0FF == 0x400B => {
+                    out.first_call.get_or_insert(at);
                     out.calls.push(registers[n]);
                     registers[..8].fill(None);
                 }
@@ -258,8 +260,8 @@ impl<F: FnMut(&[u32]) -> Option<Vec<u8>>> Rom<'_, F> {
         if first != stock_reset {
             return Ok(UNRECOGNIZED);
         }
-        // The setup must only clear that RAM when the ECU ID in it is not the
-        // one in the ROM.
+        // Older builds identify the saved RAM by ECU ID. Newer builds use
+        // the ROM checksum and call a settings check before the reset.
         let setup = self.routine(setup, |r| !r.calls.is_empty())?;
         let (limit, old_limit) = match limit {
             Some(limit) if !stock_limit => limit,
@@ -274,13 +276,26 @@ impl<F: FnMut(&[u32]) -> Option<Vec<u8>>> Rom<'_, F> {
         };
         if !(is_ram(limit) && limit < old_limit)
             || !setup.conditional
-            || !setup.constants.contains(&self.hooks.ecu_id)
-            || !matches!(setup.calls[..], [Some(clear)] if is_code(clear))
+            || !matches!(setup.calls[..], [Some(target)] if is_code(target))
         {
             return Ok(UNRECOGNIZED);
         }
-        // The address of MerpMod's variables, which start with that ECU ID.
+        let checksum = setup
+            .constants
+            .contains(&(crate::rom_identity::A2TB_CHECKSUM_STORE as u32));
+        if checksum {
+            if !self.checksum_guard(&setup)? {
+                return Ok(UNRECOGNIZED);
+            }
+        } else if !setup.constants.contains(&self.hooks.ecu_id) {
+            return Ok(UNRECOGNIZED);
+        }
+        // The reset limit must leave the variables above it.
         Ok(match setup.ram().next() {
+            Some(variables) if variables > limit && checksum => (
+                Evidence::Verified,
+                "Reset preserves MerpMod RAM and checks the ROM checksum, hard reset flag and saved RAM checksum before reuse",
+            ),
             Some(variables) if variables > limit => (
                 Evidence::Verified,
                 "The reset leaves MerpMod's RAM alone, and MerpMod clears it only for another ECU ID",
@@ -290,6 +305,63 @@ impl<F: FnMut(&[u32]) -> Option<Vec<u8>>> Rom<'_, F> {
             ),
             None => UNRECOGNIZED,
         })
+    }
+
+    /// A2TB InitRamVariables with RAM_SETTINGS_CHECK. Follow the two
+    /// branches into ResetRamVariables and the equal-checksum branch past
+    /// it. Neither the linked functions nor the checksum value are fixed.
+    fn checksum_guard(&mut self, setup: &Routine) -> Outcome<bool> {
+        use crate::rom_identity::{
+            A2TB_CHECKSUM_STORE, A2TB_CHECKSUM_SUM_END, A2TB_CHECKSUM_SUM_START,
+        };
+        let (Some(call), [Some(check)]) = (setup.first_call, setup.calls.as_slice()) else {
+            return Ok(false);
+        };
+        let Some(base) = setup.ram().next() else {
+            return Ok(false);
+        };
+        // The first comparison reads the saved image ID and the checksum
+        // word. A mismatch or an explicit hard reset branches to call+12.
+        if setup.constants.as_slice() != [base, A2TB_CHECKSUM_STORE as u32, base, base, *check]
+            || self.half(call-38)? != 0x5211 // mov.l @(4,r1),r2
+            || self.half(call-34)? != 0x6112 // mov.l @r1,r1
+            || self.half(call-32)? != 0x3210 // cmp/eq r1,r2
+            || self.half(call-30)? != 0x8f13 // bf/s reset
+            || self.half(call-28)? != 0x0009 // nop in delay slot
+            || self.half(call-24)? != 0x7108 // offset of HardResetFlag
+            || self.half(call-22)? != 0x6110 // mov.b @r1,r1
+            || self.half(call-20)? != 0x611c // extu.b r1,r1
+            || self.half(call-18)? != 0x6013 // mov r1,r0
+            || self.half(call-16)? != 0x8801 // cmp/eq #1,r0
+            || self.half(call-14)? != 0x8d0b // bt/s reset
+            || self.half(call-12)? != 0x0009
+            || self.half(call-4)? != 0x5815 // saved checksum in r8
+            || self.half(call+2)? != 0x0009
+            || self.half(call+4)? != 0x6103 // result of RamCheckAll
+            || self.half(call+6)? != 0x3810 // cmp/eq r1,r8
+            || self.half(call+8)? != 0x8d03 // bt/s past reset
+            || self.half(call+10)? != 0x0009
+        // nop in delay slot
+        {
+            return Ok(false);
+        }
+        let store = A2TB_CHECKSUM_STORE as u32;
+        if self.word(store - 8)? != A2TB_CHECKSUM_SUM_START as u32
+            || self.word(store - 4)? != A2TB_CHECKSUM_SUM_END as u32 - 1
+        {
+            return Ok(false);
+        }
+        let reset = self.routine(call + 12, |r| !r.calls.is_empty())?;
+        let [Some(target)] = reset.calls[..] else {
+            return Ok(false);
+        };
+        if reset.first_call != Some(call + 14) || !is_code(target) || target == *check {
+            return Ok(false);
+        }
+        // ResetRamVariables clears the same area and repopulates it.
+        let init = self.routine(target, |r| r.calls.len() == 2)?;
+        Ok(init.ram().next() == Some(base)
+            && matches!(init.calls[..], [Some(clear),Some(populate)] if is_code(clear) && is_code(populate) && clear!=populate))
     }
 
     fn speed_density(&mut self) -> Outcome {

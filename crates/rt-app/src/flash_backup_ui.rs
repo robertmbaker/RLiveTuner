@@ -2,7 +2,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use rt_agent::{hub::Session, registry};
-use rt_comms::ssm_can::denso_backup::BackupProfile;
+use rt_comms::{phy::Transport, ssm_can::denso_backup::BackupProfile};
 use serde_json::{Value, json};
 
 use rt_comms::kernels::CATALOG;
@@ -17,17 +17,23 @@ enum Choice {
 }
 
 impl Choice {
-    fn bundled_read(status: &rt_core::snapshot::WorkerStatus) -> Option<Self> {
+    fn of(profile: BackupProfile) -> Self {
+        CATALOG
+            .iter()
+            .position(|k| k.profile == Some(profile))
+            .map_or(Self::External, Self::Bundled)
+    }
+
+    /// Every kernel that fits the connected ECU, the proven one first.
+    fn compatible(status: &rt_core::snapshot::WorkerStatus) -> Vec<Self> {
         if !status.connected || status.mock_flash_backup {
-            return None;
+            return Vec::new();
         }
-        let mut compatible = CATALOG.iter().enumerate().filter_map(|(i, kernel)| {
-            let profile = kernel.profile?;
-            (!profile.spec().writable && profile.matches_target(status.denso_backup))
-                .then_some(Self::Bundled(i))
-        });
-        let first = compatible.next()?;
-        compatible.next().is_none().then_some(first)
+        BackupProfile::ALL
+            .into_iter()
+            .filter(|p| p.matches_target(status.denso_backup))
+            .map(Self::of)
+            .collect()
     }
 
     fn label(self) -> &'static str {
@@ -47,7 +53,7 @@ impl Choice {
 
 #[derive(Default)]
 pub(super) struct FlashBackupPanel {
-    // physical DensoCAN kernel read (bench ECU; read-only)
+    // read over a flash kernel
     staged_epoch: Option<u64>,
     staged_live: bool,
     physical_connection: Option<(u64, u64)>,
@@ -56,12 +62,14 @@ pub(super) struct FlashBackupPanel {
     kernel_filter: String,
     selection_target: Option<(u64, String, Option<&'static str>)>,
     selection_error: Option<String>,
+    /// why the detected kernel can read this ECU but not write it
+    write_blocked: Option<String>,
     physical_confirmed: bool,
     physical_path: String,
     physical_pending: Option<mpsc::Receiver<Result<Value, String>>>,
     physical_result: Option<Result<Value, String>>,
 
-    // physical DensoCAN kernel WRITE (SPEC §14; bench, always gated)
+    // write over a flash kernel (SPEC §14, always gated)
     write_connection: Option<(u64, u64)>,
     write_image: String,
     write_sha: Option<String>,
@@ -117,31 +125,38 @@ impl FlashBackupPanel {
         if target != self.selection_target {
             self.selection_target = target;
             self.kernel_filter.clear();
-            let local = BackupProfile::Sh7058DensoCan1MiB;
-            if status.connected
-                && !status.mock_flash_backup
-                && local.matches_target(status.denso_backup)
-            {
-                self.select_kernel(Some(Choice::External));
-                if self.selection_error.is_none() {
-                    return;
-                }
-            }
-            self.select_kernel(Choice::bundled_read(status));
+            let detected = BackupProfile::detect_kernel(
+                status
+                    .denso_backup
+                    .filter(|_| status.connected && !status.mock_flash_backup),
+            );
+            self.select_kernel(detected.as_ref().map(|k| Choice::of(k.profile)));
+            self.write_blocked = detected.and_then(|k| k.write_blocked);
         }
     }
 
     fn kernel_menu(&mut self, ui: &mut egui::Ui, status: &rt_core::snapshot::WorkerStatus) {
         self.sync_target(status);
-        ui.heading("Subaru ECU flash kernel");
+        ui.heading("Flash kernel");
+        let fitting = Choice::compatible(status);
         if status.connected && !status.ecu_id.is_empty() {
             ui.label(format!("Connected ECU · {}", status.ecu_id));
-        }
-        let matched = Choice::bundled_read(status);
-        if matched.is_some() {
-            ui.label("Legacy GT bench profile (A2TB000N, A2UI001L, A2UG002T) · SH7058 · ISO 15765 · 1 MiB");
+            if fitting.is_empty() {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "This ECU cannot be read or written. {}",
+                        status.flash_method
+                    ),
+                );
+            } else {
+                ui.label(format!(
+                    "Detected {}. RLiveTuner chose the kernel for it.",
+                    status.flash_method
+                ));
+            }
         } else {
-            ui.label("Browse only. Connect a recognized physical ECU and adapter to enable an operation.");
+            ui.label("Connect the ECU and RLiveTuner detects the kernel it needs. The list below is for reference.");
         }
         let mut choice = self.choice;
         ui.add_enabled_ui(
@@ -153,7 +168,7 @@ impl FlashBackupPanel {
                     .height(350.0)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show_ui(ui, |ui| {
-                        if matched.is_none() {
+                        if fitting.is_empty() {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.kernel_filter)
                                     .hint_text("Filter by vehicle example, processor or transport")
@@ -165,7 +180,7 @@ impl FlashBackupPanel {
                             let text = format!("{label} {examples}").to_ascii_lowercase();
                             query.split_whitespace().all(|term| text.contains(term))
                         };
-                        if matched.is_none()
+                        if fitting.is_empty()
                             && ui
                                 .selectable_value(&mut choice, None, "No selection")
                                 .clicked()
@@ -173,16 +188,16 @@ impl FlashBackupPanel {
                             ui.close();
                         }
                         for (i, k) in CATALOG.iter().enumerate() {
-                            if matched.is_some_and(|m| m != Choice::Bundled(i)) {
+                            if !fitting.is_empty() && !fitting.contains(&Choice::Bundled(i)) {
                                 continue;
                             }
                             if !matches(k.label, k.examples) {
                                 continue;
                             }
-                            let mode = if k.profile.is_some() {
-                                "Bundled read"
-                            } else {
-                                "Reference"
+                            let mode = match k.profile {
+                                Some(p) if p.spec().writable => "Read and write",
+                                Some(_) => "Bundled read",
+                                None => "Reference",
                             };
                             if ui
                                 .selectable_value(
@@ -196,16 +211,18 @@ impl FlashBackupPanel {
                                 ui.close();
                             }
                         }
-                        if matches(
-                            Choice::External.label(),
-                            "Legacy Liberty Forester Impreza WRX STI A2TB000N 52125A5007",
-                        ) && ui
-                            .selectable_value(
-                                &mut choice,
-                                Some(Choice::External),
+                        if (fitting.is_empty() || fitting.contains(&Choice::External))
+                            && matches(
                                 Choice::External.label(),
+                                "Legacy Liberty Forester Impreza WRX STI A2TB000N 52125A5007",
                             )
-                            .clicked()
+                            && ui
+                                .selectable_value(
+                                    &mut choice,
+                                    Some(Choice::External),
+                                    Choice::External.label(),
+                                )
+                                .clicked()
                         {
                             ui.close();
                         }
@@ -221,35 +238,41 @@ impl FlashBackupPanel {
                 let k = &CATALOG[i];
                 ui.monospace(format!("{} · {} bytes", k.filename, k.size()))
                     .on_hover_text(k.sha256);
-                if matched.is_none() {
+                if fitting.is_empty() {
                     ui.label(format!("Vehicle examples only · {}", k.examples));
-                } else {
-                    ui.label(
-                        "Bundled read kernel selected for this ECU. No external file required.",
-                    );
                 }
-                let message = if k.profile.is_none() {
-                    "Reference only. No validated RLiveTuner transport and ECU profile for this kernel."
-                } else {
-                    "Experimental bench read. This build is untested on hardware. Its output cannot be used for automatic restore."
+                let message = match k.profile {
+                    None => "Reference only. RLiveTuner has no protocol for this kernel yet.",
+                    Some(p) if p.spec().transport == Transport::KLine => {
+                        "Flashing over K-Line has only been tested with a simulated ECU. Read the ECU first, then do a dry run, and have another way to recover it."
+                    }
+                    Some(_) => {
+                        "This build has not been tested on hardware, so it can only read. Its output cannot be used for automatic restore."
+                    }
                 };
                 ui.colored_label(ui.visuals().warn_fg_color, message);
+                if let Some(why) = self.write_blocked.as_ref().filter(|_| !fitting.is_empty()) {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("Writing is not available. {why}"),
+                    );
+                }
             }
             Some(Choice::External) => {
                 if self.selection_error.is_none() {
-                    ui.label("Bench-tested local kernel verified. Read and write available on the matching ECU.");
-                    if matched.is_some() && !rt_core::flash_method::bench_tested(&status.ecu_id) {
+                    ui.label("Kernel file verified. It can read and write.");
+                    if !fitting.is_empty() && !rt_core::flash_method::write_tested(&status.ecu_id) {
                         ui.colored_label(
                             ui.visuals().warn_fg_color,
-                            "Reading or writing this ECU type has not been tested with RLiveTuner. Read the ECU first, then do a dry run, and have another way to recover it.",
+                            "Writing has not been tested on this ECU ID with RLiveTuner. Read the ECU first, then do a dry run, and have another way to recover it.",
                         );
                     }
                 }
             }
             None => {
-                ui.label(
-                    "Match the processor and transport. Model year alone cannot identify a kernel.",
-                );
+                if fitting.is_empty() && !status.connected {
+                    ui.label("Model year alone cannot identify a kernel.");
+                }
             }
         }
         if let Some(error) = &self.selection_error {
@@ -378,10 +401,9 @@ impl FlashBackupPanel {
         self.write_confirmed = false;
     }
 
-    /// Full-ECU read over the Subaru DensoCAN kernel path (the FastECU
-    /// method): read-only, bench only. The ECU must be power-cycled into
-    /// its bootloader, and its application stays down until an ignition
-    /// power-cycle afterwards.
+    /// Full-ECU read with a kernel in ECU RAM (the FastECU method). It never
+    /// programs the flash. The application stays down until the ignition is
+    /// cycled afterwards.
     fn show_physical(
         &mut self,
         ui: &mut egui::Ui,
@@ -393,14 +415,12 @@ impl FlashBackupPanel {
         ui.separator();
         ui.heading("Full ECU backup (physical, read-only)");
         ui.label(
-            "Reads the whole built-in ROM over CAN via the selected DensoCAN kernel \
-             (FastECU method). Bench ECU only. Loads code into ECU RAM without programming flash.",
+            "Reads the whole ROM. This loads the kernel into the ECU's RAM and does not program its flash. \
+             The engine cannot run until you cycle the ignition afterwards.",
         );
         let profile = self.selected_profile(status);
         if !physical {
-            ui.label(
-                "Not available: this connection did not complete the DensoCAN backup handshake.",
-            );
+            ui.label("Not available for this connection.");
         } else if let Some(error) = &self.destination_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
             if ui.button("Refresh vehicle folder").clicked() {
@@ -471,7 +491,7 @@ impl FlashBackupPanel {
         }
         ui.checkbox(
             &mut self.physical_confirmed,
-            "Bench ECU only. Logging is stopped. I will keep power connected until the read finishes, then cycle the ignition and reconnect.",
+            "The car is parked with the ignition on and the engine off, and logging is stopped. I will leave the ignition on until the read finishes, then cycle it and reconnect.",
         );
         if ui
             .add_enabled(
@@ -516,15 +536,15 @@ impl FlashBackupPanel {
         }
         self.poll_image_hash(ui.ctx());
         ui.separator();
-        ui.heading("ECU flash write (physical, gated)");
+        ui.heading("Write ECU flash");
         ui.label(
-            "Writes the whole image over CAN via the DensoCAN kernel (SPEC §14). \
-             A backup is recommended for recovery. Real writes include full readback before restart.",
+            "Writes the blocks that differ, then reads the whole flash back to verify it. \
+             Save a backup first: it is what you restore if a write fails.",
         );
         self.write_verdict(ui, status.write_unfinished);
         ui.separator();
         if write_connection.is_none() {
-            ui.label("Writing requires the matching ECU and verified local read/write kernel. Select it above to check the FastECU installation or set RLIVETUNER_KERNEL.");
+            ui.label("Writing needs a connected ECU and a kernel that can write. See the kernel notes above.");
             return;
         }
         backup_record(ui, status.denso_last_backup.as_ref());
@@ -617,7 +637,7 @@ impl FlashBackupPanel {
             let path = ui.add(
                 egui::TextEdit::singleline(&mut self.write_image)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Absolute path to a 1 MiB flash image"),
+                    .hint_text("Absolute path to a full flash image"),
             );
             if path.changed() {
                 self.write_confirmed = false;
@@ -635,9 +655,9 @@ impl FlashBackupPanel {
         };
         ui.checkbox(
             &mut self.write_confirmed,
-            "Bench ECU on stable supply; a prior backup is NOT required to write \
-             (without one there is no on-bus recovery source), and I will \
-             wait for verification before power-cycling to start the image.",
+            "The car is parked with the ignition on and the engine off, and a battery charger or \
+             maintainer is connected. I will leave the ignition on, the cable in and the computer \
+             awake until the write is verified. Without a backup I cannot restore the old ROM.",
         );
         let current = self
             .staged_epoch
@@ -730,7 +750,7 @@ impl FlashBackupPanel {
         // what repairs it.
         self.write_tried.clone_from(&self.write_sha);
         let args = serde_json::json!({
-            "profile": BackupProfile::NAME_SH7058,
+            "profile": status.denso_backup,
             "path": self.write_image,
             "expected_image_sha256": self.write_sha,
             "expected_ecu_id": status.ecu_id,
@@ -863,7 +883,7 @@ fn write_report(ui: &mut egui::Ui, report: &Value) {
 
 /// The backup record survives reconnects ON PURPOSE: the
 /// backup's kernel upload suspends the app, so disconnect +
-/// reconnect is the required bench flow before a write.
+/// reconnect is the required flow before a write.
 fn backup_record(ui: &mut egui::Ui, backup: Option<&rt_core::snapshot::BackupRecord>) {
     match backup {
         Some(b) => {
@@ -1052,6 +1072,7 @@ mod kernel_tests {
         };
         panel.sync_target(&status);
         assert_eq!(panel.selected_profile(&status), Some(preferred));
+        assert_eq!(panel.write_blocked.is_some(), preferred != local);
         for i in 1..CATALOG.len() {
             panel.select_kernel(Some(Choice::Bundled(i)));
             assert!(panel.selected_profile(&status).is_none());
@@ -1077,5 +1098,12 @@ mod kernel_tests {
         assert!(panel.choice.is_none());
         panel.select_kernel(Some(Choice::Bundled(0)));
         assert!(panel.selected_profile(&status).is_none());
+        // A K-Line ECU has one kernel, which is found without a choice.
+        for profile in [BackupProfile::KLineSh7055, BackupProfile::KLineSh7058] {
+            status.denso_backup = Some(profile.spec().name);
+            panel.sync_target(&status);
+            assert_eq!(panel.selected_profile(&status), Some(profile));
+            assert_eq!(Choice::compatible(&status), [Choice::of(profile)]);
+        }
     }
 }

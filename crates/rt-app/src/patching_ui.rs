@@ -207,7 +207,7 @@ impl PatchingPanel {
             Some(Ok(checked)) => {
                 ui.monospace(checked.patch.summary());
                 if checked.patch.experimental() {
-                    let text = "Experimental build. Test it on a bench ECU first.";
+                    let text = "Experimental build. Keep the original ROM and a way to recover the ECU before you flash it.";
                     ui.colored_label(theme::WARN, text);
                 }
                 if let Some((rom, state)) = &checked.rom {

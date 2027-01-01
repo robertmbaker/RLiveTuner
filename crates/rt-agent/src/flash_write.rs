@@ -106,7 +106,7 @@ fn verify_backup_artifact(s: &Session, record: &rt_core::snapshot::BackupRecord)
 
 /// Operator override for the adapter supply floor (OpenPort VBAT read;
 /// REAL writes only; dry runs warn and never block). Present only when
-/// the human at the bench has verified supply at the ECU pins.
+/// the person at the ECU has verified its supply.
 fn volt_override(fields: &serde_json::Map<String, Value>) -> bool {
     fields
         .get("voltage_floor_override")
@@ -151,7 +151,7 @@ fn run_write(
     let mut image = image;
     let mut repair: Option<(u32, u32, usize)> = None;
     let mut written_sha = image_sha.to_string();
-    let errors = checksum_errors(&image).ok_or("this image has no Subaru SH7058 checksum table")?;
+    let errors = checksum_errors(&image).ok_or("this image has no Subaru Denso checksum table")?;
     if let Some(first) = errors.first() {
         let (stored, required) = (first.stored, first.required);
         if !fix_checksum {
@@ -270,13 +270,13 @@ fn run_write(
             "changed_before":report.changed_before,"changed_after":report.changed_after,
             "consistent":report.consistent(),
             "readback_sha256":readback,"verified_bytes":verified_bytes,
-            "kernel_sha256": rt_comms::ssm_can::denso_backup::KERNEL_SH7058_SHA256,
+            "kernel_sha256": profile.kernel_sha256(),
             "backup": s.last_flash_backup.lock().unwrap().clone().map(|b| json!({"path":b.path,"sha256":b.sha256,"epoch":b.epoch})),
             "blocks":blocks,
         }),
     );
     Ok(json!({
-        "source": "denso-can-kernel-write",
+        "source": format!("{}-write", crate::flash_backup::profile_source(profile)),
         "profile": profile.spec().name,
         "dry_run": dry_run,
         "image_sha256": written_sha,
@@ -348,21 +348,21 @@ pub(crate) fn execute(s: &Session, args: &Value) -> Result<Value, String> {
         }
     }
     let dry_run = dry_run(args)?;
-    let profile = match args["profile"].as_str() {
-        Some(BackupProfile::NAME_SH7058) => BackupProfile::Sh7058DensoCan1MiB,
-        _ => {
-            return Err(format!(
-                "explicitly select the {} profile",
-                BackupProfile::NAME_SH7058
-            ));
-        }
-    };
+    let profile = args["profile"]
+        .as_str()
+        .and_then(BackupProfile::from_name)
+        .filter(|p| p.spec().writable)
+        .ok_or_else(|| {
+            let names = BackupProfile::writable_names().join(", ");
+            format!("explicitly select a profile that can write: {names}")
+        })?;
     let (expected_ecu_id, connection_epoch) = flash_target(args)?;
     let (gated_profile, epoch, backup_record) = gates(s, expected_ecu_id, connection_epoch)?;
     if gated_profile != profile {
         return Err(format!(
-            "selected profile {} does not match the identified ECU ({gated_profile:?})",
-            BackupProfile::NAME_SH7058
+            "selected profile {} does not match the identified ECU ({})",
+            profile.spec().name,
+            gated_profile.spec().name
         ));
     }
     // Recovery-source integrity: when a backup IS recorded, its file

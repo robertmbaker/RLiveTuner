@@ -508,7 +508,7 @@ impl Worker {
         }
     }
 
-    /// Read the whole flash over the DensoCAN kernel path.
+    /// Read the whole flash with a kernel in ECU RAM.
     fn backup_ecu_flash(
         &mut self,
         profile: BackupProfile,
@@ -533,7 +533,8 @@ impl Worker {
                         "stop logging before starting a physical flash backup".into(),
                     ))
                 } else {
-                    c.backup_ecu_flash(profile, progress, deadline)
+                    c.require_standstill()
+                        .and_then(|()| c.backup_ecu_flash(profile, progress, deadline))
                 }
             }
             _ => Err(Error::Config(
@@ -546,7 +547,7 @@ impl Worker {
         result
     }
 
-    /// Write the flash over the DensoCAN kernel path.
+    /// Write the flash with a kernel in ECU RAM.
     #[allow(clippy::too_many_arguments)]
     fn flash_ecu_image(
         &mut self,
@@ -583,7 +584,7 @@ impl Worker {
                 } else {
                     match checksum_errors(&image).as_deref() {
                         None => Err(Error::Config(
-                            "this image has no Subaru SH7058 checksum table".into(),
+                            "this image has no Subaru Denso checksum table".into(),
                         )),
                         Some([e, ..]) => Err(Error::Config(format!(
                             "image checksum at 0x{:X} is wrong: stored {:08X}, required {:08X}; refusing to write",
@@ -596,15 +597,24 @@ impl Worker {
                             // warns about the missing recovery
                             // source). restore_ecu_flash keeps
                             // its own backup gate.
-                            attempted = true;
-                            c.flash_ecu_image(
-                                profile,
-                                &image,
-                                dry_run,
-                                allow_low_voltage,
-                                progress,
-                                deadline,
-                            )
+                            // The application cannot answer while a kernel
+                            // runs, and then it was asked before that.
+                            let ready = if self.st.write_unfinished || c.kernel_resident() {
+                                Ok(())
+                            } else {
+                                c.require_standstill()
+                            };
+                            attempted = ready.is_ok();
+                            ready.and_then(|()| {
+                                c.flash_ecu_image(
+                                    profile,
+                                    &image,
+                                    dry_run,
+                                    allow_low_voltage,
+                                    progress,
+                                    deadline,
+                                )
+                            })
                         }
                     }
                 }

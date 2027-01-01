@@ -1,12 +1,35 @@
-# Bench tuning workflow
+# Read, tune and write an ECU
 
 [User guide](README.md) · [Bench wiring and power](bench.md) · [Edit maps](editor.md) · [Troubleshooting](troubleshooting.md)
 
-**This flash workflow covers Subaru ECUs with a 1 MiB Denso SH7058 that are flashed over ISO 15765** (ECUFlash calls the method `subarucan`). The 13 ROMs that MerpMod supports work without setup. For any other stock ROM, choose your ECUFlash definitions folder in the Editor first: RLiveTuner looks up the ECU ID there. K-Line ECUs, diesels and the BRZ are not supported.
+This works the same in the car, through the diagnostic socket, and on a bench.
 
-Only one ECU is bench tested: a 2008 Legacy 2.5 GT Limited, running A2TB000N (ECU ID `52125A5007`) and A2UG002T (ECU ID `4B52584207`). The others use the same method, and RLiveTuner shows a warning for them.
+## Which ECUs
 
-You can write another ROM than the one in the ECU, but only one for the same type of ECU. RLiveTuner compares the boot code before it erases anything and refuses the wrong type. For example, an AZ1 ROM does not work in an A2 ECU. Use authorized bench equipment and independent recovery capability. A failed transfer can leave the ECU unable to run. Use a stable power supply and a secure adapter connection. Preserve a verified original image before making changes.
+RLiveTuner looks up the ECU ID in your ECUFlash definitions and detects the kernel from the flash method and processor there. Choose your definitions folder in the Editor first. The 13 ROMs that MerpMod supports work without it.
+
+| ECU | ECUFlash method | Tested |
+| --- | --- | --- |
+| SH7058 over CAN, 1 MiB | `subarucan` | Reads and writes on one 2008 Legacy 2.5 GT Limited ECU, with A2TB000N (`52125A5007`) and A2UG002T (`4B52584207`) |
+| SH7058 over K-Line, 1 MiB | `sti05` | Simulated ECU only |
+| SH7055 over K-Line, 512 KiB | `sti04` | Simulated ECU only |
+
+The 68HC16 ECUs (`wrx02`, `wrx04`), the BRZ and the diesels are not supported yet. RLiveTuner shows a warning for every ECU ID that has not passed a write test.
+
+You can write another ROM than the one in the ECU, but only one for the same type of ECU. RLiveTuner compares the boot code before it erases anything and refuses the wrong type. For example, an AZ1 ROM does not work in an A2 ECU.
+
+## Before you flash a car
+
+A write that stops part way can leave a car that does not start. Prepare for that:
+
+- Park the car. Switch the ignition on and leave the engine off. RLiveTuner asks the ECU for engine and vehicle speed and does not start while either is above zero.
+- Connect a battery charger or maintainer. A write is refused below 11.5 V, and the ignition alone drains the battery. A K-Line read or write takes several minutes.
+- Switch off lights, blower, radio and other loads. Remove other devices from the diagnostic socket.
+- Stop the laptop from sleeping, connect its power supply, and put the USB cable where nobody pulls it.
+- Read the ECU first and keep that file. Then do a dry run. It goes through the whole write without changing the flash.
+- Know how you would recover the ECU if the write fails and the car cannot stay powered, for example with a spare ECU or somebody who can program it out of the car.
+
+While the kernel runs, the ECU does not talk to the other control units. They can store communication fault codes and light warning lamps. Read and clear those codes afterwards.
 
 The screenshots use the RLiveTuner interface with simulated ECU states and a synthetic ROM. The paths, hashes, memory addresses and table values are examples. No ECU was read or programmed to create this guide.
 
@@ -18,27 +41,23 @@ Open the correct [vehicle profile](vehicles.md), select **openport** and choose 
 
 Choose **Read ECU into Editor** to start with a fresh backup. To work from an existing calibration, choose **Open file instead** and verify its identity and backup history. **Later** leaves the read available from **Editor → Read ECU**.
 
-On the read screen, inspect **Subaru ECU flash kernel**. RLiveTuner checks the identified ECU and adapter and hides incompatible choices for the matched Legacy.
+The read screen shows under **Flash kernel** what RLiveTuner detected and the kernel it chose. You do not have to choose one.
 
-| Selection | Availability |
+| Detected | Kernel |
 | --- | --- |
-| Verified local read/write | Preferred when the exact bench build passes size and SHA-256 checks. Supports physical backup, dry run and confirmed write. |
-| Bundled SH7058 ISO 15765 | Experimental bench read only. The build is untested on hardware. Its output cannot authorize automatic restore. |
-| Other seven bundled entries | Browse the disconnected catalog by processor, transport or example model. These entries cannot be uploaded. |
+| SH7058 over CAN | The FastECU file, if it is installed and passes the size and SHA-256 checks. It reads and writes. Without it, the bundled build reads. That build is untested on hardware, so it cannot write, and its output cannot be used for automatic restore. |
+| SH7058 or SH7055 over K-Line | The bundled kernel for that processor. It reads and writes. |
+| Cannot be read or written | The reason, for example that no definition has this ECU ID. |
 
-Look for **Verified local read/write** if you plan to program the ECU. The orange warning below identifies the experimental bundled kernel. Its output cannot be used for automatic restore.
-
-![Bundled SH7058 ISO 15765 kernel selected with the experimental bench read warning.](images/tuning-bundled.png)
-
-For the verified local image the app checks `RLIVETUNER_KERNEL` when set. Otherwise it looks under `%LOCALAPPDATA%\FastECU\0.1.0-beta.5\kernels\ssmk_can_tp_sh7058.bin`. An invalid override prevents local write eligibility. The newer bundled image has the same filename and version text but different bytes. See [kernel provenance and checksums](../../crates/rt-comms/kernels/PROVENANCE.md).
+For the FastECU file the app checks `RLIVETUNER_KERNEL` when set. Otherwise it looks under `%LOCALAPPDATA%\FastECU\0.1.0-beta.5\kernels\ssmk_can_tp_sh7058.bin`. An invalid override prevents writing. The newer bundled image has the same filename and version text but different bytes. See [kernel provenance and checksums](../../crates/rt-comms/kernels/PROVENANCE.md).
 
 ## 2. Read and reconnect
 
 1. Stop logging and preserve any live RAM edits. A full read loads code into RAM and suspends the ECU application.
 2. Check the timestamped filename in the open vehicle’s `roms` folder. With no vehicle open the default is `unfiled/roms` under the Manager root. A conflicting ECU ID or VIN stops filing. To export an extra copy, choose **Choose destination** and enter a new absolute path ending in `.ecu-flash.bin`. With a vehicle open, RLiveTuner keeps a copy in its ROM folder too. Use an existing local directory that supports hard links. RLiveTuner refuses to overwrite an existing file.
-3. Confirm the bench precautions only when they are true. The unchecked box below keeps **Read full ECU flash** disabled. Once ready, check the box, start the read and maintain power until the result appears.
+3. Confirm the precautions only when they are true. The unchecked box below keeps **Read full ECU flash** disabled. Once ready, check the box, start the read and maintain power until the result appears.
 
-![Read ECU into Editor with the verified local kernel, a timestamped backup destination and the unchecked bench confirmation.](images/tuning-read.png)
+![Read ECU into Editor with a timestamped backup destination and the unchecked confirmation. The wording in the app has changed since.](images/tuning-read.png)
 
 After a successful read, retain the file and its SHA-256 digest. The Editor opens the backup if definitions are configured and no edits would be replaced. Otherwise preserve any open edits, select matching definitions and choose **Open ROM**. **Read ECU and save** on **Vehicles → Tunes** also lists the backup under the vehicle.
 
@@ -123,7 +142,7 @@ To write an existing full binary as it is, such as a stock backup, choose **Writ
 
 **Dry run (flash untouched)** uses the programming workflow with flash changes disabled. It interrupts the running application. Save RAM changes first and follow the restart instructions afterward. A successful dry run does not install the image.
 
-For a real write, confirm stable power and the intended target, then use **WRITE ECU FLASH (real)**. Keep the app, cable and power connected through full verification. The tool can correct the profile checksum in memory. The on-disk source remains unchanged, so the programmed digest can differ. Check the block comparison and full readback result.
+For a real write, confirm the charger and the intended target, then use **WRITE ECU FLASH (real)**. Keep the app, cable and power connected through full verification. The tool can correct the profile checksum in memory. The on-disk source remains unchanged, so the programmed digest can differ. Check the block comparison and full readback result.
 
 - **Verified success:** follow the restart prompt, reconnect and verify application identity. Archive the final revision and supporting logs.
 - **Failure or uncertain result:** preserve power and the connection. A resident kernel may be the only remaining communication path. Do not blindly key-cycle or retry. Retain the error and evidence and use the established recovery procedure for this ECU. The automatic recovery drill has not been validated end to end.

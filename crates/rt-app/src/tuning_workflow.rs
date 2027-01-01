@@ -1,6 +1,7 @@
 //! Editor handoff for physical reads, live tables and reviewed flash images.
 use super::{EcuRamSync, RtApp, Session, Tab, theme};
 use rt_agent::registry;
+use rt_comms::ssm_can::denso_backup::BackupProfile;
 use rt_core::snapshot::WorkerStatus;
 use serde_json::{Value, json};
 use std::io::Write;
@@ -384,49 +385,48 @@ impl RtApp {
             });
             return true;
         }
+        false
+    }
+
+    pub(super) fn editor_actions(&mut self, ui: &mut egui::Ui, guidance: bool) {
         let st = self.session.worker.status.load_full();
         if st.connected && st.denso_backup.is_some() && self.workflow.reconnect.is_none() {
-            ui.horizontal_wrapped(|ui| {
-                let idle = self.ecu_idle();
+            let idle = self.ecu_idle();
+            if !guidance
+                && ui
+                    .add_enabled(self.can_read_ecu(), egui::Button::new("Read ECU…"))
+                    .clicked()
+            {
+                self.start_ecu_read(None);
+            }
+            if let Some(live) = self.workflow.mode(&self.session, &st) {
+                if guidance && live {
+                    ui.colored_label(crate::theme::WARN, "⚠  Live tuning");
+                    ui.label("Power loss erases RAM edits. Finish tuning, capture the tables and write before shutdown.");
+                } else if guidance {
+                    ui.strong("Standard reflash");
+                    ui.label("Edit the ROM, save a revision and review it before writing.");
+                }
                 if ui
                     .add_enabled(
-                        self.can_read_ecu(),
-                        egui::Button::new("Read ECU…"),
+                        idle && !st.running,
+                        crate::theme::primary_button(if live {
+                            "Capture RAM & review write…"
+                        } else {
+                            "Prepare ROM for write…"
+                        }),
                     )
                     .clicked()
                 {
-                    self.start_ecu_read(None);
+                    self.prepare_edited_rom(live, true);
                 }
-                if let Some(live) = self.workflow.mode(&self.session, &st) {
-                    if live {
-                        ui.strong("Live tuning");
-                        ui.label("Power loss erases RAM edits. Finish tuning, capture the tables and write before shutdown.");
-                    } else {
-                        ui.strong("Standard reflash");
-                        ui.label("Edit the ROM, save a revision and review it before writing.");
-                    }
-                    if ui
-                        .add_enabled(
-                            idle && !st.running,
-                            egui::Button::new(if live {
-                                "Capture RAM & review write…"
-                            } else {
-                                "Prepare ROM for write…"
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.prepare_edited_rom(live, true);
-                    }
-                    if st.running {
-                        ui.label("Stop logging before preparing a write.");
-                    }
-                } else if self.session.rom.lock().unwrap().is_some() {
-                    ui.label("Verify the ROM against the connected ECU before preparing a write.");
+                if guidance && st.running {
+                    ui.label("Stop logging before preparing a write.");
                 }
-            });
+            } else if guidance && self.session.rom.lock().unwrap().is_some() {
+                ui.label("Verify the ROM against the connected ECU before preparing a write.");
+            }
         }
-        false
     }
 
     pub(super) fn prepare_edited_rom(&mut self, live: bool, review: bool) {
@@ -473,8 +473,15 @@ impl RtApp {
             let guard = self.session.rom.lock().unwrap();
             let rs = guard.as_ref().ok_or("Open a ROM first.")?;
             let doc = &rs.doc;
-            if review && (doc.origin != 0 || doc.image.len() != 1024 * 1024) {
-                return Err("A complete 1 MiB image starting at address zero is required.".into());
+            let size = st
+                .denso_backup
+                .and_then(BackupProfile::from_name)
+                .map_or(1024 * 1024, |p| p.spec().flash_len as usize);
+            if review && (doc.origin != 0 || doc.image.len() != size) {
+                return Err(format!(
+                    "This ECU needs a complete {} KiB image that starts at address zero.",
+                    size / 1024
+                ));
             }
             (
                 doc.path.clone().ok_or("ROM needs a source path.")?,
