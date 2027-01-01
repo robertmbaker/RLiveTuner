@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#060a12">
   <title>RLiveTuner | Open-source Subaru ECU tuning</title>
-  <meta name="description" content="Log live Subaru ECU data, compare runs and edit calibration tables in one Windows app. RLiveTuner is in early alpha, bench tested with Subaru Legacy and Liberty ROMs A2TB000N, A2UI001L and A2UG002T.">
+  <meta name="description" content="Log live Subaru ECU data, compare runs and edit calibration tables in one Windows app. Download RLiveTuner 0.1.3 for 64-bit Windows and try the built-in simulator.">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -14,14 +14,22 @@
   <img class="wrx" src="assets/wrx.webp" alt="Blue Subaru WRX on a tree-lined road" fetchpriority="high">
   <header class="wrap">
     <a class="brand" href="#top"><i></i>RLiveTuner</a>
-    <nav aria-label="Main"><a href="#demo">Demo</a><a href="#features">Features</a><a href="#testing">Compatibility</a><a href="#project">Project</a><a href="https://github.com/robertmbaker/RLiveTuner" aria-label="RLiveTuner on GitHub (private repository)">GitHub</a></nav>
+    <nav aria-label="Main"><a href="#demo">Demo</a><a href="#features">Features</a><a href="#testing">Compatibility</a><a href="#project">Project</a><a href="https://github.com/robertmbaker/RLiveTuner" aria-label="RLiveTuner on GitHub">GitHub</a></nav>
     <a class="small-button" href="#questions">FAQ</a>
   </header>
   <div class="wrap hero">
-    <div class="label">Subaru ECU tuning <span>/</span> Early alpha</div>
+    <div class="label">Subaru ECU tuning <span>/</span> Early alpha 0.1.3</div>
     <h1>RLive<span>Tuner</span></h1>
     <p>Log live engine data, compare runs and edit your Subaru’s tune in one free, open-source Windows app.</p>
-    <div class="actions"><a class="button" href="#demo">Watch the demo</a><a class="button secondary" href="#testing">Check compatibility</a></div>
+    <div class="actions">
+      <a class="button" href="https://github.com/robertmbaker/RLiveTuner/releases/download/v0.1.3/RLiveTuner-0.1.3-x64.msi">Download for Windows</a>
+      <a class="button secondary" href="#demo">Watch the demo</a>
+    </div>
+    <div class="release-info">
+      <span>64-bit Windows · Unsigned MSI · 8.6 MB</span>
+      <a href="https://github.com/robertmbaker/RLiveTuner/releases/tag/v0.1.3">Release notes</a>
+      <a href="https://github.com/robertmbaker/RLiveTuner/releases/download/v0.1.3/SHA256SUMS.txt">SHA-256 checksums</a>
+    </div>
   </div>
   <div class="wrap strip"><span>Free &amp; open source</span><a href="#testing">Bench tested <b>/</b> A2TB000N, A2UI001L &amp; A2UG002T</a></div>
 </div>
@@ -109,16 +117,19 @@
     <p>RLiveTuner is a Rust rewrite of Shamit Som’s PyRRhic. It builds on MerpMod for live tuning and uses community definitions from RomRaider and EcuFlash to interpret ECU data.</p>
     <p>We used AI tools to write parts of RLiveTuner’s code, create tests, and draft documentation. You can log data, review diagnostics, and edit calibration tables without enabling AI.</p>
     <p>The project is free and open source under the <a href="https://www.gnu.org/licenses/agpl-3.0.html">GNU AGPL v3 or later</a>. Third-party components retain their own licenses.</p>
-    <p>The <a href="https://github.com/robertmbaker/RLiveTuner">RLiveTuner GitHub repository</a> is currently private. You’ll need to sign in with an account that has access.</p>
+    <p>Browse the <a href="https://github.com/robertmbaker/RLiveTuner">source code on GitHub</a>, read the <a href="https://github.com/robertmbaker/RLiveTuner/blob/main/docs/guide/README.md">user guide</a> or <a href="https://github.com/robertmbaker/RLiveTuner/issues">report an issue</a>. The <a href="https://github.com/robertmbaker/RLiveTuner/releases/tag/v0.1.3">0.1.3 release</a> includes the installer, matching source archives and dependency notices.</p>
   </div>
   <div id="questions">
     <h3>Frequently asked questions</h3>
+    <details><summary>How do I install RLiveTuner?</summary>
+      <p>Download the <a href="https://github.com/robertmbaker/RLiveTuner/releases/download/v0.1.3/RLiveTuner-0.1.3-x64.msi">Windows x64 installer</a> from GitHub. The MSI is unsigned. To verify the download, open PowerShell in the download folder and run <code>Get-FileHash .\RLiveTuner-0.1.3-x64.msi -Algorithm SHA256</code>. Compare the result with the installer entry in <a href="https://github.com/robertmbaker/RLiveTuner/releases/download/v0.1.3/SHA256SUMS.txt">SHA256SUMS.txt</a>. If they differ, do not run the file.</p>
+      <p>Run the MSI with administrator approval to install for all users. Open RLiveTuner from Start and <a href="https://github.com/robertmbaker/RLiveTuner/blob/main/docs/guide/start.md">try the simulator</a>. Install the adapter driver separately before connecting hardware. <a href="#testing">Check compatibility</a> before working on a vehicle.</p>
+    </details>
     <details><summary>What should I know before testing?</summary><p>RLiveTuner is experimental and comes without warranty to the extent permitted by law. A failed modification can leave an ECU unresponsive or cause engine damage. Start with the simulator. Before you flash a car, save its original ROM, connect a battery charger and know how you’d recover the ECU.</p><p>You’re responsible for complying with local emissions, safety and road-use laws. Off-road use doesn’t automatically make a modification legal.</p></details>
-    <details><summary>What will the download include for ECU flashing?</summary><p>The desktop package includes eight FastECU kernels and their source. RLiveTuner detects which one your ECU needs. The two K-Line kernels read and write, tested only with a simulated ECU. Over CAN the bundled kernel reads, and writes need a separate FastECU kernel that we’ve tested on hardware. The other five are for reference. Vehicle ROMs, firmware patches and definition packs are excluded. The <a href="https://github.com/Shamtam/MerpMod/tree/aijmod">MerpMod fork</a> is a reference for developers. It doesn’t include our complete bench configuration.</p></details>
+    <details><summary>What does the download include for ECU flashing?</summary><p>The desktop app bundles eight FastECU kernels. Their source is in the release archives. RLiveTuner detects which one your ECU needs. The two K-Line kernels read and write, tested only with a simulated ECU. Over CAN the bundled kernel reads, and writes need a separate FastECU kernel that we’ve tested on hardware. The other five are for reference. Vehicle ROMs, firmware patches and definition packs are excluded. The <a href="https://github.com/Shamtam/MerpMod/tree/aijmod">MerpMod fork</a> is a reference for developers. It doesn’t include our complete bench configuration.</p></details>
     <details open><summary>Do I need MerpMod to log data?</summary><p>No. You can log data, review trouble codes and edit ROM files without it. Live tuning in RAM requires the project’s modified MerpMod firmware.</p></details>
     <details><summary>Can I use it without AI?</summary><p>Yes. Logging, diagnostics, log comparison and table editing work without an AI account. If you enable chat, you choose your provider. Provider fees may apply.</p></details>
     <details><summary>Can I connect my own AI tools?</summary><p>Yes. The built-in Model Context Protocol (MCP) server lets compatible assistants use the same tools as the in-app chat. You can review tool requests and set permissions.</p></details>
-    <details><summary>Where can I download RLiveTuner?</summary><p>RLiveTuner is in early alpha. There’s no release to download yet. We’ll link to the first Windows release on GitHub here when it’s available.</p></details>
     <details><summary>Can I use another Subaru ECU?</summary><p>Yes, if your ECUFlash definitions list it with an SH7058 or SH7055 processor and a CAN or K-Line flash method. That includes many turbo models from 2004 on. Our hardware tests cover only A2TB000N, A2UI001L and A2UG002T. Flashing and live tuning have separate requirements.</p><p>We’re looking for Subaru owners who can help test other ECUs. To participate, you’ll need the tools and experience to recover the ECU yourself if a failed modification leaves it unresponsive.</p></details>
   </div>
 </section>

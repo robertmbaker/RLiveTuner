@@ -34,6 +34,11 @@ p{font-size:clamp(1rem,1.3vw,1.15rem);color:var(--muted);max-width:49ch}
 p+p{margin-top:1em}
 .hero p{font-size:clamp(1.05rem,1.49vw,1.42rem);max-width:21em;color:#e3e8f2;line-height:1.55}
 .actions{gap:14px;margin-top:32px;flex-wrap:wrap}
+.release-info{display:flex;flex-wrap:wrap;gap:4px 18px;margin-top:15px;color:#d2dbea;font-size:.88rem}
+.release-info span{flex-basis:100%}
+.release-info a{color:#a1c5ff;text-decoration:underline;text-underline-offset:.22em}
+.release-info a:hover{color:white}
+details code{display:block;margin:.75em 0;padding:.8em 1em;border:1px solid var(--line);border-radius:7px;background:#0d1626;color:#e3e8f2;font:.86rem/1.5 Mono,monospace;overflow-wrap:anywhere}
 .strip{border-block:1px solid var(--line);min-height:78px;color:#bccae0;gap:12px}
 section{padding-block:clamp(64px,7.2vw,115px)}
 .demo{padding-bottom:0}
@@ -114,6 +119,7 @@ p a,footer span a{color:#a1c5ff;text-decoration:underline;text-underline-offset:
   footer{align-items:start;flex-direction:column;gap:12px}
 }
 @media(max-width:380px){
+  .actions .button{width:100%;text-align:center}
   .button{font-size:.78rem;padding:11px 9px}
   nav{margin-right:9px}
   .label{letter-spacing:.04em}
